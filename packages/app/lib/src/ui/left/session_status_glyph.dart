@@ -8,9 +8,11 @@ import '../flame.dart';
 import 'idle_session_ember.dart';
 
 /// Leading status mark of a session row: a live flame while the agent works,
-/// an oven-timer ping while the turn waits on the user, a green dot once the
-/// session is done, a cooling ember while it otherwise sits idle, else a dot
-/// in the status color. Ignites, rings and settles with a short transition.
+/// an oven-timer ping while the turn waits on the user, a blue pilot light
+/// while waking, twin simmering embers while background work runs after a turn,
+/// a green dot once the session is done, a cool hollow ring while asleep, a
+/// cooling ember while awake and idle, else a dot in the status color.
+/// Ignites, rings and settles with a short transition.
 class SessionStatusGlyph extends StatelessWidget {
   const SessionStatusGlyph({
     super.key,
@@ -18,6 +20,9 @@ class SessionStatusGlyph extends StatelessWidget {
     required this.color,
     this.lastActivityAt,
     this.done = false,
+    this.asleep = false,
+    this.waking = false,
+    this.inBackground = false,
     this.phase = 0,
     this.dormant = false,
   });
@@ -29,6 +34,15 @@ class SessionStatusGlyph extends StatelessWidget {
 
   /// The session is marked done: a settled green dot instead of the ember.
   final bool done;
+
+  /// The session's agent process is stopped to save memory.
+  final bool asleep;
+
+  /// The daemon is currently respawning and resuming this session's agent.
+  final bool waking;
+
+  /// The turn is idle while background tasks (subagents/commands) still run.
+  final bool inBackground;
 
   /// Dot color for the resting states (the row's status or done color).
   final Color color;
@@ -44,12 +58,6 @@ class SessionStatusGlyph extends StatelessWidget {
   Widget build(BuildContext context) {
     final SpeedDialColors colors = context.speedDialColors;
     final Widget glyph = switch (status) {
-      SessionStatus.running => Flame(
-        key: const ValueKey<String>('session-flame'),
-        size: 16,
-        phase: phase,
-        dormant: dormant,
-      ),
       SessionStatus.waitingPermission when dormant => _Dot(
         key: const ValueKey<String>('session-ping-dormant'),
         color: colors.idle,
@@ -58,9 +66,31 @@ class SessionStatusGlyph extends StatelessWidget {
         key: const ValueKey<String>('session-ping'),
         color: colors.waitingPermission,
       ),
+      SessionStatus.running => Flame(
+        key: const ValueKey<String>('session-flame'),
+        size: 16,
+        phase: phase,
+        dormant: dormant,
+      ),
+      _ when waking => Flame(
+        key: const ValueKey<String>('session-waking'),
+        size: 16,
+        phase: phase,
+        intensity: FlameIntensity.pilot,
+        dormant: dormant,
+      ),
+      SessionStatus.idle when inBackground => _SimmeringEmbers(
+        key: const ValueKey<String>('session-background'),
+        color: dormant ? colors.idle : colors.running,
+        dormant: dormant,
+      ),
       SessionStatus.idle when done => _DoneDot(
         key: const ValueKey<String>('session-done'),
         color: colors.success,
+      ),
+      SessionStatus.idle when asleep => _AsleepRing(
+        key: const ValueKey<String>('session-asleep'),
+        color: colors.idle,
       ),
       SessionStatus.idle when lastActivityAt != null => IdleSessionEmber(
         key: const ValueKey<String>('session-idle-ember'),
@@ -234,4 +264,132 @@ class _PingPainter extends CustomPainter {
   @override
   bool shouldRepaint(_PingPainter oldDelegate) =>
       oldDelegate.ring != ring || oldDelegate.color != color;
+}
+
+/// Cool, hollow ring marking a sleeping session whose agent process is stopped.
+/// Completely still: no ticker and no glow.
+class _AsleepRing extends StatelessWidget {
+  const _AsleepRing({super.key, required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Container(
+      width: 8,
+      height: 8,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: color.withValues(alpha: 0.72), width: 1.5),
+      ),
+    ),
+  );
+}
+
+/// Twin simmering embers marking a session whose turn ended while background
+/// work (subagents or background commands) still runs. Gently orbits and
+/// breathes while live; holds still under reduced motion or when dormant.
+class _SimmeringEmbers extends StatefulWidget {
+  const _SimmeringEmbers({
+    super.key,
+    required this.color,
+    required this.dormant,
+  });
+
+  final Color color;
+  final bool dormant;
+
+  @override
+  State<_SimmeringEmbers> createState() => _SimmeringEmbersState();
+}
+
+class _SimmeringEmbersState extends State<_SimmeringEmbers>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2200),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(_SimmeringEmbers oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.dormant != widget.dormant) _syncTicker();
+  }
+
+  void _syncTicker() {
+    final bool still =
+        widget.dormant || (MediaQuery.maybeDisableAnimationsOf(context) ?? false);
+    if (still) {
+      _pulse.stop();
+      _pulse.value = 0;
+    } else if (!_pulse.isAnimating) {
+      _pulse.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: CustomPaint(
+      painter: _SimmeringEmbersPainter(
+        pulse: _pulse,
+        color: widget.color,
+        dormant: widget.dormant,
+      ),
+      child: const SizedBox.expand(),
+    ),
+  );
+}
+
+class _SimmeringEmbersPainter extends CustomPainter {
+  _SimmeringEmbersPainter({
+    required this.pulse,
+    required this.color,
+    required this.dormant,
+  }) : super(repaint: pulse);
+
+  final Animation<double> pulse;
+  final Color color;
+  final bool dormant;
+  final Paint _dot = Paint();
+  final Paint _halo = Paint();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = size.center(Offset.zero);
+    final double phase = pulse.value * math.pi * 2;
+    const double spread = 3.8;
+    final double bob = dormant ? 0.0 : math.sin(phase) * 1.3;
+    final Offset a = center + Offset(-spread, -bob);
+    final Offset b = center + Offset(spread, bob);
+    final double glowA = dormant ? 0.0 : 0.5 + 0.5 * math.sin(phase);
+    final double glowB = dormant ? 0.0 : 1.0 - glowA;
+    if (!dormant) {
+      _halo.color = color.withValues(alpha: 0.16 + 0.18 * glowA);
+      canvas.drawCircle(a, 3.1 + 0.6 * glowA, _halo);
+      _halo.color = color.withValues(alpha: 0.16 + 0.18 * glowB);
+      canvas.drawCircle(b, 3.1 + 0.6 * glowB, _halo);
+    }
+    _dot.color = color.withValues(alpha: dormant ? 0.7 : 0.72 + 0.28 * glowA);
+    canvas.drawCircle(a, 2.0 + 0.25 * glowA, _dot);
+    _dot.color = color.withValues(alpha: dormant ? 0.7 : 0.72 + 0.28 * glowB);
+    canvas.drawCircle(b, 2.0 + 0.25 * glowB, _dot);
+  }
+
+  @override
+  bool shouldRepaint(_SimmeringEmbersPainter oldDelegate) =>
+      oldDelegate.pulse != pulse ||
+      oldDelegate.color != color ||
+      oldDelegate.dormant != dormant;
 }

@@ -79,6 +79,7 @@ class LocalDaemon {
     String? dbPath,
     int? autoArchiveHours,
     int? autoArchiveKeep,
+    int? autoSleepMinutes,
   }) async {
     final String token = (authToken ?? '').trim();
     if (!_isLoopback(host) && token.isEmpty) {
@@ -91,6 +92,7 @@ class LocalDaemon {
     final DaemonConfig config = DaemonConfig.load(
       autoArchiveHours: autoArchiveHours,
       autoArchiveKeep: autoArchiveKeep,
+      autoSleepMinutes: autoSleepMinutes,
     );
     final String resolvedDb =
         dbPath ??
@@ -106,12 +108,17 @@ class LocalDaemon {
       environmentProvider: store.daemonEnvironment,
     );
     final git = GitService();
+    final int effectiveAutoSleepMinutes =
+        autoSleepMinutes ??
+        store.getAutoSleepMinutes() ??
+        config.autoSleepMinutes;
     final engine = SessionEngine(
       store: store,
       providers: providers,
       git: git,
       autoArchiveAfter: config.autoArchiveAfter,
       autoArchiveKeep: config.autoArchiveKeep,
+      autoSleepAfter: Duration(minutes: effectiveAutoSleepMinutes),
     );
     final pr = PrService();
 

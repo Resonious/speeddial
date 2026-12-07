@@ -68,13 +68,72 @@ class _LiveSession {
     required this.session,
     required this.client,
     required this.providerSessionId,
+    required this.canLoadSession,
     this.modelConfigId,
     this.thinkingConfigId,
-  });
+    DateTime? lastIdleAt,
+  }) : lastIdleAt = lastIdleAt ?? DateTime.now().toUtc();
 
   Session session;
   final AgentClient client;
   final String providerSessionId;
+
+  /// Whether the provider advertised `loadSession` support on initialization.
+  /// Only load-capable sessions can sleep without losing conversation state.
+  final bool canLoadSession;
+
+  /// When this live agent last became idle (created, resumed, finished a turn,
+  /// or finished background activity). Drives automatic idle sleep.
+  DateTime lastIdleAt;
+
+  /// Running background provider activities (`subagent`, `task`, `background`),
+  /// keyed by activity id → display title.
+  final Map<String, String> backgroundActivities = <String, String>{};
+
+  /// Running background tool tasks (background Bash commands, async subagents,
+  /// Claude `_meta.claudeCode.task`), keyed by task/tool id → display title.
+  final Map<String, String> backgroundToolTasks = <String, String>{};
+
+  /// True while the agent is streaming updates outside a client turn (for
+  /// example, OMP waking up to process a finished subagent).
+  bool backgroundTurnActive = false;
+  String? backgroundTurnTitle;
+  Timer? backgroundTurnTimer;
+
+  bool get hasBackgroundWork =>
+      backgroundActivities.isNotEmpty ||
+      backgroundToolTasks.isNotEmpty ||
+      backgroundTurnActive;
+
+  List<String> activeBackgroundTaskTitles() {
+    final List<String> titles = <String>[];
+    final Set<String> seen = <String>{};
+    void addTitle(String raw) {
+      final String title = raw.trim();
+      if (title.isEmpty) return;
+      if (seen.add(title)) titles.add(title);
+    }
+
+    for (final String title in backgroundActivities.values) {
+      addTitle(title);
+    }
+    for (final String title in backgroundToolTasks.values) {
+      addTitle(title);
+    }
+    if (backgroundTurnActive && titles.isEmpty) {
+      addTitle(backgroundTurnTitle ?? 'Working in background');
+    }
+    return List<String>.unmodifiable(titles);
+  }
+
+  void clearBackgroundState() {
+    backgroundTurnTimer?.cancel();
+    backgroundTurnTimer = null;
+    backgroundTurnActive = false;
+    backgroundTurnTitle = null;
+    backgroundActivities.clear();
+    backgroundToolTasks.clear();
+  }
 
   /// The config option id of the provider's model, null when the provider
   /// exposes none.
@@ -189,13 +248,17 @@ class SessionEngine {
     Duration autoArchiveAfter = const Duration(hours: 72),
     int autoArchiveKeep = 5,
     Duration autoArchiveCheckInterval = const Duration(minutes: 1),
+    Duration autoSleepAfter = const Duration(minutes: kDefaultAutoSleepMinutes),
+    Duration backgroundTurnSettleDuration = const Duration(seconds: 10),
   }) : _store = store, // ignore: prefer_initializing_formals
        _providers = providers, // ignore: prefer_initializing_formals
        _git = git, // ignore: prefer_initializing_formals
        _onTurnComplete = onTurnComplete, // ignore: prefer_initializing_formals
        _autoArchiveAfter = autoArchiveAfter,
        _autoArchiveKeep = autoArchiveKeep,
-       _autoArchiveCheckInterval = autoArchiveCheckInterval {
+       _autoArchiveCheckInterval = autoArchiveCheckInterval,
+       _autoSleepAfter = autoSleepAfter,
+       _backgroundTurnSettleDuration = backgroundTurnSettleDuration {
     if (autoArchiveAfter.isNegative) {
       throw ArgumentError.value(autoArchiveAfter, 'autoArchiveAfter');
     }
@@ -208,12 +271,45 @@ class SessionEngine {
         'autoArchiveCheckInterval',
       );
     }
+    if (autoSleepAfter.isNegative) {
+      throw ArgumentError.value(autoSleepAfter, 'autoSleepAfter');
+    }
+    if (backgroundTurnSettleDuration <= Duration.zero) {
+      throw ArgumentError.value(
+        backgroundTurnSettleDuration,
+        'backgroundTurnSettleDuration',
+      );
+    }
   }
 
   final Duration _autoArchiveAfter;
   final int _autoArchiveKeep;
   final Duration _autoArchiveCheckInterval;
-  Timer? _autoArchiveTimer;
+  Duration _autoSleepAfter;
+  final Duration _backgroundTurnSettleDuration;
+  Timer? _housekeepingTimer;
+
+  /// Monotonic timestamps for runtime-only state changes (sleep, wake,
+  /// background tasks) so clients never overwrite newer runtime state with
+  /// an older persisted `updatedAt`.
+  final Map<String, DateTime> _runtimeUpdatedAt = <String, DateTime>{};
+
+  /// Current idle-sleep timeout in whole minutes (0 disables automatic sleep).
+  int get autoSleepMinutes => _autoSleepAfter.inMinutes;
+
+  /// Updates the idle-sleep timeout at runtime and adjusts housekeeping.
+  void setAutoSleepMinutes(int minutes) {
+    if (minutes < 0 || Duration(minutes: minutes).inMinutes != minutes) {
+      throw ArgumentError.value(minutes, 'minutes');
+    }
+    _autoSleepAfter = Duration(minutes: minutes);
+    if (!_restarting) {
+      _syncHousekeepingTimer();
+      if (_autoSleepAfter > Duration.zero) {
+        unawaited(sleepInactiveSessions());
+      }
+    }
+  }
 
   final DaemonStore _store;
 
@@ -246,6 +342,7 @@ class SessionEngine {
       _live.values.any(
         (live) =>
             live.turn != null ||
+            live.hasBackgroundWork ||
             live.session.status == SessionStatus.running ||
             live.session.status == SessionStatus.waitingPermission,
       );
@@ -374,8 +471,10 @@ class SessionEngine {
     _mcpReloadPending.remove(sessionId);
     _environmentReloadPending.remove(sessionId);
     live.closed = true;
+    live.clearBackgroundState();
     await live.updatesSubscription?.cancel();
     await live.client.dispose();
+    _broadcastRuntimeState(sessionId);
     return true;
   }
 
@@ -450,16 +549,24 @@ class SessionEngine {
         _eventsController.add((sessionId: session.id, seq: seq, event: event));
       }
       if (!_sessionChangesController.isClosed) {
-        _sessionChangesController.add(updated);
+        _sessionChangesController.add(decorateSession(updated));
       }
     }
-    _autoArchiveTimer?.cancel();
+    _syncHousekeepingTimer();
     if (_autoArchiveAfter > Duration.zero && !_restarting) {
       _checkAutoArchive();
-      _autoArchiveTimer = Timer.periodic(
-        _autoArchiveCheckInterval,
-        (_) => _checkAutoArchive(),
-      );
+    }
+  }
+
+  void _syncHousekeepingTimer() {
+    _housekeepingTimer?.cancel();
+    _housekeepingTimer = null;
+    if (_restarting) return;
+    if (_autoArchiveAfter > Duration.zero || _autoSleepAfter > Duration.zero) {
+      _housekeepingTimer = Timer.periodic(_autoArchiveCheckInterval, (_) {
+        if (_autoArchiveAfter > Duration.zero) _checkAutoArchive();
+        if (_autoSleepAfter > Duration.zero) _checkAutoSleep();
+      });
     }
   }
 
@@ -469,6 +576,81 @@ class SessionEngine {
     } on Object catch (error, stack) {
       stderr.writeln('speeddial: automatic archival failed: $error\n$stack');
     }
+  }
+
+  void _checkAutoSleep() {
+    unawaited(
+      sleepInactiveSessions().catchError((Object error, StackTrace stack) {
+        stderr.writeln('speeddial: automatic sleep failed: $error\n$stack');
+        return 0;
+      }),
+    );
+  }
+
+  /// Puts eligible idle, resumable sessions to sleep to free agent memory.
+  /// Runs once a minute even without connected clients.
+  Future<int> sleepInactiveSessions({DateTime? now}) async {
+    if (_restarting || _clearingArchive || _autoSleepAfter == Duration.zero) {
+      return 0;
+    }
+    final DateTime cutoff = (now ?? DateTime.now().toUtc()).subtract(
+      _autoSleepAfter,
+    );
+    final List<_LiveSession> candidates = <_LiveSession>[];
+    for (final _LiveSession live in _live.values.toList(growable: false)) {
+      if (_canAutoSleep(live, cutoff)) {
+        candidates.add(live);
+      }
+    }
+    int slept = 0;
+    for (final _LiveSession live in candidates) {
+      if (!identical(_live[live.sessionId], live) ||
+          !_canAutoSleep(live, cutoff)) {
+        continue;
+      }
+      await _disposeLiveAsleep(live);
+      slept++;
+    }
+    return slept;
+  }
+
+  bool _canAutoSleep(_LiveSession live, DateTime cutoff) {
+    final String sessionId = live.sessionId;
+    if (live.closed || live.client.isClosed) return false;
+    if (!live.canLoadSession) return false;
+    if (live.turn != null || live.maintaining) return false;
+    if (live.pendingPermissions.isNotEmpty) return false;
+    if (live.hasBackgroundWork) return false;
+    if (_preparations.containsKey(sessionId) ||
+        _resuming.containsKey(sessionId)) {
+      return false;
+    }
+    if (_hasPendingQueue(sessionId)) return false;
+    final Session? stored = _store.getSession(sessionId);
+    if (stored == null ||
+        stored.preparing ||
+        stored.status == SessionStatus.running ||
+        stored.status == SessionStatus.waitingPermission ||
+        stored.status == SessionStatus.closed) {
+      return false;
+    }
+    return !live.lastIdleAt.isAfter(cutoff);
+  }
+
+  Future<void> _disposeLiveAsleep(_LiveSession live) async {
+    final String sessionId = live.sessionId;
+    if (!identical(_live[sessionId], live)) return;
+    _live.remove(sessionId);
+    _mcpReloadPending.remove(sessionId);
+    _environmentReloadPending.remove(sessionId);
+    live.closed = true;
+    live.clearBackgroundState();
+    _toolCalls.remove(sessionId);
+    _toolCallImages.remove(sessionId);
+    await live.updatesSubscription?.cancel();
+    await live.client.dispose();
+    await live.worktreeUpdates;
+    _broadcastRuntimeState(sessionId);
   }
 
   /// Archives eligible sessions using daemon-owned conversation activity.
@@ -489,10 +671,14 @@ class SessionEngine {
       if (_preparations.containsKey(session.id) ||
           _resuming.containsKey(session.id) ||
           live?.turn != null ||
+          live?.hasBackgroundWork == true ||
           live?.pendingPermissions.isNotEmpty == true) {
         continue;
       }
       _persistSession(_withArchived(session, true));
+      if (live != null && !live.closed) {
+        unawaited(_disposeLiveAsleep(live));
+      }
     }
   }
 
@@ -654,7 +840,9 @@ class SessionEngine {
       'updatedAt': DateTime.now().toUtc().toIso8601String(),
     });
     _store.updateSession(updated);
-    _sessionChangesController.add(updated);
+    if (!_sessionChangesController.isClosed) {
+      _sessionChangesController.add(decorateSession(updated));
+    }
   }
 
   // Defer the work until after sessions.create has published session.created.
@@ -941,10 +1129,11 @@ class SessionEngine {
         );
       }
     }, providerSessionId: nativeSessionId);
+    final Session decorated = decorateSession(baseSession);
     if (!_sessionChangesController.isClosed) {
-      _sessionChangesController.add(baseSession);
+      _sessionChangesController.add(decorated);
     }
-    return baseSession;
+    return decorated;
   });
 
   /// Starts the ACP side of an already validated protocol session, adopts its
@@ -978,11 +1167,13 @@ class SessionEngine {
     final client = _spawnAgent(baseSession);
     if (preparation != null) preparation.client = client;
     final String providerSessionId;
+    final bool canLoadSession;
     final Session session;
     ({String configId, String? current, List<String> levels})? modelOption;
     ({String configId, String? current, List<String> levels})? thinking;
     try {
       final info = await client.initialized;
+      canLoadSession = info.agentCapabilities['loadSession'] == true;
       // Advertised login methods do not mean authentication is required.
       // Use the agent's existing credentials; terminal login methods (Claude)
       // cannot be invoked through the ACP authenticate RPC.
@@ -1077,15 +1268,17 @@ class SessionEngine {
       session: _store.getSession(session.id)!,
       client: client,
       providerSessionId: providerSessionId,
+      canLoadSession: canLoadSession,
       modelConfigId: modelOption?.configId,
       thinkingConfigId: thinking?.configId,
     );
     _live[session.id] = live;
     _subscribeToUpdates(live);
+    final Session decorated = decorateSession(live.session);
     if (!_sessionChangesController.isClosed) {
-      _sessionChangesController.add(live.session);
+      _sessionChangesController.add(decorated);
     }
-    return live.session;
+    return decorated;
   }
 
   /// Copies visible history and attachment payloads into a fork. Event
@@ -1461,15 +1654,7 @@ class SessionEngine {
       _environmentReloadPending.remove(sessionId);
       if (parked) live = null;
     }
-    live ??= await _resuming.putIfAbsent(
-      sessionId,
-      () => _resume(sessionId).whenComplete(() {
-        // Block body, not `=>`: Map.remove returns the removed value, and
-        // here that value is this very future — returning it would make
-        // whenComplete await itself and never complete.
-        _resuming.remove(sessionId);
-      }),
-    );
+    live ??= await _resumeSession(sessionId);
     if (live.turn != null) {
       if (queue && fromQueue == null && !live.maintaining) {
         return _enqueue(sessionId, text, attachments, preparedAttachments);
@@ -1844,19 +2029,40 @@ class SessionEngine {
     }
     final _LiveSession? current = _live[sessionId];
     if (current != null && !current.client.isClosed) return current;
-    return _resuming.putIfAbsent(
-      sessionId,
-      () => _resume(sessionId).whenComplete(() {
+    return _resumeSession(sessionId);
+  }
+
+  /// Shared resume entry point used by [sendMessage], [_commandSession], and
+  /// [wakeSession]. Deduplicates concurrent resumes and broadcasts `waking`
+  /// state transitions to all clients.
+  Future<_LiveSession> _resumeSession(String sessionId) {
+    final Future<_LiveSession>? existing = _resuming[sessionId];
+    if (existing != null) return existing;
+    late final Future<_LiveSession> future;
+    future = _resume(sessionId).whenComplete(() {
+      if (identical(_resuming[sessionId], future)) {
         _resuming.remove(sessionId);
-      }),
-    );
+      }
+      _broadcastRuntimeState(sessionId);
+    });
+    _resuming[sessionId] = future;
+    _broadcastRuntimeState(sessionId);
+    return future;
   }
 
   /// Discovers operations offered by the active native transport. Ante adds
-  /// its current session skills; Codex exposes app-server operations.
+  /// its current session skills; Codex exposes app-server operations. Does not
+  /// wake a sleeping session.
   Future<List<NativeCommand>> availableCommands(String sessionId) async {
-    if (_store.getSession(sessionId)?.preparing == true) return const [];
-    final _LiveSession live = await _commandSession(sessionId);
+    final Session? stored = _store.getSession(sessionId);
+    if (stored == null) {
+      throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
+    }
+    if (stored.preparing) return const <NativeCommand>[];
+    final _LiveSession? live = _live[sessionId];
+    if (live == null || live.closed || live.client.isClosed) {
+      return const <NativeCommand>[];
+    }
     final AgentClient client = live.client;
     if (client is! NativeCommandClient) return const <NativeCommand>[];
     return (client as NativeCommandClient).availableCommands(
@@ -2299,9 +2505,11 @@ class SessionEngine {
         (spec.protocol == ProviderProtocol.codex && pendingFork);
     final AgentClient client = _spawnAgent(session);
     var providerSessionId = storedProviderSessionId;
+    final bool canLoadSession;
     final List<AcpConfigOption> configOptions;
     try {
       final InitializeResult info = await client.initialized;
+      canLoadSession = info.agentCapabilities['loadSession'] == true;
       // Advertised login methods do not mean authentication is required.
       // Use the agent's existing credentials; terminal login methods (Claude)
       // cannot be invoked through the ACP authenticate RPC.
@@ -2384,6 +2592,7 @@ class SessionEngine {
       session: session,
       client: client,
       providerSessionId: providerSessionId,
+      canLoadSession: canLoadSession,
       modelConfigId: modelOption?.configId,
       thinkingConfigId: thinkingOption?.configId,
     );
@@ -2603,8 +2812,98 @@ class SessionEngine {
   Future<Session> pin(String sessionId, bool pinned) =>
       _updateSession(sessionId, (session) => _withPinned(session, pinned));
 
-  Future<Session> archive(String sessionId, bool archived) =>
-      _updateSession(sessionId, (session) => _withArchived(session, archived));
+  Future<Session> archive(String sessionId, bool archived) async {
+    final Session updated = await _updateSession(
+      sessionId,
+      (session) => _withArchived(session, archived),
+    );
+    if (archived) {
+      final _LiveSession? live = _live[sessionId];
+      if (live != null &&
+          !live.closed &&
+          live.turn == null &&
+          !live.maintaining &&
+          live.pendingPermissions.isEmpty &&
+          !_preparations.containsKey(sessionId) &&
+          !_resuming.containsKey(sessionId)) {
+        await _disposeLiveAsleep(live);
+        return decorateSession(_store.getSession(sessionId) ?? updated);
+      }
+    }
+    return updated;
+  }
+
+  /// Stops a live session's agent process to free memory while keeping its
+  /// transcript, worktree, notes, and settings intact. Idempotent when already
+  /// asleep. Stops any background work owned by that agent process.
+  Future<Session> sleepSession(String sessionId) => _withSessionOperation(() async {
+    final Session? session = _store.getSession(sessionId);
+    if (session == null) {
+      throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
+    }
+    if (session.status == SessionStatus.closed) {
+      throw DaemonError(kErrConflict, 'Session "$sessionId" is closed');
+    }
+    if (session.preparing || _preparations.containsKey(sessionId)) {
+      throw DaemonError(kErrConflict, 'Session "$sessionId" is still preparing');
+    }
+    if (_resuming.containsKey(sessionId)) {
+      throw DaemonError(kErrConflict, 'Session "$sessionId" is currently waking');
+    }
+    final _LiveSession? live = _live[sessionId];
+    if (live == null || live.closed || live.client.isClosed) {
+      return decorateSession(session);
+    }
+    if (live.turn != null ||
+        live.maintaining ||
+        live.pendingPermissions.isNotEmpty ||
+        session.status == SessionStatus.running ||
+        session.status == SessionStatus.waitingPermission) {
+      throw DaemonError(
+        kErrConflict,
+        'Cancel the active turn before putting session "$sessionId" to sleep',
+      );
+    }
+    if (!live.canLoadSession) {
+      throw DaemonError(
+        kErrConflict,
+        'Provider "${session.providerId}" cannot resume sessions, so this '
+        'session cannot sleep',
+      );
+    }
+    await _disposeLiveAsleep(live);
+    return decorateSession(_store.getSession(sessionId) ?? session);
+  });
+
+  /// Wakes a sleeping session without sending a message by respawning its
+  /// agent and resuming through the provider transport. Idempotent when awake.
+  Future<Session> wakeSession(String sessionId) => _withSessionOperation(() async {
+    final Session? session = _store.getSession(sessionId);
+    if (session == null) {
+      throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
+    }
+    if (session.status == SessionStatus.closed) {
+      throw DaemonError(
+        kErrConflict,
+        'Session "$sessionId" is closed; create a new session',
+      );
+    }
+    if (session.archived) {
+      throw DaemonError(
+        kErrConflict,
+        'Restore archived session "$sessionId" before waking it',
+      );
+    }
+    if (session.preparing || _preparations.containsKey(sessionId)) {
+      throw DaemonError(kErrConflict, 'Session "$sessionId" is still preparing');
+    }
+    final _LiveSession? current = _live[sessionId];
+    if (current != null && !current.closed && !current.client.isClosed) {
+      return decorateSession(session);
+    }
+    await _resumeSession(sessionId);
+    return decorateSession(_store.getSession(sessionId) ?? session);
+  });
 
   bool _isSessionBusy(String sessionId) {
     final Session? session = _store.getSession(sessionId);
@@ -2664,6 +2963,7 @@ class SessionEngine {
     final _LiveSession? live = _live.remove(sessionId);
     if (live == null) return;
     live.closed = true;
+    live.clearBackgroundState();
     _expirePendingPermissions(live, 'Archived session deleted');
     _toolCalls.remove(sessionId);
     _toolCallImages.remove(sessionId);
@@ -2684,7 +2984,7 @@ class SessionEngine {
       throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
     }
     if (!session.done || session.completionRevision != completionRevision) {
-      return session;
+      return decorateSession(session);
     }
     return _updateSession(sessionId, (current) => _withDone(current, false));
   }
@@ -2917,6 +3217,7 @@ class SessionEngine {
     }
     if (live != null) {
       live.closed = true;
+      live.clearBackgroundState();
       // Expire parked permissions first: a stale respondPermission must not
       // observe them as resolvable once the session is gone.
       _expirePendingPermissions(live, 'Session deleted');
@@ -2926,6 +3227,7 @@ class SessionEngine {
       await live.client.dispose();
       await live.worktreeUpdates;
     }
+    _runtimeUpdatedAt.remove(sessionId);
     _queues.remove(sessionId);
     _store.deleteSession(sessionId);
     if (!_sessionRemovalsController.isClosed) {
@@ -2935,8 +3237,8 @@ class SessionEngine {
 
   /// Kills every agent process and closes the broadcast streams.
   Future<void> dispose() async {
-    _autoArchiveTimer?.cancel();
-    _autoArchiveTimer = null;
+    _housekeepingTimer?.cancel();
+    _housekeepingTimer = null;
     _restarting = true;
     try {
       await _archiveClearTask;
@@ -2953,12 +3255,14 @@ class SessionEngine {
     await Future.wait(preparations.map((preparation) => preparation.task));
     for (final live in _live.values) {
       live.closed = true;
+      live.clearBackgroundState();
       _expirePendingPermissions(live, 'Daemon shutting down');
       await live.updatesSubscription?.cancel();
       await live.client.dispose();
       await live.worktreeUpdates;
     }
     _live.clear();
+    _runtimeUpdatedAt.clear();
     await Future.wait(_turnNotifications.toList());
     _toolCalls.clear();
     _toolCallImages.clear();
@@ -2996,6 +3300,10 @@ class SessionEngine {
     _toolCallImages[sessionId] = <String, Attachment>{};
     live.agentResponded = false;
     live.agentWorked = false;
+    live.backgroundTurnTimer?.cancel();
+    live.backgroundTurnTimer = null;
+    live.backgroundTurnActive = false;
+    live.backgroundTurnTitle = null;
     live.activityIds.clear();
     live.adoptedWorktreeCalls.clear();
     _breakSyntheticContent(live);
@@ -3047,6 +3355,7 @@ class SessionEngine {
         _store.setForkContextSeq(live.sessionId, null);
       }
       _emit(live, TurnCompleteEvent(stopReason: result.stopReason));
+      live.lastIdleAt = DateTime.now().toUtc();
       _setStatus(live, SessionStatus.idle, activity: true, completed: true);
       final String finalText = live.finalReply?.text ?? '';
       final bool finished = result.stopReason != 'cancelled';
@@ -3090,6 +3399,7 @@ class SessionEngine {
       return false;
     } finally {
       live.finalReply = null;
+      live.lastIdleAt = DateTime.now().toUtc();
       // The client normally ends the wait through its busyWaitChanged
       // callback; this closes it even if that report was lost.
       _endBusyWait(live);
@@ -3123,16 +3433,259 @@ class SessionEngine {
   void _subscribeToUpdates(_LiveSession live) {
     live.updatesSubscription = live.client
         .sessionUpdates(live.providerSessionId)
-        .listen((update) {
-          if (live.closed) return;
-          final SessionEvent? event = _mapUpdate(live, update);
-          if (event == null) return;
-          // Streamed output while the prompt is parked behind the agent's
-          // own background turn means the agent accepted the message and
-          // started working on it: close the wait indicator.
-          _endBusyWait(live);
-          _emit(live, event);
-        });
+        .listen(
+          (update) {
+            if (live.closed) return;
+            final List<String> priorBackground =
+                live.activeBackgroundTaskTitles();
+            final SessionEvent? event = _mapUpdate(live, update);
+            if (live.turn == null) {
+              live.lastIdleAt = DateTime.now().toUtc();
+              _observeBetweenTurnUpdate(live, update, event);
+            }
+            if (event != null) {
+              // Streamed output while the prompt is parked behind the agent's
+              // own background turn means the agent accepted the message and
+              // started working on it: close the wait indicator.
+              _endBusyWait(live);
+              _emit(live, event);
+            }
+            final List<String> nextBackground =
+                live.activeBackgroundTaskTitles();
+            if (!_sameStringLists(priorBackground, nextBackground)) {
+              if (nextBackground.isEmpty) {
+                live.lastIdleAt = DateTime.now().toUtc();
+              }
+              _broadcastRuntimeState(live.sessionId);
+            }
+          },
+          onDone: () => _onAgentStreamClosed(live),
+        );
+  }
+
+  /// Cleans up a live session whose agent process exited unexpectedly while
+  /// idle, broadcasting `asleep: true` and clearing stale background tasks.
+  void _onAgentStreamClosed(_LiveSession live) {
+    if (live.closed) return;
+    if (!identical(_live[live.sessionId], live)) return;
+    if (live.turn != null) {
+      // An active turn handles its own process-exit error and cleanup.
+      return;
+    }
+    _live.remove(live.sessionId);
+    _mcpReloadPending.remove(live.sessionId);
+    _environmentReloadPending.remove(live.sessionId);
+    live.closed = true;
+    live.clearBackgroundState();
+    _expirePendingPermissions(live, 'Agent process ended');
+    _toolCalls.remove(live.sessionId);
+    _toolCallImages.remove(live.sessionId);
+    unawaited(live.client.dispose());
+    _broadcastRuntimeState(live.sessionId);
+  }
+
+  void _observeBetweenTurnUpdate(
+    _LiveSession live,
+    AcpSessionUpdate update,
+    SessionEvent? event,
+  ) {
+    final bool activeSignal = switch (update) {
+      AcpAgentMessageChunk() || AcpAgentThoughtChunk() || AcpPlan() => true,
+      AcpToolCall() => true,
+      AcpToolCallUpdate() =>
+        event is ToolCallEvent &&
+            (event.toolCall.status == ToolCallStatus.pending ||
+                event.toolCall.status == ToolCallStatus.running),
+      _ => false,
+    };
+    if (!activeSignal) return;
+    live.backgroundTurnActive = true;
+    if (event is ToolCallEvent && event.toolCall.title.trim().isNotEmpty) {
+      live.backgroundTurnTitle = event.toolCall.title.trim();
+    }
+    live.backgroundTurnTimer?.cancel();
+    live.backgroundTurnTimer = Timer(_backgroundTurnSettleDuration, () {
+      if (live.closed || !identical(_live[live.sessionId], live)) return;
+      if (!live.backgroundTurnActive) return;
+      live.backgroundTurnActive = false;
+      live.backgroundTurnTitle = null;
+      live.backgroundTurnTimer = null;
+      live.lastIdleAt = DateTime.now().toUtc();
+      _broadcastRuntimeState(live.sessionId);
+    });
+  }
+
+  static final RegExp _kClaudeBackgroundId = RegExp(
+    r'(?:Command running in background with ID:\s*|was moved to the background \(ID:\s*)([^\s.)]+)',
+  );
+
+  static String _backgroundTaskTitle(ToolCall toolCall) {
+    final Object? rawInput = toolCall.rawInput;
+    if (rawInput is Map) {
+      final Object? description = rawInput['description'];
+      if (description is String && description.trim().isNotEmpty) {
+        return _collapseWhitespace(description);
+      }
+      final Object? command = rawInput['command'];
+      if (command is String && command.trim().isNotEmpty) {
+        return _collapseWhitespace(command);
+      }
+    }
+    return _collapseWhitespace(toolCall.title);
+  }
+
+  static String _collapseWhitespace(String value) {
+    final String collapsed = value.trim().replaceAll(RegExp(r'\s+'), ' ');
+    return collapsed.length <= 120
+        ? collapsed
+        : '${collapsed.substring(0, 119)}…';
+  }
+
+  static String _toolCallText(ToolCall toolCall) {
+    final StringBuffer buffer = StringBuffer();
+    for (final ToolCallContent block in toolCall.content) {
+      if (block is ToolCallText && block.text.isNotEmpty) {
+        if (buffer.isNotEmpty) buffer.writeln();
+        buffer.write(block.text);
+      }
+    }
+    return buffer.toString();
+  }
+
+  static String? _backgroundTaskIdFromOutput(ToolCall toolCall) {
+    final Object? rawOutput = toolCall.rawOutput;
+    if (rawOutput is Map) {
+      for (final String key in const <String>[
+        'taskId',
+        'task_id',
+        'backgroundTaskId',
+        'agentId',
+        'agent_id',
+        'sessionID',
+      ]) {
+        final Object? value = rawOutput[key];
+        if (value is String && value.isNotEmpty) return value;
+      }
+      final Object? metadata = rawOutput['metadata'];
+      if (metadata is Map) {
+        final Object? sessionId = metadata['sessionID'] ?? metadata['taskId'];
+        if (sessionId is String && sessionId.isNotEmpty) return sessionId;
+      }
+    }
+    final String text = _toolCallText(toolCall);
+    final RegExpMatch? match = _kClaudeBackgroundId.firstMatch(text);
+    if (match != null) return match.group(1);
+    return null;
+  }
+
+  static String? _stoppedTaskId(ToolCall toolCall) {
+    final String lowered = toolCall.title.toLowerCase();
+    if (!lowered.contains('taskstop') &&
+        !lowered.contains('killshell') &&
+        !lowered.contains('stop_task') &&
+        !lowered.contains('stop task')) {
+      return null;
+    }
+    final Object? rawInput = toolCall.rawInput;
+    if (rawInput is Map) {
+      for (final String key in const <String>[
+        'task_id',
+        'taskId',
+        'shell_id',
+        'shellId',
+        'id',
+      ]) {
+        final Object? value = rawInput[key];
+        if (value is String && value.isNotEmpty) return value;
+      }
+    }
+    return null;
+  }
+
+  void _observeBackgroundTool(
+    _LiveSession live,
+    ToolCall toolCall, {
+    Map<String, Object?>? meta,
+  }) {
+    if (meta != null) {
+      final Object? cc = meta['claudeCode'];
+      if (cc is Map) {
+        final Object? task = cc['task'];
+        if (task is Map) {
+          final String? id = task['id'] as String?;
+          final String? status = task['status'] as String?;
+          if (id != null && id.isNotEmpty && status != null) {
+            if (status == 'running') {
+              live.backgroundToolTasks[id] = _backgroundTaskTitle(toolCall);
+              return;
+            } else if (status == 'completed' ||
+                status == 'failed' ||
+                status == 'killed' ||
+                status == 'stopped') {
+              live.backgroundToolTasks.remove(id);
+              live.backgroundToolTasks.remove(toolCall.id);
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    final String? stoppedId = _stoppedTaskId(toolCall);
+    if (stoppedId != null && toolCall.status == ToolCallStatus.completed) {
+      live.backgroundToolTasks.remove(stoppedId);
+      live.backgroundActivities.remove(stoppedId);
+      live.backgroundActivities.remove('ante-task-$stoppedId');
+      return;
+    }
+
+    final Object? rawInput = toolCall.rawInput;
+    final bool inputRequestsBackground =
+        rawInput is Map &&
+        (rawInput['run_in_background'] == true ||
+            rawInput['background'] == true);
+    final String text = _toolCallText(toolCall);
+    final bool outputLaunchedBackground =
+        _kClaudeBackgroundId.hasMatch(text) ||
+        text.startsWith('Async agent launched') ||
+        text.startsWith('The subagent is working in the background');
+
+    if (toolCall.status == ToolCallStatus.failed) {
+      live.backgroundToolTasks.remove(toolCall.id);
+      return;
+    }
+
+    if (inputRequestsBackground || outputLaunchedBackground) {
+      final String? extractedId = _backgroundTaskIdFromOutput(toolCall);
+      if (extractedId != null && extractedId != toolCall.id) {
+        live.backgroundToolTasks.remove(toolCall.id);
+        live.backgroundToolTasks[extractedId] = _backgroundTaskTitle(toolCall);
+      } else {
+        live.backgroundToolTasks[toolCall.id] = _backgroundTaskTitle(toolCall);
+      }
+    }
+  }
+
+  void _observeBackgroundActivity(_LiveSession live, AcpAgentActivityUpdate activity) {
+    if (activity.id == _busyWaitActivityId || activity.id.contains('-step-')) {
+      return;
+    }
+    if (activity.kind != 'subagent' &&
+        activity.kind != 'task' &&
+        activity.kind != 'background') {
+      return;
+    }
+    if (activity.status == 'running') {
+      live.backgroundActivities[activity.id] = activity.title;
+    } else {
+      live.backgroundActivities.remove(activity.id);
+      if (activity.id.startsWith('ante-task-')) {
+        live.backgroundToolTasks.remove(
+          activity.id.substring('ante-task-'.length),
+        );
+      }
+      live.backgroundToolTasks.remove(activity.id);
+    }
   }
 
   /// Activity id of the busy-wait indicator; one row per live session,
@@ -3489,6 +4042,7 @@ class SessionEngine {
         )[mapped.id] = mapped;
         _observeWorktree(live, mapped);
         _observePullRequest(live, mapped);
+        _observeBackgroundTool(live, mapped, meta: toolCall.meta);
         return ToolCallEvent(toolCall: boundInitialToolCallForEmit(mapped));
       case final AcpToolCallUpdate toolCallUpdate:
         final toolCallId = toolCallUpdate.toolCallId;
@@ -3529,6 +4083,7 @@ class SessionEngine {
         // stays complete so the terminal event can carry a bounded preview.
         _observeWorktree(live, merged);
         _observePullRequest(live, merged);
+        _observeBackgroundTool(live, merged, meta: toolCallUpdate.meta);
         return ToolCallEvent(toolCall: trimToolCallUpdateForEmit(merged));
       case final AcpPlan plan:
         _breakSyntheticContent(live);
@@ -3539,6 +4094,7 @@ class SessionEngine {
         if (live.activityIds.add(activity.id)) {
           _breakSyntheticContent(live);
         }
+        _observeBackgroundActivity(live, activity);
         return AgentActivityEvent(
           activity: AgentActivity(
             id: activity.id,
@@ -3779,6 +4335,93 @@ class SessionEngine {
   // Metadata / persistence helpers
   // -------------------------------------------------------------------------
 
+  /// Overlays live runtime process state (`asleep`, `canSleep`, `waking`,
+  /// `backgroundTasks`) onto a persisted [Session].
+  Session decorateSession(Session session) {
+    final _LiveSession? live = _live[session.id];
+    final bool hasLive = live != null && !live.closed && !live.client.isClosed;
+    final bool waking = _resuming.containsKey(session.id);
+    final bool resumable =
+        _store.providerSessionIdOf(session.id) != null ||
+        _store.forkContextSeqOf(session.id) != null;
+    final bool asleep =
+        !hasLive &&
+        !waking &&
+        !session.preparing &&
+        session.status != SessionStatus.closed &&
+        resumable;
+    final bool canSleep =
+        hasLive &&
+        live.canLoadSession &&
+        !waking &&
+        !session.preparing &&
+        !session.archived &&
+        live.turn == null &&
+        !live.maintaining &&
+        live.pendingPermissions.isEmpty &&
+        session.status != SessionStatus.running &&
+        session.status != SessionStatus.waitingPermission &&
+        session.status != SessionStatus.closed;
+    final List<String> backgroundTasks = hasLive
+        ? live.activeBackgroundTaskTitles()
+        : const <String>[];
+    final DateTime? runtimeUpdatedAt = _runtimeUpdatedAt[session.id];
+    final DateTime updatedAt =
+        runtimeUpdatedAt != null && runtimeUpdatedAt.isAfter(session.updatedAt)
+        ? runtimeUpdatedAt
+        : session.updatedAt;
+    return Session(
+      id: session.id,
+      projectId: session.projectId,
+      providerId: session.providerId,
+      title: session.title,
+      status: session.status,
+      model: session.model,
+      models: session.models,
+      cwd: session.cwd,
+      baseBranch: session.baseBranch,
+      thinkingLevel: session.thinkingLevel,
+      thinkingLevels: session.thinkingLevels,
+      sandboxMode: session.sandboxMode,
+      yolo: session.yolo,
+      shortPrompt: session.shortPrompt,
+      preparing: session.preparing,
+      preparationStep: session.preparationStep,
+      completionRevision: session.completionRevision,
+      done: session.done,
+      asleep: asleep,
+      canSleep: canSleep,
+      waking: waking,
+      backgroundTasks: backgroundTasks,
+      pinned: session.pinned,
+      archived: session.archived,
+      createdAt: session.createdAt,
+      lastActivityAt: session.lastActivityAt,
+      updatedAt: updatedAt,
+    );
+  }
+
+  /// Decorates a list of persisted sessions with live runtime state.
+  List<Session> decorateSessions(List<Session> sessions) =>
+      sessions.map(decorateSession).toList(growable: false);
+
+  void _broadcastRuntimeState(String sessionId) {
+    final Session? stored = _store.getSession(sessionId);
+    if (stored == null) return;
+    final DateTime now = DateTime.now().toUtc();
+    final DateTime? previous = _runtimeUpdatedAt[sessionId];
+    final DateTime bumped =
+        previous != null && !now.isAfter(previous)
+        ? previous.add(const Duration(microseconds: 1))
+        : !now.isAfter(stored.updatedAt)
+        ? stored.updatedAt.add(const Duration(microseconds: 1))
+        : now;
+    _runtimeUpdatedAt[sessionId] = bumped;
+    if (!_sessionChangesController.isClosed) {
+      _sessionChangesController.add(decorateSession(stored));
+    }
+  }
+
   Future<Session> _updateSession(
     String sessionId,
     Session Function(Session current) transform,
@@ -3792,7 +4435,7 @@ class SessionEngine {
     }
     final updated = transform(session);
     _persistSession(updated);
-    return updated;
+    return decorateSession(updated);
   }
 
   void _persistSession(Session updated) {
@@ -3800,7 +4443,7 @@ class SessionEngine {
     final live = _live[updated.id];
     if (live != null) live.session = updated;
     if (!_sessionChangesController.isClosed) {
-      _sessionChangesController.add(updated);
+      _sessionChangesController.add(decorateSession(updated));
     }
   }
 
@@ -3848,7 +4491,7 @@ class SessionEngine {
     live.session = updated;
     _store.updateSession(updated);
     if (!_sessionChangesController.isClosed) {
-      _sessionChangesController.add(updated);
+      _sessionChangesController.add(decorateSession(updated));
     }
   }
 
@@ -3861,7 +4504,7 @@ class SessionEngine {
     live.session = updated;
     _store.updateSession(updated);
     if (!_sessionChangesController.isClosed) {
-      _sessionChangesController.add(updated);
+      _sessionChangesController.add(decorateSession(updated));
     }
   }
 

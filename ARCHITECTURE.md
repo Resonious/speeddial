@@ -256,11 +256,22 @@ lib/src/engine/     SessionEngine owns live AgentClient processes per session, m
                     Archival uses the normal metadata persistence/broadcast
                     path and clears done.
                     Disposal cancels the timer. DaemonConfig reads autoArchiveHours
-                    (default 72; 0 disables archival) and autoArchiveKeep
-                    (default 5; 0 removes the minimum)
+                    (default 72; 0 disables archival), autoArchiveKeep
+                    (default 5; 0 removes the minimum), and autoSleepMinutes
+                    (default 30; 0 disables automatic sleep)
                     from ~/.speeddial/config.json for standalone and embedded startup
-                    with independent --auto-archive-hours and --auto-archive-keep
-                    overrides for serve.
+                    with independent --auto-archive-hours, --auto-archive-keep, and
+                    --auto-sleep-minutes overrides for serve. Runtime edits through
+                    `daemon.updateSettings` persist in SQLite `daemon_settings`.
+                    A 1-minute housekeeping pass puts quiet, load-capable idle agents
+                    to sleep to free memory (never sleeping sessions with active turns,
+                    pending permissions, queued messages, or running background tasks);
+                    archiving also stops idle live agents. Live sessions track running
+                    background tasks (subagents, background shell commands, Claude
+                    `_meta.claudeCode.task`, and between-turn agent output) and decorate
+                    every broadcast/returned `Session` with `asleep`, `canSleep`,
+                    `waking`, and `backgroundTasks`. Unexpected idle agent exits are
+                    observed via the update stream's `onDone` and broadcast `asleep`.
                     Invalid settings fail before opening the store. Restoring
                     or unpinning starts a fresh activity window; restart errors also
                     advance activity so interrupted turns remain visible.
@@ -506,7 +517,8 @@ lib/src/ui/left/             tabbed rail: Sessions keeps the selected daemon's p
                              composer on the live session), pin/unpin/rename/archive/delete menus
 lib/src/ui/settings/         daemon-scoped MCP profile list/editor, installed
                              harness/version list with update actions, write-only
-                             daemon environment editor, and the built-in daemon's
+                             daemon environment editor, idle session sleep settings
+                             (`daemon_settings_page.dart`), and the built-in daemon's
                              interface/port/token settings (apply restarts the
                              embedded daemon and repoints its endpoint); stored
                              secret values are never read back into Flutter.

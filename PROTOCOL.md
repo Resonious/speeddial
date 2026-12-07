@@ -40,6 +40,11 @@ DaemonInfo = {
   providers: ProviderInfo[],
 }
 
+DaemonSettings = {
+  autoSleepMinutes: int,      // idle minutes before stopping a resumable session's agent
+                              // process; 0 disables automatic sleep (default 30)
+}
+
 ProviderInfo = {
   id: string,                 // "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity" | custom
   name: string,               // display name
@@ -159,6 +164,16 @@ Session = {
                               // (absent on pre-short-prompt daemons, defaulting false)
   completionRevision: int,    // increments whenever a turn reaches terminal idle successfully
   done: boolean,              // latest completion has not been acknowledged by a client
+  asleep: boolean,            // default false when absent; true when no live agent process runs
+                              // for this resumable session (auto-slept, slept, archived, parked
+                              // for reload, or after daemon restart); wakes on wake or send
+  canSleep: boolean,          // default false when absent; true when a live agent runs, supports
+                              // session/load, and can be put to sleep now via sessions.sleep
+  waking: boolean,            // default false when absent; true while the daemon is respawning
+                              // and resuming this session's agent process
+  backgroundTasks: string[],  // default [] when absent; titles of active background tasks
+                              // (subagents, background commands, or agent background work) on
+                              // the live session; non-empty while idle means "in background"
   pinned: boolean,            // defaults to false when absent; pinned sessions sort first
   archived: boolean,
   createdAt: string,
@@ -460,6 +475,12 @@ expires when the turn ends or is cancelled.
 
 ### Daemon
 - `daemon.info {}` → `DaemonInfo`
+- `daemon.settings {}` → `{settings: DaemonSettings}` — returns the daemon's current runtime
+  settings (including `autoSleepMinutes`, default 30; 0 disables automatic sleep)
+- `daemon.updateSettings {autoSleepMinutes?: int}` → `{settings: DaemonSettings}` — validates
+  and persists runtime settings in daemon SQLite, applies them immediately (re-arming or
+  cancelling the idle-sleep check), and broadcasts `daemon.settingsUpdated`. Non-integer or
+  negative `autoSleepMinutes` returns `-32602`.
 - `providers.list {}` → `{providers: ProviderInfo[]}`
 
 ### Harnesses
@@ -849,11 +870,27 @@ Agent task-progress `plan` events remain supported.
   JWT-shaped bearer credential also skips auto-title so secrets do not enter navigation chrome.
 - `sessions.cancel {sessionId: string}` → `{}` — no-op when no turn is running, including a saved
   session with no agent process; errors not-found only for an unknown `sessionId`.
+- `sessions.sleep {sessionId: string}` → `{session: Session}` — stops the session's live agent
+  process to free memory while keeping the session, transcript, worktree, notes, and settings
+  intact. Also stops any background tasks the agent started. Idempotent when the session is
+  already asleep. Returns `-32002` for an unknown session and `-32003` when the session is
+  closed, preparing, waking, running a turn, waiting on permission, or its provider does not
+  support `session/load`. Broadcasts `session.updated` with `asleep: true`, `canSleep: false`,
+  and `backgroundTasks: []`.
+- `sessions.wake {sessionId: string}` → `{session: Session}` — respawns a sleeping session's
+  agent process and resumes it through the provider transport (`session/load` / `thread/resume`
+  / fresh thread for empty or pending-fork sessions) without sending a message. Idempotent when
+  already awake. Broadcasts `session.updated` with `waking: true` while reopening, then
+  `waking: false, asleep: false` once ready. Returns `-32002` for an unknown session, `-32003`
+  when closed, archived, preparing, or unresumable, `-32010` when the provider is unavailable,
+  and `-32011` when resume fails (leaving `status: error` and `asleep: true`).
 - `sessions.rename {sessionId: string, title: string}` → `{session: Session}`
 - `sessions.pin {sessionId: string, pinned: boolean}` → `{session: Session}` — persists pin state and broadcasts `session.updated`; changing pinned from true to false refreshes `lastActivityAt`. Clients sort pinned sessions first, then by activity within each group.
 - `sessions.archive {sessionId: string, archived: boolean}` → `{session: Session}` —
-  archiving clears `done`; restoring an archived session refreshes `lastActivityAt`.
-  Repeating the current archive state preserves activity.
+  archiving clears `done` and stops any idle live agent process to free memory; restoring an
+  archived session refreshes `lastActivityAt` without eagerly spawning its agent (it stays
+  `asleep: true` until woken or messaged). Repeating the current archive state preserves
+  activity.
 - `sessions.archivePreview {}` → `{archive: ArchivePreview}` — estimates storage for
   archived sessions across this daemon. Includes archived pins, excludes active/preparing
   sessions, and reports per-session verification/scan failures in `blockedSessions`.
@@ -1074,12 +1111,26 @@ session must belong to `projectId` (`-32602` otherwise; `-32002` when unknown).
   removed, delivered or steered; paused or resumed). Carries the full snapshot.
 - `session.event {sessionId: string, seq: int, event: SessionEvent}`
 - `git.changed {projectId: string}` — a daemon-side watcher noticed the project's session git summaries move (a session gained/lost commits or dirty state, a merge/rebase advanced the local base branch under its siblings, a periodic fetch advanced `origin/<baseBranch>`, or a session's pull request changed); clients refresh their badges with `git.sessionSummaries`. Sent at most once per watcher pass per project and only for actual changes; a watcher pass recomputes from local state every ~15s while any client is connected.
+- `daemon.settingsUpdated {settings: DaemonSettings}` — daemon runtime settings changed
 - `projects.changed {}` — clients refetch `projects.list`
 - `note.updated {note: SessionNote}` — a note was created or changed
 - `note.removed {noteId: string, sessionId: string}` — a note was deleted via `notes.delete`
 
 `seq` is a per-session monotonically increasing integer starting at 1. Clients use it for
 gap detection: on reconnect, refetch history with `beforeSeq` of the oldest known gap.
+
+The daemon automatically puts idle, resumable sessions to sleep after `autoSleepMinutes`
+(default 30; 0 disables automatic sleep), checking every minute even without clients.
+Only live sessions whose provider supports `session/load` and that are completely quiet
+(no active turn, no pending permissions, no queued messages, no active background tasks,
+not preparing/waking/maintaining) are put to sleep. Unlike automatic archival, pinned
+sessions and sessions with open notes still sleep because sleeping frees only the idle
+agent process and loses no conversation state. The default comes from `autoSleepMinutes`
+in `~/.speeddial/config.json` (30 when absent), can be overridden at runtime through
+`daemon.updateSettings` (persisted in SQLite), and can be overridden for a daemon run
+with `serve --auto-sleep-minutes`. When a live session's agent stops unexpectedly while
+idle, the daemon removes it from the live table and broadcasts `session.updated` with
+`asleep: true` and `backgroundTasks: []`.
 
 The daemon automatically archives unpinned sessions after 72 hours without
 conversation activity, checking at startup and every minute even without clients.

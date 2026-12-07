@@ -261,6 +261,11 @@ void main() {
       );
       expect(session.pinned, isFalse);
       expect(session.done, isFalse, reason: 'done is absent on older daemons');
+      expect(session.asleep, isFalse);
+      expect(session.canSleep, isFalse);
+      expect(session.waking, isFalse);
+      expect(session.backgroundTasks, isEmpty);
+      expect(session.isInBackground, isFalse);
       expect(
         session.sandboxMode,
         isNull,
@@ -302,6 +307,10 @@ void main() {
         pinned: true,
         completionRevision: 7,
         done: true,
+        asleep: true,
+        canSleep: true,
+        waking: true,
+        backgroundTasks: const <String>['Explore codebase', 'Watch tests'],
         archived: true,
         createdAt: DateTime.utc(2026, 1, 1),
         lastActivityAt: DateTime.utc(2026, 1, 2, 2, 3, 4, 567),
@@ -328,9 +337,48 @@ void main() {
       expect(decoded.pinned, isTrue);
       expect(decoded.completionRevision, 7);
       expect(decoded.done, isTrue);
+      expect(decoded.asleep, isTrue);
+      expect(decoded.canSleep, isTrue);
+      expect(decoded.waking, isTrue);
+      expect(decoded.backgroundTasks, <String>[
+        'Explore codebase',
+        'Watch tests',
+      ]);
+      expect(decoded.isInBackground, isFalse);
       expect(decoded.archived, isTrue);
       expect(decoded.lastActivityAt, model.lastActivityAt);
       expect(decoded.toJson(), model.toJson());
+    });
+
+    test('Session.isInBackground is true only when idle with backgroundTasks', () {
+      final idleWithBg = Session(
+        id: 's1',
+        projectId: 'p1',
+        providerId: 'claude',
+        title: 'Bg',
+        status: SessionStatus.idle,
+        model: null,
+        cwd: '/tmp',
+        baseBranch: null,
+        yolo: false,
+        archived: false,
+        backgroundTasks: const <String>['Run tests'],
+        createdAt: DateTime.utc(2026, 1, 1),
+        updatedAt: DateTime.utc(2026, 1, 1),
+      );
+      expect(idleWithBg.isInBackground, isTrue);
+
+      final decoded = Session.fromJson(idleWithBg.toJson());
+      expect(decoded.isInBackground, isTrue);
+      expect(decoded.backgroundTasks, <String>['Run tests']);
+    });
+
+    test('DaemonSettings roundtrip and defaults', () {
+      expect(DaemonSettings.fromJson(const <String, Object?>{}).autoSleepMinutes, kDefaultAutoSleepMinutes);
+      const settings = DaemonSettings(autoSleepMinutes: 60);
+      final decoded = DaemonSettings.fromJson(settings.toJson());
+      expect(decoded.autoSleepMinutes, 60);
+      expect(decoded.toJson(), <String, Object?>{'autoSleepMinutes': 60});
     });
 
     test('Session defaults to no thinking levels on older daemons', () {

@@ -631,6 +631,10 @@ class Session {
     this.preparationStep,
     this.completionRevision = 0,
     this.done = false,
+    this.asleep = false,
+    this.canSleep = false,
+    this.waking = false,
+    this.backgroundTasks = const <String>[],
     this.pinned = false,
     required this.archived,
     required this.createdAt,
@@ -694,6 +698,27 @@ class Session {
   /// client. This state is persisted and owned by the daemon.
   final bool done;
 
+  /// Whether no live agent process currently runs for this resumable session
+  /// (slept due to inactivity or user action, archived, parked for reload, or
+  /// after a daemon restart). Wakes on `sessions.wake` or `sessions.send`.
+  final bool asleep;
+
+  /// Whether a live agent currently runs, supports `session/load`, and can be
+  /// put to sleep now via `sessions.sleep`.
+  final bool canSleep;
+
+  /// Whether the daemon is currently respawning and resuming this session's
+  /// agent process.
+  final bool waking;
+
+  /// Titles of active background tasks (subagents, background commands, or
+  /// agent background work) currently running on the live session.
+  final List<String> backgroundTasks;
+
+  /// Whether the session's turn is idle while background work is still running.
+  bool get isInBackground =>
+      status == SessionStatus.idle && backgroundTasks.isNotEmpty;
+
   final bool pinned;
   final bool archived;
   final DateTime createdAt;
@@ -734,6 +759,15 @@ class Session {
     // Absent on pre-daemon-owned-completion daemons.
     completionRevision: json['completionRevision'] as int? ?? 0,
     done: json['done'] as bool? ?? false,
+    // Absent on daemons without sleep/background lifecycle reporting.
+    asleep: json['asleep'] as bool? ?? false,
+    canSleep: json['canSleep'] as bool? ?? false,
+    waking: json['waking'] as bool? ?? false,
+    backgroundTasks:
+        (json['backgroundTasks'] as List?)?.whereType<String>().toList(
+          growable: false,
+        ) ??
+        const <String>[],
     pinned: json['pinned'] as bool? ?? false,
     archived: json['archived']! as bool,
     createdAt: DateTime.parse(json['createdAt']! as String).toUtc(),
@@ -762,6 +796,10 @@ class Session {
     'preparationStep': preparationStep,
     'completionRevision': completionRevision,
     'done': done,
+    'asleep': asleep,
+    'canSleep': canSleep,
+    'waking': waking,
+    'backgroundTasks': backgroundTasks,
     'pinned': pinned,
     'archived': archived,
     'createdAt': createdAt.toUtc().toIso8601String(),
@@ -1835,6 +1873,29 @@ class DaemonInfo {
     'protocolVersion': protocolVersion,
     'authRequired': authRequired,
     'providers': providers.map((e) => e.toJson()).toList(growable: false),
+  };
+}
+
+/// Default inactivity timeout in minutes before putting an idle resumable
+/// session's agent process to sleep.
+const int kDefaultAutoSleepMinutes = 30;
+
+/// Runtime daemon settings configurable through `daemon.settings` /
+/// `daemon.updateSettings`.
+class DaemonSettings {
+  const DaemonSettings({this.autoSleepMinutes = kDefaultAutoSleepMinutes});
+
+  /// Inactivity timeout in whole minutes before stopping an idle resumable
+  /// session's agent process; zero disables automatic sleep.
+  final int autoSleepMinutes;
+
+  factory DaemonSettings.fromJson(Map<String, Object?> json) => DaemonSettings(
+    autoSleepMinutes:
+        json['autoSleepMinutes'] as int? ?? kDefaultAutoSleepMinutes,
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'autoSleepMinutes': autoSleepMinutes,
   };
 }
 

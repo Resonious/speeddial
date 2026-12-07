@@ -60,6 +60,13 @@ class ServeCommand extends Command<int> {
             '(default: config.json autoArchiveKeep, or 5; 0 removes the minimum).',
       )
       ..addOption(
+        'auto-sleep-minutes',
+        help:
+            'Put idle resumable session agents to sleep after this many whole '
+            'minutes (default: saved setting, config.json autoSleepMinutes, or '
+            '30; 0 disables).',
+      )
+      ..addOption(
         'ntfy-topic',
         help:
             'Send session titles and final replies to this ntfy.sh topic '
@@ -90,10 +97,11 @@ class ServeCommand extends Command<int> {
     if (port == null) {
       throw UsageException('Invalid --port value: "$portRaw".', '');
     }
-    final Map<String, int> archiveOverrides = <String, int>{};
+    final Map<String, int> configOverrides = <String, int>{};
     for (final (String flag, String key) in <(String, String)>[
       ('auto-archive-hours', 'autoArchiveHours'),
       ('auto-archive-keep', 'autoArchiveKeep'),
+      ('auto-sleep-minutes', 'autoSleepMinutes'),
     ]) {
       final String? raw = argResults![flag] as String?;
       if (raw == null) continue;
@@ -103,13 +111,14 @@ class ServeCommand extends Command<int> {
       } on FormatException catch (error) {
         throw UsageException('Invalid --$flag: ${error.message}', usage);
       }
-      archiveOverrides[key] = value!;
+      configOverrides[key] = value!;
     }
     final DaemonConfig config;
     try {
       config = DaemonConfig.load(
-        autoArchiveHours: archiveOverrides['autoArchiveHours'],
-        autoArchiveKeep: archiveOverrides['autoArchiveKeep'],
+        autoArchiveHours: configOverrides['autoArchiveHours'],
+        autoArchiveKeep: configOverrides['autoArchiveKeep'],
+        autoSleepMinutes: configOverrides['autoSleepMinutes'],
       );
     } on FormatException catch (error) {
       throw UsageException('Invalid config.json: ${error.message}', usage);
@@ -162,6 +171,10 @@ class ServeCommand extends Command<int> {
       environmentProvider: store.daemonEnvironment,
     );
     final git = GitService();
+    final int effectiveAutoSleepMinutes =
+        configOverrides['autoSleepMinutes'] ??
+        store.getAutoSleepMinutes() ??
+        config.autoSleepMinutes;
     engine = SessionEngine(
       store: store,
       providers: providers,
@@ -169,6 +182,7 @@ class ServeCommand extends Command<int> {
       onTurnComplete: notifier?.publish,
       autoArchiveAfter: config.autoArchiveAfter,
       autoArchiveKeep: config.autoArchiveKeep,
+      autoSleepAfter: Duration(minutes: effectiveAutoSleepMinutes),
     );
     final pr = PrService();
 

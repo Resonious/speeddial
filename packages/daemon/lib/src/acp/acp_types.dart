@@ -502,23 +502,34 @@ final class AcpAgentThoughtChunk extends AcpSessionUpdate {
 
 /// Notification that a new tool call has been initiated.
 final class AcpToolCall extends AcpSessionUpdate {
-  const AcpToolCall({required this.toolCall});
+  const AcpToolCall({required this.toolCall, this.meta});
 
   factory AcpToolCall.fromJson(Map<String, Object?> json) {
-    return AcpToolCall(toolCall: AcpToolCallData.fromJson(json));
+    final Object? rawMeta = json['_meta'];
+    return AcpToolCall(
+      toolCall: AcpToolCallData.fromJson(json),
+      meta: rawMeta is Map ? Map<String, Object?>.from(rawMeta) : null,
+    );
   }
 
   final AcpToolCallData toolCall;
+  final Map<String, Object?>? meta;
 }
 
 /// Update on the status or results of a tool call.
 final class AcpToolCallUpdate extends AcpSessionUpdate {
-  const AcpToolCallUpdate({required this.toolCallId, required this.fields});
+  const AcpToolCallUpdate({
+    required this.toolCallId,
+    required this.fields,
+    this.meta,
+  });
 
   factory AcpToolCallUpdate.fromJson(Map<String, Object?> json) {
+    final Object? rawMeta = json['_meta'];
     return AcpToolCallUpdate(
       toolCallId: json['toolCallId'] as String? ?? '',
       fields: _fieldsOf(json),
+      meta: rawMeta is Map ? Map<String, Object?>.from(rawMeta) : null,
     );
   }
 
@@ -527,6 +538,10 @@ final class AcpToolCallUpdate extends AcpSessionUpdate {
   /// All other fields of the update (status, title, content, locations,
   /// rawInput, rawOutput, ...) without `sessionUpdate`/`toolCallId`/`_meta`.
   final Map<String, Object?> fields;
+
+  /// Optional `_meta` payload carried by provider-specific updates (such as
+  /// Claude's `_meta.claudeCode.task` background-task status updates).
+  final Map<String, Object?>? meta;
 
   static Map<String, Object?> _fieldsOf(Map<String, Object?> json) {
     final fields = Map<String, Object?>.from(json)

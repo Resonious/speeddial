@@ -413,6 +413,12 @@ class DaemonStore {
         value TEXT NOT NULL
       );
     ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS daemon_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    ''');
     final bool hasPullRequestClaims = _db.select(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' "
       "AND name = 'session_pull_requests'",
@@ -584,6 +590,36 @@ class DaemonStore {
       _db.execute('ROLLBACK');
       rethrow;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Daemon runtime settings
+  // -------------------------------------------------------------------------
+
+  static const String _kAutoSleepMinutesKey = 'auto_sleep_minutes';
+
+  /// Stored `autoSleepMinutes` override, or null when the daemon should use
+  /// `config.json` / the default.
+  int? getAutoSleepMinutes() {
+    final ResultSet rows = _db.select(
+      'SELECT value FROM daemon_settings WHERE key = ?',
+      <Object?>[_kAutoSleepMinutesKey],
+    );
+    if (rows.isEmpty) return null;
+    final int? parsed = int.tryParse(rows.first['value'] as String);
+    return parsed != null && parsed >= 0 ? parsed : null;
+  }
+
+  /// Persists the runtime `autoSleepMinutes` setting across daemon restarts.
+  void setAutoSleepMinutes(int minutes) {
+    if (minutes < 0) {
+      throw ArgumentError.value(minutes, 'minutes', 'must be non-negative');
+    }
+    _db.execute(
+      'INSERT INTO daemon_settings (key, value) VALUES (?, ?) '
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      <Object?>[_kAutoSleepMinutesKey, '$minutes'],
+    );
   }
 
   // -------------------------------------------------------------------------

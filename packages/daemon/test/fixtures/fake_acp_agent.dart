@@ -544,6 +544,66 @@ Future<void> _runTurn(
 
   // One finished tool call: {"id", "title", "rawInput", "status", "output"}.
   // The output arrives as text content, the way shell tools report it.
+  if (text == 'bg-task') {
+    await _sendUpdate(<String, Object?>{
+      'sessionUpdate': 'tool_call',
+      'toolCallId': 'bg-call-1',
+      'title': 'Bash',
+      'kind': 'execute',
+      'status': 'completed',
+      'rawInput': <String, Object?>{
+        'command': 'npm run watch',
+        'description': 'Watch test suite',
+        'run_in_background': true,
+      },
+      'content': <Object?>[
+        <String, Object?>{
+          'type': 'content',
+          'content': <String, Object?>{
+            'type': 'text',
+            'text': 'Command running in background with ID: bg-42.',
+          },
+        },
+      ],
+      '_meta': <String, Object?>{
+        'claudeCode': <String, Object?>{
+          'task': <String, Object?>{
+            'id': 'bg-42',
+            'type': 'local_bash',
+            'status': 'running',
+          },
+        },
+      },
+    });
+    _resolvePrompt(promptId, 'end_turn');
+    unawaited(() async {
+      final doneFile = File(p.join(cwd, 'agent.bg.done'));
+      while (!doneFile.existsSync()) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      try {
+        doneFile.deleteSync();
+      } on FileSystemException {
+        // Ignore race.
+      }
+      await _sendUpdate(<String, Object?>{
+        'sessionUpdate': 'tool_call_update',
+        'toolCallId': 'bg-call-1',
+        'status': 'completed',
+        '_meta': <String, Object?>{
+          'claudeCode': <String, Object?>{
+            'task': <String, Object?>{
+              'id': 'bg-42',
+              'type': 'local_bash',
+              'status': 'completed',
+            },
+          },
+        },
+      });
+    }());
+    return;
+  }
+
   if (text.startsWith('tool-receipt:')) {
     final Map<String, Object?> receipt =
         (jsonDecode(text.substring('tool-receipt:'.length)) as Map)

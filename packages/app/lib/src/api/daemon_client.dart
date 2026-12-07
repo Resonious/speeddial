@@ -41,6 +41,12 @@ abstract class DaemonClient {
   /// Static daemon identity: version, protocol, auth, providers.
   Future<DaemonInfo> info();
 
+  /// Runtime daemon settings (e.g. idle auto-sleep timeout).
+  Future<DaemonSettings> daemonSettings();
+
+  /// Updates persisted runtime daemon settings and returns the new state.
+  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes});
+
   /// Installed built-in harness CLIs and their current versions.
   Future<List<HarnessInfo>> listHarnesses();
 
@@ -230,6 +236,12 @@ abstract class DaemonClient {
   /// Cancels the running turn, if any.
   Future<void> cancelSession(String sessionId);
 
+  /// Stops a live idle resumable session's agent process to free memory.
+  Future<Session> sleepSession(String sessionId);
+
+  /// Wakes a sleeping session without sending a message.
+  Future<Session> wakeSession(String sessionId);
+
   Future<Session> renameSession(String sessionId, String title);
   Future<Session> pinSession(String sessionId, bool pinned);
 
@@ -405,6 +417,9 @@ abstract class DaemonClient {
   /// added, renamed, or removed on the daemon side); consumers refetch
   /// `listProjects()`.
   Stream<void> get projectsChanged;
+
+  /// Emits whenever the daemon announces `daemon.settingsUpdated`.
+  Stream<DaemonSettings> get daemonSettingsUpdates;
 
   /// Emits after every successful reconnect, once the client is authenticated
   /// again. Store-side consumers (e.g. ChatStore) refetch persisted history

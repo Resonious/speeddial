@@ -35,11 +35,17 @@ class SessionStatusChip extends StatelessWidget {
     super.key,
     required this.status,
     this.done = false,
+    this.asleep = false,
+    this.waking = false,
+    this.backgroundTaskCount = 0,
     this.dormant = false,
   });
 
   final SessionStatus status;
   final bool done;
+  final bool asleep;
+  final bool waking;
+  final int backgroundTaskCount;
 
   /// Only the last status heard (the daemon is out of reach): shown grey.
   final bool dormant;
@@ -47,11 +53,28 @@ class SessionStatusChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final SpeedDialColors colors = context.speedDialColors;
+    final bool inBackground =
+        status == SessionStatus.idle && backgroundTaskCount > 0;
     final Color color = dormant
         ? colors.idle
+        : waking || inBackground
+        ? colors.running
         : done
         ? colors.success
+        : (status == SessionStatus.idle && asleep)
+        ? colors.idle
         : sessionStatusColor(colors, status);
+    final String label = waking
+        ? 'Waking…'
+        : inBackground
+        ? (backgroundTaskCount == 1
+              ? 'In background'
+              : 'In background · $backgroundTaskCount')
+        : done
+        ? 'Done'
+        : (status == SessionStatus.idle && asleep)
+        ? 'Asleep'
+        : status.name;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
@@ -59,7 +82,7 @@ class SessionStatusChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
       ),
       child: Text(
-        done ? 'Done' : status.name,
+        label,
         style: Theme.of(context).textTheme.labelSmall
             ?.copyWith(color: color, fontSize: 10),
       ),
@@ -372,6 +395,57 @@ class SessionRow extends StatelessWidget {
     if (restoring && context.mounted) showSessionRestoredNotice(context);
   }
 
+  Future<void> _sleep(BuildContext context, AppData data) async {
+    if (session.backgroundTasks.isNotEmpty) {
+      final int count = session.backgroundTasks.length;
+      final String taskLines = session.backgroundTasks
+          .take(4)
+          .map((String t) => '• $t')
+          .join('\n');
+      final String extra = count > 4 ? '\n… and ${count - 4} more' : '';
+      final bool confirmed =
+          await showDialog<bool>(
+            context: context,
+            builder: (BuildContext context) => AlertDialog(
+              title: const Text('Sleep session?'),
+              content: Text(
+                '${count == 1 ? '1 background task is' : '$count background tasks are'} '
+                'still running in "${session.title}" and will be stopped:\n\n'
+                '$taskLines$extra',
+              ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  key: const Key('session-sleep-confirm'),
+                  onPressed: () => Navigator.of(context).pop(true),
+                  child: const Text('Sleep'),
+                ),
+              ],
+            ),
+          ) ??
+          false;
+      if (!confirmed || !context.mounted) return;
+    }
+    try {
+      await data.sessions.sleep(daemonId, session.id);
+    } catch (error) {
+      if (!context.mounted) return;
+      showToast(context, 'Could not sleep session: $error', tone: ToastTone.error);
+    }
+  }
+
+  Future<void> _wake(BuildContext context, AppData data) async {
+    try {
+      await data.sessions.wake(daemonId, session.id);
+    } catch (error) {
+      if (!context.mounted) return;
+      showToast(context, 'Could not wake session: $error', tone: ToastTone.error);
+    }
+  }
+
   Future<void> _delete(BuildContext context, AppData data) async {
     final bool confirmed =
         await showDialog<bool>(
@@ -411,10 +485,31 @@ class SessionRow extends StatelessWidget {
     bool done,
     ConnectionStatus link,
   ) {
-    final String label = done ? 'Done' : session.status.name;
+    final String label = session.waking
+        ? 'Waking session…'
+        : session.isInBackground
+        ? 'Working in background'
+        : done
+        ? (session.asleep ? 'Done · Asleep' : 'Done')
+        : (session.status == SessionStatus.idle && session.asleep)
+        ? 'Asleep'
+        : session.status.name;
     if (_inProgress && link.outOfReach) {
       return '$label (last known)\n'
           '${link == ConnectionStatus.failed ? 'Daemon unreachable' : 'Reconnecting to the daemon…'}';
+    }
+    if (session.waking) return label;
+    if (session.isInBackground) {
+      final int count = session.backgroundTasks.length;
+      final String header = count == 1
+          ? 'Working in background (1 task)'
+          : 'Working in background ($count tasks)';
+      final String items = session.backgroundTasks
+          .take(4)
+          .map((String task) => '• $task')
+          .join('\n');
+      final String more = count > 4 ? '\n… and ${count - 4} more' : '';
+      return '$header\n$items$more';
     }
     if (session.status != SessionStatus.idle) return label;
 
@@ -427,6 +522,11 @@ class SessionRow extends StatelessWidget {
       TimeOfDay.fromDateTime(lastActivity),
       alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
     );
+    if (session.asleep) {
+      return '$label · Agent stopped to save memory\n'
+          'Send a message or choose Wake to resume\n'
+          'Last activity: $date at $time';
+    }
     return '$label\nLast activity: $date at $time';
   }
 
@@ -450,6 +550,20 @@ class SessionRow extends StatelessWidget {
     // A turn last seen in progress on a daemon now out of reach may long
     // be over: show it as last known rather than live.
     final bool dormant = _inProgress && link.outOfReach;
+    final bool asleepReceded =
+        session.status == SessionStatus.idle &&
+        session.asleep &&
+        !session.waking &&
+        !session.isInBackground &&
+        !done &&
+        !selected &&
+        !session.archived;
+    final bool canWake =
+        session.asleep &&
+        !session.archived &&
+        !session.waking &&
+        !session.preparing &&
+        session.status != SessionStatus.closed;
 
     return Material(
       type: MaterialType.transparency,
@@ -467,6 +581,9 @@ class SessionRow extends StatelessWidget {
                 status: session.status,
                 lastActivityAt: session.lastActivityAt,
                 done: done,
+                asleep: session.asleep,
+                waking: session.waking,
+                inBackground: session.isInBackground,
                 color: done
                     ? context.speedDialColors.success
                     : sessionStatusColor(
@@ -484,7 +601,11 @@ class SessionRow extends StatelessWidget {
         title: TypedText(
           session.title,
           style: textTheme.bodySmall?.copyWith(
-            color: selected ? scheme.primary : null,
+            color: selected
+                ? scheme.primary
+                : asleepReceded
+                ? scheme.onSurfaceVariant
+                : null,
           ),
           caretColor: Theme.of(context).brightness == Brightness.dark
               ? context.speedDialColors.flameTip
@@ -528,6 +649,9 @@ class SessionRow extends StatelessWidget {
               SessionStatusChip(
                 status: session.status,
                 done: done,
+                asleep: session.asleep,
+                waking: session.waking,
+                backgroundTaskCount: session.backgroundTasks.length,
                 dormant: dormant,
               ),
               SessionNotesBadge(session: session, daemonId: daemonId),
@@ -544,6 +668,10 @@ class SessionRow extends StatelessWidget {
                 _pin(context, data);
               case _SessionAction.rename:
                 _rename(context, data);
+              case _SessionAction.sleep:
+                _sleep(context, data);
+              case _SessionAction.wake:
+                _wake(context, data);
               case _SessionAction.archive:
                 _archive(context, data);
               case _SessionAction.delete:
@@ -560,6 +688,18 @@ class SessionRow extends StatelessWidget {
                   value: _SessionAction.rename,
                   child: Text('Rename'),
                 ),
+                if (session.canSleep)
+                  const PopupMenuItem<_SessionAction>(
+                    key: Key('session-action-sleep'),
+                    value: _SessionAction.sleep,
+                    child: Text('Sleep'),
+                  )
+                else if (canWake)
+                  const PopupMenuItem<_SessionAction>(
+                    key: Key('session-action-wake'),
+                    value: _SessionAction.wake,
+                    child: Text('Wake'),
+                  ),
                 PopupMenuItem<_SessionAction>(
                   value: _SessionAction.archive,
                   child: Text(session.archived ? 'Unarchive' : 'Archive'),
@@ -604,7 +744,7 @@ class SessionRow extends StatelessWidget {
   }
 }
 
-enum _SessionAction { pin, rename, archive, delete }
+enum _SessionAction { pin, rename, sleep, wake, archive, delete }
 
 /// A search hit's surrounding text, two lines at most, with each occurrence of
 /// [highlight] marked in steady ember (no motion: a result, not a moment).

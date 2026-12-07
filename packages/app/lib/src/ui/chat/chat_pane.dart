@@ -262,6 +262,7 @@ class _SessionSurfaceState extends State<_SessionSurface> {
   bool _refreshCommandsAfterLoad = false;
   bool _choosingFile = false;
   bool _restoring = false;
+  bool _waking = false;
 
   Future<void> _restore() async {
     if (_restoring) return;
@@ -281,6 +282,22 @@ class _SessionSurfaceState extends State<_SessionSurface> {
       }
     } finally {
       if (mounted) setState(() => _restoring = false);
+    }
+  }
+
+  Future<void> _wake() async {
+    if (_waking) return;
+    setState(() => _waking = true);
+    try {
+      await widget.data.sessions.wake(widget.daemonId, widget.sessionId);
+    } on Object catch (error) {
+      if (error is DaemonError) {
+        await _showError(error);
+      } else {
+        await _showMessage('Could not wake session: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _waking = false);
     }
   }
 
@@ -314,7 +331,11 @@ class _SessionSurfaceState extends State<_SessionSurface> {
       ],
       _ => const <NativeCommand>[],
     };
-    unawaited(_loadCommands());
+    final Session? initialSession = widget.data.sessions.byId(widget.sessionId);
+    if (initialSession == null ||
+        (!initialSession.asleep && !initialSession.archived)) {
+      unawaited(_loadCommands());
+    }
   }
 
   Future<void> _loadCommands() async {
@@ -438,8 +459,15 @@ class _SessionSurfaceState extends State<_SessionSurface> {
             items: _items,
             outgoing: outgoing,
             delivered: chat.deliveredSeqsFor(sessionId),
-            heat: turnHeatFor(status, _items, sending: sending),
+            heat: turnHeatFor(
+              status,
+              _items,
+              sending: sending,
+              waking: (session?.waking ?? false) || _waking,
+              inBackground: session?.isInBackground ?? false,
+            ),
             turnSeed: _turnSeed,
+            backgroundTasks: session?.backgroundTasks ?? const <String>[],
             activity: _activity,
             cwd: session?.cwd,
             // A turn last heard running may be long over: say so instead.
@@ -510,6 +538,20 @@ class _SessionSurfaceState extends State<_SessionSurface> {
               onRestore: data.connections.statusOf(daemonId).outOfReach
                   ? null
                   : _restore,
+            ),
+            _AsleepSessionBanner(
+              asleep:
+                  session != null &&
+                  session.asleep &&
+                  !session.archived &&
+                  !session.waking &&
+                  !session.preparing &&
+                  !_waking &&
+                  session.status != SessionStatus.closed,
+              waking: (session?.waking ?? false) || _waking,
+              onWake: data.connections.statusOf(daemonId).outOfReach
+                  ? null
+                  : _wake,
             ),
             Expanded(
               child: _SurfaceSwitcher(
@@ -986,6 +1028,66 @@ class _ArchivedSessionBanner extends StatelessWidget {
                     onPressed: restoring ? null : onRestore,
                     icon: const Icon(Icons.unarchive_outlined, size: 18),
                     label: Text(restoring ? 'Restoring…' : 'Restore'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+    if (MediaQuery.disableAnimationsOf(context)) return child;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: child,
+    );
+  }
+}
+
+/// Quiet strip noting that a session's agent process is currently asleep to
+/// save memory, offering a one-tap Wake button while leaving the composer ready.
+class _AsleepSessionBanner extends StatelessWidget {
+  const _AsleepSessionBanner({
+    required this.asleep,
+    required this.waking,
+    required this.onWake,
+  });
+
+  final bool asleep;
+  final bool waking;
+  final VoidCallback? onWake;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Widget child = asleep
+        ? Material(
+            key: const Key('asleep-session-banner'),
+            color: scheme.surfaceContainerLow,
+            shape: Border(bottom: BorderSide(color: scheme.outlineVariant)),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.bedtime_outlined,
+                    size: 16,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Session is asleep · Send a message to wake',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    key: const Key('wake-session'),
+                    onPressed: waking ? null : onWake,
+                    icon: const Icon(Icons.wb_sunny_outlined, size: 16),
+                    label: Text(waking ? 'Waking…' : 'Wake'),
                   ),
                 ],
               ),

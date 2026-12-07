@@ -130,7 +130,9 @@ class _WearAttentionPageState extends State<WearAttentionPage> {
                 in widget.data.sessions.recentSessions())
               if (recent.done ||
                   recent.session.status == SessionStatus.running ||
-                  recent.session.status == SessionStatus.waitingPermission)
+                  recent.session.status == SessionStatus.waitingPermission ||
+                  recent.session.waking ||
+                  recent.session.isInBackground)
                 recent,
           ];
           if (_loading && sessions.isEmpty) {
@@ -174,7 +176,7 @@ class _WearAttentionPageState extends State<WearAttentionPage> {
                       '${_attentionLabel(recent)}',
                   leading: recent.done
                       ? const Icon(Icons.check_circle_outline, size: 19)
-                      : _SessionStatusIcon(status: session.status),
+                      : _SessionStatusIcon(session: session),
                   onTap: () => _openSession(recent),
                 );
               },
@@ -302,7 +304,7 @@ String _daemonName(AppData data, String daemonId) {
 
 String _attentionLabel(RecentSession recent) {
   if (recent.done) return 'Done';
-  return _statusLabel(recent.session.status);
+  return _sessionStatusLabel(recent.session);
 }
 
 class _WearDaemonListPage extends StatelessWidget {
@@ -645,7 +647,7 @@ class _WearSessionListPageState extends State<_WearSessionListPage> {
                   key: ValueKey<String>('wear-session-${session.id}'),
                   title: session.title,
                   subtitle:
-                      '${session.providerId} · ${_statusLabel(session.status)}',
+                      '${session.providerId} · ${_sessionStatusLabel(session)}',
                   details: _WearGitState(
                     session: session,
                     summary: widget.data.git.sessionSummaryFor(
@@ -653,7 +655,7 @@ class _WearSessionListPageState extends State<_WearSessionListPage> {
                       daemonId: widget.daemonId,
                     ),
                   ),
-                  leading: _SessionStatusIcon(status: session.status),
+                  leading: _SessionStatusIcon(session: session),
                   onTap: () => _openSession(session),
                 );
               },
@@ -999,36 +1001,41 @@ class _StatusDot extends StatelessWidget {
 }
 
 class _SessionStatusIcon extends StatelessWidget {
-  const _SessionStatusIcon({required this.status});
+  const _SessionStatusIcon({required this.session});
 
-  final SessionStatus status;
+  final Session session;
 
   @override
   Widget build(BuildContext context) {
-    final (IconData, Color) appearance = switch (status) {
-      SessionStatus.running => (
-        Icons.autorenew,
-        Theme.of(context).colorScheme.primary,
-      ),
-      SessionStatus.waitingPermission => (
-        Icons.approval_outlined,
-        Theme.of(context).colorScheme.tertiary,
-      ),
-      SessionStatus.error => (
-        Icons.error_outline,
-        Theme.of(context).colorScheme.error,
-      ),
-      SessionStatus.closed => (
-        Icons.block,
-        Theme.of(context).colorScheme.outline,
-      ),
-      SessionStatus.idle => (
-        Icons.chat_bubble_outline,
-        Theme.of(context).colorScheme.onSurfaceVariant,
-      ),
-    };
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final (IconData, Color) appearance = session.waking
+        ? (Icons.wb_sunny_outlined, scheme.primary)
+        : session.isInBackground
+        ? (Icons.more_horiz, scheme.primary)
+        : (session.status == SessionStatus.idle && session.asleep)
+        ? (Icons.bedtime_outlined, scheme.onSurfaceVariant)
+        : switch (session.status) {
+            SessionStatus.running => (Icons.autorenew, scheme.primary),
+            SessionStatus.waitingPermission => (
+              Icons.approval_outlined,
+              scheme.tertiary,
+            ),
+            SessionStatus.error => (Icons.error_outline, scheme.error),
+            SessionStatus.closed => (Icons.block, scheme.outline),
+            SessionStatus.idle => (
+              Icons.chat_bubble_outline,
+              scheme.onSurfaceVariant,
+            ),
+          };
     return Icon(appearance.$1, size: 19, color: appearance.$2);
   }
+}
+
+String _sessionStatusLabel(Session session) {
+  if (session.waking) return 'Waking';
+  if (session.isInBackground) return 'Background';
+  if (session.status == SessionStatus.idle && session.asleep) return 'Asleep';
+  return _statusLabel(session.status);
 }
 
 String _statusLabel(SessionStatus status) => switch (status) {

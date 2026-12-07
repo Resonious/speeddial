@@ -17,9 +17,15 @@ class DaemonConfigStore extends StoreBase {
       <String, List<HarnessInfo>>{};
   final Map<String, List<String>> _environmentNamesByDaemon =
       <String, List<String>>{};
+  final Map<String, DaemonSettings> _settingsByDaemon =
+      <String, DaemonSettings>{};
   final Set<String> _loadingHarnesses = <String>{};
   final Set<String> _loadingEnvironment = <String>{};
+  final Set<String> _loadingSettings = <String>{};
+  final Set<String> _savingSettings = <String>{};
   final Set<(String, String)> _updatingHarnesses = <(String, String)>{};
+  final Map<String, StreamSubscription<DaemonSettings>> _settingsSubs =
+      <String, StreamSubscription<DaemonSettings>>{};
   Object? _lastError;
 
   /// Last successful [DaemonInfo] per daemon, plus its in-flight refreshes.
@@ -81,9 +87,71 @@ class DaemonConfigStore extends StoreBase {
       _loadingHarnesses.contains(daemonId);
   bool isLoadingEnvironment(String daemonId) =>
       _loadingEnvironment.contains(daemonId);
+  bool isLoadingSettings(String daemonId) =>
+      _loadingSettings.contains(daemonId);
+  bool isSavingSettings(String daemonId) => _savingSettings.contains(daemonId);
+  DaemonSettings? settingsFor(String daemonId) => _settingsByDaemon[daemonId];
   bool isUpdatingHarness(String daemonId, String harnessId) =>
       _updatingHarnesses.contains((daemonId, harnessId));
   Object? get lastError => _lastError;
+
+  void _ensureSettingsSubscription(String daemonId) {
+    if (_settingsSubs.containsKey(daemonId)) return;
+    _settingsSubs[daemonId] = _clientFor(daemonId).daemonSettingsUpdates.listen(
+      (DaemonSettings settings) {
+        _settingsByDaemon[daemonId] = settings;
+        notifyListeners();
+      },
+    );
+  }
+
+  Future<void> refreshSettings(String daemonId) async {
+    _ensureSettingsSubscription(daemonId);
+    _loadingSettings.add(daemonId);
+    notifyListeners();
+    try {
+      _settingsByDaemon[daemonId] = await _clientFor(daemonId).daemonSettings();
+      _lastError = null;
+    } catch (error) {
+      _lastError = error;
+      rethrow;
+    } finally {
+      _loadingSettings.remove(daemonId);
+      notifyListeners();
+    }
+  }
+
+  Future<DaemonSettings> setAutoSleepMinutes(
+    String daemonId,
+    int minutes,
+  ) async {
+    _ensureSettingsSubscription(daemonId);
+    _savingSettings.add(daemonId);
+    notifyListeners();
+    try {
+      final DaemonSettings updated = await _clientFor(
+        daemonId,
+      ).updateDaemonSettings(autoSleepMinutes: minutes);
+      _settingsByDaemon[daemonId] = updated;
+      _lastError = null;
+      return updated;
+    } catch (error) {
+      _lastError = error;
+      rethrow;
+    } finally {
+      _savingSettings.remove(daemonId);
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final StreamSubscription<DaemonSettings> sub in _settingsSubs.values) {
+      sub.cancel();
+    }
+    _settingsSubs.clear();
+    super.dispose();
+  }
 
   Future<void> refreshHarnesses(String daemonId) async {
     _loadingHarnesses.add(daemonId);

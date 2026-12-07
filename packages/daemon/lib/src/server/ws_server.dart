@@ -43,6 +43,8 @@ const int _kProtocolVersion = 1;
 const List<String> _kProtocolMethods = <String>[
   'auth.authenticate',
   'daemon.info',
+  'daemon.settings',
+  'daemon.updateSettings',
   'providers.list',
   'harnesses.list',
   'harnesses.update',
@@ -77,6 +79,8 @@ const List<String> _kProtocolMethods = <String>[
   'sessions.commands',
   'sessions.command',
   'sessions.cancel',
+  'sessions.sleep',
+  'sessions.wake',
   'sessions.rename',
   'sessions.archive',
   'sessions.archivePreview',
@@ -536,6 +540,8 @@ class SpeedDialServer {
     return switch (method) {
       'auth.authenticate' => _authenticate(client, params),
       'daemon.info' => _daemonInfo(),
+      'daemon.settings' => _daemonSettings(),
+      'daemon.updateSettings' => _daemonUpdateSettings(params),
       'providers.list' => _providersList(),
       'harnesses.list' => _harnessesList(),
       'harnesses.update' => _harnessesUpdate(params),
@@ -570,6 +576,8 @@ class SpeedDialServer {
       'sessions.commands' => _sessionsCommands(params),
       'sessions.command' => _sessionsCommand(params),
       'sessions.cancel' => _sessionsCancel(params),
+      'sessions.sleep' => _sessionsSleep(params),
+      'sessions.wake' => _sessionsWake(params),
       'sessions.rename' => _sessionsRename(params),
       'sessions.archive' => _sessionsArchive(params),
       'sessions.archivePreview' => _sessionsArchivePreview(),
@@ -882,6 +890,35 @@ class SpeedDialServer {
     authRequired: _authToken != null,
     providers: await _providers.list(),
   ).toJson();
+
+  Object? _daemonSettings() => <String, Object?>{
+    'settings': DaemonSettings(
+      autoSleepMinutes: _engine.autoSleepMinutes,
+    ).toJson(),
+  };
+
+  Object? _daemonUpdateSettings(Map<String, Object?> params) {
+    final Object? rawMinutes = params['autoSleepMinutes'];
+    if (params.containsKey('autoSleepMinutes')) {
+      if (rawMinutes is! int ||
+          rawMinutes < 0 ||
+          Duration(minutes: rawMinutes).inMinutes != rawMinutes) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'autoSleepMinutes must be a non-negative whole number of minutes',
+        );
+      }
+      _store.setAutoSleepMinutes(rawMinutes);
+      _engine.setAutoSleepMinutes(rawMinutes);
+    }
+    final DaemonSettings settings = DaemonSettings(
+      autoSleepMinutes: _engine.autoSleepMinutes,
+    );
+    _broadcast('daemon.settingsUpdated', <String, Object?>{
+      'settings': settings.toJson(),
+    });
+    return <String, Object?>{'settings': settings.toJson()};
+  }
 
   Future<Object?> _providersList() async => <String, Object?>{
     'providers': (await _providers.list())
@@ -1407,9 +1444,8 @@ class SpeedDialServer {
     Map<String, Object?> params,
   ) async {
     final String url = _requiredString(params, 'url');
-    final List<Session> sessions = await _pr.findSessions(
-      url,
-      _store.listSessions(includeArchived: true),
+    final List<Session> sessions = _engine.decorateSessions(
+      await _pr.findSessions(url, _store.listSessions(includeArchived: true)),
     );
     return <String, Object?>{
       'sessions': sessions.map((session) => session.toJson()).toList(),
@@ -1419,9 +1455,13 @@ class SpeedDialServer {
   Object? _sessionsList(Map<String, Object?> params) {
     final projectId = params['projectId'];
     final includeArchived = params['includeArchived'];
-    final sessions = _store.listSessions(
-      projectId: projectId is String && projectId.isNotEmpty ? projectId : null,
-      includeArchived: includeArchived is bool ? includeArchived : false,
+    final sessions = _engine.decorateSessions(
+      _store.listSessions(
+        projectId: projectId is String && projectId.isNotEmpty
+            ? projectId
+            : null,
+        includeArchived: includeArchived is bool ? includeArchived : false,
+      ),
     );
     return <String, Object?>{
       'sessions': sessions
@@ -1453,13 +1493,26 @@ class SpeedDialServer {
         throw DaemonError(_kErrInvalidParams, 'Invalid search cursor');
       }
     }
-    return (await _store.searchSessionText(
+    final SessionSearchPage page = await _store.searchSessionText(
       query: query,
       projectId: projectId as String?,
       includeArchived: includeArchived as bool? ?? false,
       limit: limit as int? ?? 50,
       cursor: cursor,
-    )).toJson();
+    );
+    return SessionSearchPage(
+      results: page.results
+          .map(
+            (SessionSearchResult item) => SessionSearchResult(
+              session: _engine.decorateSession(item.session),
+              projectName: item.projectName,
+              excerpt: item.excerpt,
+            ),
+          )
+          .toList(growable: false),
+      nextCursor: page.nextCursor,
+      indexing: page.indexing,
+    ).toJson();
   }
 
   Future<Object?> _sessionsCreate(Map<String, Object?> params) async {
@@ -1778,6 +1831,18 @@ class SpeedDialServer {
     final sessionId = _requiredString(params, 'sessionId');
     await _engine.cancel(sessionId);
     return <String, Object?>{};
+  }
+
+  Future<Object?> _sessionsSleep(Map<String, Object?> params) async {
+    final sessionId = _requiredString(params, 'sessionId');
+    final session = await _engine.sleepSession(sessionId);
+    return <String, Object?>{'session': session.toJson()};
+  }
+
+  Future<Object?> _sessionsWake(Map<String, Object?> params) async {
+    final sessionId = _requiredString(params, 'sessionId');
+    final session = await _engine.wakeSession(sessionId);
+    return <String, Object?>{'session': session.toJson()};
   }
 
   Future<Object?> _sessionsRename(Map<String, Object?> params) async {

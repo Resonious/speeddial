@@ -1,11 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
 import 'providers/provider_registry.dart';
 
 /// Daemon settings shared by standalone and embedded startup.
 class DaemonConfig {
-  const DaemonConfig({this.autoArchiveHours = 72, this.autoArchiveKeep = 5});
+  const DaemonConfig({
+    this.autoArchiveHours = 72,
+    this.autoArchiveKeep = 5,
+    this.autoSleepMinutes = kDefaultAutoSleepMinutes,
+  });
 
   /// Inactivity timeout in whole hours; zero disables automatic archival.
   final int autoArchiveHours;
@@ -14,7 +20,13 @@ class DaemonConfig {
   /// Zero removes the minimum; the inactivity timeout still applies.
   final int autoArchiveKeep;
 
+  /// Inactivity timeout in whole minutes before putting an idle resumable
+  /// session's agent process to sleep; zero disables automatic sleep.
+  final int autoSleepMinutes;
+
   Duration get autoArchiveAfter => Duration(hours: autoArchiveHours);
+
+  Duration get autoSleepAfter => Duration(minutes: autoSleepMinutes);
 
   factory DaemonConfig.fromJson(Map<String, Object?> json) {
     final Object? hours = json.containsKey('autoArchiveHours')
@@ -34,7 +46,22 @@ class DaemonConfig {
         'autoArchiveKeep must be a non-negative whole number of sessions.',
       );
     }
-    return DaemonConfig(autoArchiveHours: hours, autoArchiveKeep: keep);
+    final Object? sleepMinutes = json.containsKey('autoSleepMinutes')
+        ? json['autoSleepMinutes']
+        : kDefaultAutoSleepMinutes;
+    if (sleepMinutes is! int ||
+        sleepMinutes < 0 ||
+        Duration(minutes: sleepMinutes).inMinutes != sleepMinutes) {
+      throw const FormatException(
+        'autoSleepMinutes must be a non-negative whole number of minutes '
+        '(0 disables automatic sleep).',
+      );
+    }
+    return DaemonConfig(
+      autoArchiveHours: hours,
+      autoArchiveKeep: keep,
+      autoSleepMinutes: sleepMinutes,
+    );
   }
 
   /// Reads ~/.speeddial/config.json once at startup. Missing files use defaults;
@@ -43,6 +70,7 @@ class DaemonConfig {
     String? path,
     int? autoArchiveHours,
     int? autoArchiveKeep,
+    int? autoSleepMinutes,
   }) {
     final File file = File(path ?? ProviderRegistry.configFilePath());
     Map<String, Object?> json = const <String, Object?>{};
@@ -57,6 +85,7 @@ class DaemonConfig {
       ...json,
       'autoArchiveHours': ?autoArchiveHours,
       'autoArchiveKeep': ?autoArchiveKeep,
+      'autoSleepMinutes': ?autoSleepMinutes,
     });
   }
 }

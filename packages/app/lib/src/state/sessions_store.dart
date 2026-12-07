@@ -431,6 +431,35 @@ class SessionsStore extends StoreBase {
     }
   }
 
+  Future<Session> sleep(String daemonId, String sessionId) async {
+    _ensureDaemonSubscriptions(daemonId);
+    _lastError = null;
+    try {
+      final Session session = await _clientFor(daemonId)
+          .sleepSession(sessionId);
+      _replace(daemonId, session);
+      return session;
+    } catch (error) {
+      _lastError = error;
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<Session> wake(String daemonId, String sessionId) async {
+    _ensureDaemonSubscriptions(daemonId);
+    _lastError = null;
+    try {
+      final Session session = await _clientFor(daemonId).wakeSession(sessionId);
+      _replace(daemonId, session);
+      return session;
+    } catch (error) {
+      _lastError = error;
+      notifyListeners();
+      rethrow;
+    }
+  }
+
   Future<void> delete(String daemonId, String sessionId) async {
     _ensureDaemonSubscriptions(daemonId);
     final String key = _scopedKey(daemonId, sessionId);
@@ -650,11 +679,13 @@ class SessionsStore extends StoreBase {
     bucket.insert(insertionIndex < 0 ? bucket.length : insertionIndex, session);
   }
 
-  /// The agent is (or was last heard to be) mid-turn. Unpinned in-progress
-  /// sessions sort above everything else that isn't pinned.
+  /// The agent is (or was last heard to be) mid-turn, waking, or running
+  /// background tasks. Unpinned active sessions sort above idle/asleep ones.
   static bool isInProgress(Session session) =>
       session.status == SessionStatus.running ||
-      session.status == SessionStatus.waitingPermission;
+      session.status == SessionStatus.waitingPermission ||
+      session.waking ||
+      session.isInBackground;
 
   static int _compareActivity(Session a, Session b) {
     if (a.pinned != b.pinned) return a.pinned ? -1 : 1;

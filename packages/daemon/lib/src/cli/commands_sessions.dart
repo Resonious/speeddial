@@ -19,6 +19,8 @@ class SessionsCommand extends Command<int> {
     addSubcommand(SessionsCreateCommand());
     addSubcommand(SessionsSendCommand());
     addSubcommand(SessionsCancelCommand());
+    addSubcommand(SessionsSleepCommand());
+    addSubcommand(SessionsWakeCommand());
     addSubcommand(SessionsArchiveCommand(archived: true));
     addSubcommand(SessionsArchiveCommand(archived: false));
     addSubcommand(SessionsDeleteCommand());
@@ -75,12 +77,85 @@ class SessionsListCommand extends Command<int> {
               [
                 session.id,
                 session.title,
-                session.status.wire,
+                _displayStatus(session),
                 session.providerId,
                 session.archived ? 'yes' : 'no',
               ],
           ],
         );
+      }
+      return Exit.ok;
+    });
+  }
+}
+
+String _displayStatus(Session session) {
+  if (session.waking) return 'waking';
+  if (session.isInBackground) {
+    final int count = session.backgroundTasks.length;
+    return count == 1 ? 'background (1 task)' : 'background ($count tasks)';
+  }
+  if (session.status == SessionStatus.idle && session.asleep) return 'asleep';
+  return session.status.wire;
+}
+
+/// `speeddial sessions sleep <session-id>`
+class SessionsSleepCommand extends Command<int> {
+  @override
+  final String name = 'sleep';
+
+  @override
+  final String description =
+      'Put an idle resumable session to sleep to free agent memory.';
+
+  @override
+  String get invocation => '${runner!.executableName} sessions sleep <id>';
+
+  @override
+  Future<int> run() async {
+    final rest = argResults!.rest;
+    if (rest.isEmpty) {
+      throw UsageException('Missing <id>.', usage);
+    }
+    final conn = resolveConnection(globalResults!);
+    final output = Output(json: conn.json);
+    return withDaemon(conn, (client) async {
+      final session = await client.sleepSession(rest.first);
+      if (conn.json) {
+        output.raw(<String, Object?>{'session': session.toJson()});
+      } else {
+        output.line('slept ${session.id}');
+      }
+      return Exit.ok;
+    });
+  }
+}
+
+/// `speeddial sessions wake <session-id>`
+class SessionsWakeCommand extends Command<int> {
+  @override
+  final String name = 'wake';
+
+  @override
+  final String description = 'Wake a sleeping session without sending a turn.';
+
+  @override
+  String get invocation => '${runner!.executableName} sessions wake <id>';
+
+  @override
+  Future<int> run() async {
+    final rest = argResults!.rest;
+    if (rest.isEmpty) {
+      throw UsageException('Missing <id>.', usage);
+    }
+    final conn = resolveConnection(globalResults!);
+    final output = Output(json: conn.json);
+    return withDaemon(conn, (client) async {
+      final session = await client.wakeSession(rest.first);
+      if (conn.json) {
+        output.raw(<String, Object?>{'session': session.toJson()});
+      } else {
+        output.line('woke ${session.id}');
       }
       return Exit.ok;
     });

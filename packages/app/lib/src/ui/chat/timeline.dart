@@ -802,13 +802,21 @@ TurnHeat turnHeatFor(
   SessionStatus status,
   List<TimelineItem> items, {
   bool sending = false,
+  bool waking = false,
+  bool inBackground = false,
 }) {
   if (status == SessionStatus.waitingPermission) return TurnHeat.keepingWarm;
   if (sending) return TurnHeat.preheating;
-  if (status != SessionStatus.running) return TurnHeat.off;
-  return items.isEmpty || items.last is UserMessageItem
-      ? TurnHeat.preheating
-      : TurnHeat.cooking;
+  if (waking) return TurnHeat.waking;
+  if (status == SessionStatus.running) {
+    return items.isEmpty || items.last is UserMessageItem
+        ? TurnHeat.preheating
+        : TurnHeat.cooking;
+  }
+  if (status == SessionStatus.idle && inBackground) {
+    return TurnHeat.background;
+  }
+  return TurnHeat.off;
 }
 
 /// Seq of the latest user message in [items] (0 when there is none); keys
@@ -958,6 +966,7 @@ class Timeline extends StatefulWidget {
     this.delivered = const <int>{},
     this.heat = TurnHeat.off,
     this.turnSeed = 0,
+    this.backgroundTasks = const <String>[],
     this.activity = 0,
     this.cwd,
     this.unreachable,
@@ -1003,6 +1012,7 @@ class Timeline extends StatefulWidget {
 
   /// See [latestTurnSeed].
   final int turnSeed;
+  final List<String> backgroundTasks;
   final bool hasOlder;
   final bool loadingOlder;
   final Object? olderError;
@@ -1391,6 +1401,7 @@ class _TimelineState extends State<Timeline> {
                 outgoing: widget.outgoing,
                 heat: widget.heat,
                 turnSeed: widget.turnSeed,
+                backgroundTasks: widget.backgroundTasks,
                 unreachable: widget.unreachable,
                 crew: liveCrew?.subagents ?? const <Subagent>[],
                 cwd: widget.cwd,
@@ -1759,6 +1770,7 @@ class _TimelineTail extends StatelessWidget {
     required this.outgoing,
     required this.heat,
     required this.turnSeed,
+    required this.backgroundTasks,
     required this.unreachable,
     required this.crew,
     required this.cwd,
@@ -1769,6 +1781,7 @@ class _TimelineTail extends StatelessWidget {
   final List<OutgoingMessage> outgoing;
   final TurnHeat heat;
   final int turnSeed;
+  final List<String> backgroundTasks;
   final String? unreachable;
   final List<Subagent> crew;
 
@@ -1797,6 +1810,7 @@ class _TimelineTail extends StatelessWidget {
             seed: turnSeed,
             unreachable: unreachable,
             crew: crew,
+            backgroundTasks: backgroundTasks,
             cwd: cwd,
           ),
         ],

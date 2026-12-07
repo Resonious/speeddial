@@ -14,6 +14,7 @@ import 'selected_item_scroll_view.dart';
 import 'session_search_dialog.dart';
 import '../settings/environment_page.dart';
 import '../settings/archive_page.dart';
+import '../settings/daemon_settings_page.dart';
 import '../settings/embedded_daemon_page.dart';
 import '../settings/harnesses_page.dart';
 import '../settings/mcp_settings_page.dart';
@@ -271,6 +272,8 @@ class _SessionsTab extends StatelessWidget {
                                 _showHarnesses(context, endpoint),
                             onEnvironment: () =>
                                 _showEnvironment(context, endpoint),
+                            onSettings: () =>
+                                _showDaemonSettings(context, endpoint),
                             onArchive: () => _showArchive(context, endpoint),
                             onEdit: () => _showDaemonDialog(context, endpoint),
                             onRemove: () => _removeDaemon(context, endpoint),
@@ -392,6 +395,24 @@ class _SessionsTab extends StatelessWidget {
         builder: (BuildContext context) => AppScope(
           data: data,
           child: EnvironmentPage(
+            daemonId: endpoint.id,
+            daemonName: endpoint.name,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showDaemonSettings(
+    BuildContext context,
+    DaemonEndpoint endpoint,
+  ) {
+    final AppData data = AppScope.of(context);
+    return Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) => AppScope(
+          data: data,
+          child: DaemonSettingsPage(
             daemonId: endpoint.id,
             daemonName: endpoint.name,
           ),
@@ -989,6 +1010,7 @@ enum _EndpointAction {
   mcpServers,
   harnesses,
   environment,
+  settings,
   archive,
   edit,
   remove,
@@ -1006,6 +1028,7 @@ class _EndpointTile extends StatelessWidget {
     required this.onMcpServers,
     required this.onHarnesses,
     required this.onEnvironment,
+    required this.onSettings,
     required this.onArchive,
     required this.onEdit,
     required this.onRemove,
@@ -1027,6 +1050,7 @@ class _EndpointTile extends StatelessWidget {
   final VoidCallback onMcpServers;
   final VoidCallback onHarnesses;
   final VoidCallback onEnvironment;
+  final VoidCallback onSettings;
   final VoidCallback onArchive;
   final VoidCallback onRemove;
 
@@ -1103,6 +1127,11 @@ class _EndpointTile extends StatelessWidget {
                     child: Text('Environment'),
                   ),
                   const PopupMenuItem<_EndpointAction>(
+                    key: Key('endpoint-action-settings'),
+                    value: _EndpointAction.settings,
+                    child: Text('Session sleep…'),
+                  ),
+                  const PopupMenuItem<_EndpointAction>(
                     key: Key('endpoint-action-archive'),
                     value: _EndpointAction.archive,
                     child: Text('Clear archive…'),
@@ -1131,6 +1160,7 @@ class _EndpointTile extends StatelessWidget {
             _EndpointAction.mcpServers => onMcpServers(),
             _EndpointAction.harnesses => onHarnesses(),
             _EndpointAction.environment => onEnvironment(),
+            _EndpointAction.settings => onSettings(),
             _EndpointAction.archive => onArchive(),
             _EndpointAction.edit => onEdit(),
             _EndpointAction.remove => onRemove(),

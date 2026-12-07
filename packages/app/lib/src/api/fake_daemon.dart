@@ -69,6 +69,7 @@ class FakeDaemonClient implements DaemonClient {
     ),
   };
   final Map<String, String> _environment = <String, String>{};
+  DaemonSettings _daemonSettings = const DaemonSettings();
 
   /// Harness ids updated through [updateHarness], for demo/widget assertions.
   final List<String> harnessUpdateCalls = <String>[];
@@ -130,6 +131,7 @@ class FakeDaemonClient implements DaemonClient {
   late final StreamController<String> _sessionRemovalsController;
   late final StreamController<SessionQueue> _queueController;
   late final StreamController<void> _projectsChangedController;
+  late final StreamController<DaemonSettings> _daemonSettingsController;
   late final StreamController<SessionNote> _noteUpdatesController;
   late final StreamController<String> _noteRemovalsController;
 
@@ -171,6 +173,7 @@ class FakeDaemonClient implements DaemonClient {
       cwd: project.path,
       baseBranch: 'main',
       yolo: false,
+      canSleep: true,
       archived: false,
       createdAt: now,
       updatedAt: now,
@@ -185,6 +188,7 @@ class FakeDaemonClient implements DaemonClient {
       cwd: project.path,
       baseBranch: null,
       yolo: false,
+      canSleep: true,
       archived: false,
       createdAt: now,
       updatedAt: now,
@@ -286,6 +290,7 @@ class FakeDaemonClient implements DaemonClient {
     _sessionRemovalsController = StreamController<String>.broadcast();
     _queueController = StreamController<SessionQueue>.broadcast();
     _projectsChangedController = StreamController<void>.broadcast();
+    _daemonSettingsController = StreamController<DaemonSettings>.broadcast();
     gitChangedController = StreamController<String>.broadcast();
     _noteUpdatesController = StreamController<SessionNote>.broadcast();
     _noteRemovalsController = StreamController<String>.broadcast();
@@ -392,6 +397,28 @@ class FakeDaemonClient implements DaemonClient {
         ),
       ],
     );
+  }
+
+  @override
+  Future<DaemonSettings> daemonSettings() async {
+    _ensureSeeded();
+    return _daemonSettings;
+  }
+
+  @override
+  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes}) async {
+    _ensureSeeded();
+    if (autoSleepMinutes != null) {
+      if (autoSleepMinutes < 0) {
+        throw DaemonError(
+          -32602,
+          'autoSleepMinutes must be a non-negative whole number of minutes',
+        );
+      }
+      _daemonSettings = DaemonSettings(autoSleepMinutes: autoSleepMinutes);
+      if (!_disposed) _daemonSettingsController.add(_daemonSettings);
+    }
+    return _daemonSettings;
   }
 
   @override
@@ -1506,6 +1533,177 @@ class FakeDaemonClient implements DaemonClient {
   }
 
   @override
+  Future<Session> sleepSession(String sessionId) async {
+    _ensureSeeded();
+    _requireSession(sessionId);
+    final Session current = _sessions[sessionId]!;
+    if (current.status == SessionStatus.running ||
+        current.status == SessionStatus.waitingPermission) {
+      throw DaemonError(
+        kErrConflict,
+        'Cancel the active turn before putting session "$sessionId" to sleep',
+      );
+    }
+    return _updateSession(
+      sessionId,
+      (Session s) => Session(
+        id: s.id,
+        projectId: s.projectId,
+        providerId: s.providerId,
+        title: s.title,
+        status: s.status,
+        model: s.model,
+        models: s.models,
+        cwd: s.cwd,
+        baseBranch: s.baseBranch,
+        thinkingLevel: s.thinkingLevel,
+        thinkingLevels: s.thinkingLevels,
+        sandboxMode: s.sandboxMode,
+        yolo: s.yolo,
+        shortPrompt: s.shortPrompt,
+        preparing: s.preparing,
+        preparationStep: s.preparationStep,
+        completionRevision: s.completionRevision,
+        done: s.done,
+        asleep: true,
+        canSleep: false,
+        waking: false,
+        backgroundTasks: const <String>[],
+        archived: s.archived,
+        pinned: s.pinned,
+        createdAt: s.createdAt,
+        lastActivityAt: s.lastActivityAt,
+        updatedAt: DateTime.now().toUtc(),
+      ),
+    );
+  }
+
+  @override
+  Future<Session> wakeSession(String sessionId) async {
+    _ensureSeeded();
+    _requireSession(sessionId);
+    final Session current = _sessions[sessionId]!;
+    if (current.archived) {
+      throw DaemonError(
+        kErrConflict,
+        'Restore archived session "$sessionId" before waking it',
+      );
+    }
+    if (!current.asleep && !current.waking) return current;
+    if (sendLatency > Duration.zero) {
+      _updateSession(
+        sessionId,
+        (Session s) => Session(
+          id: s.id,
+          projectId: s.projectId,
+          providerId: s.providerId,
+          title: s.title,
+          status: s.status,
+          model: s.model,
+          models: s.models,
+          cwd: s.cwd,
+          baseBranch: s.baseBranch,
+          thinkingLevel: s.thinkingLevel,
+          thinkingLevels: s.thinkingLevels,
+          sandboxMode: s.sandboxMode,
+          yolo: s.yolo,
+          shortPrompt: s.shortPrompt,
+          preparing: s.preparing,
+          preparationStep: s.preparationStep,
+          completionRevision: s.completionRevision,
+          done: s.done,
+          asleep: false,
+          canSleep: false,
+          waking: true,
+          backgroundTasks: s.backgroundTasks,
+          archived: s.archived,
+          pinned: s.pinned,
+          createdAt: s.createdAt,
+          lastActivityAt: s.lastActivityAt,
+          updatedAt: DateTime.now().toUtc(),
+        ),
+      );
+      await Future<void>.delayed(sendLatency);
+    }
+    return _updateSession(
+      sessionId,
+      (Session s) => Session(
+        id: s.id,
+        projectId: s.projectId,
+        providerId: s.providerId,
+        title: s.title,
+        status: s.status == SessionStatus.error ? SessionStatus.idle : s.status,
+        model: s.model,
+        models: s.models,
+        cwd: s.cwd,
+        baseBranch: s.baseBranch,
+        thinkingLevel: s.thinkingLevel,
+        thinkingLevels: s.thinkingLevels,
+        sandboxMode: s.sandboxMode,
+        yolo: s.yolo,
+        shortPrompt: s.shortPrompt,
+        preparing: s.preparing,
+        preparationStep: s.preparationStep,
+        completionRevision: s.completionRevision,
+        done: s.done,
+        asleep: false,
+        canSleep: true,
+        waking: false,
+        backgroundTasks: s.backgroundTasks,
+        archived: s.archived,
+        pinned: s.pinned,
+        createdAt: s.createdAt,
+        lastActivityAt: s.lastActivityAt,
+        updatedAt: DateTime.now().toUtc(),
+      ),
+    );
+  }
+
+  /// Test helper: updates sleep/wake/background flags on [sessionId] and
+  /// broadcasts `session.updated`.
+  Session setSessionRuntimeState(
+    String sessionId, {
+    bool? asleep,
+    bool? canSleep,
+    bool? waking,
+    List<String>? backgroundTasks,
+  }) {
+    _ensureSeeded();
+    return _updateSession(
+      sessionId,
+      (Session s) => Session(
+        id: s.id,
+        projectId: s.projectId,
+        providerId: s.providerId,
+        title: s.title,
+        status: s.status,
+        model: s.model,
+        models: s.models,
+        cwd: s.cwd,
+        baseBranch: s.baseBranch,
+        thinkingLevel: s.thinkingLevel,
+        thinkingLevels: s.thinkingLevels,
+        sandboxMode: s.sandboxMode,
+        yolo: s.yolo,
+        shortPrompt: s.shortPrompt,
+        preparing: s.preparing,
+        preparationStep: s.preparationStep,
+        completionRevision: s.completionRevision,
+        done: s.done,
+        asleep: asleep ?? s.asleep,
+        canSleep: canSleep ?? s.canSleep,
+        waking: waking ?? s.waking,
+        backgroundTasks: backgroundTasks ?? s.backgroundTasks,
+        archived: s.archived,
+        pinned: s.pinned,
+        createdAt: s.createdAt,
+        lastActivityAt: s.lastActivityAt,
+        updatedAt: DateTime.now().toUtc(),
+      ),
+    );
+  }
+
+  @override
   Future<Session> renameSession(String sessionId, String title) async {
     _ensureSeeded();
     final Session session = _updateSession(
@@ -1599,6 +1797,10 @@ class FakeDaemonClient implements DaemonClient {
         preparationStep: s.preparationStep,
         completionRevision: s.completionRevision,
         done: archived ? false : s.done,
+        asleep: archived ? true : s.asleep,
+        canSleep: archived ? false : s.canSleep,
+        waking: s.waking,
+        backgroundTasks: archived ? const <String>[] : s.backgroundTasks,
         archived: archived,
         pinned: s.pinned,
         createdAt: s.createdAt,
@@ -2332,6 +2534,12 @@ class FakeDaemonClient implements DaemonClient {
   }
 
   @override
+  Stream<DaemonSettings> get daemonSettingsUpdates {
+    _ensureSeeded();
+    return _daemonSettingsController.stream;
+  }
+
+  @override
   Stream<SessionNote> get noteUpdates {
     _ensureSeeded();
     return _noteUpdatesController.stream;
@@ -2377,6 +2585,7 @@ class FakeDaemonClient implements DaemonClient {
       await _sessionRemovalsController.close();
       await _queueController.close();
       await _projectsChangedController.close();
+      await _daemonSettingsController.close();
       await gitChangedController.close();
       await _noteUpdatesController.close();
       await _noteRemovalsController.close();
@@ -2604,6 +2813,10 @@ class FakeDaemonClient implements DaemonClient {
       preparationStep: current.preparationStep,
       completionRevision: current.completionRevision,
       done: current.done,
+      asleep: current.asleep,
+      canSleep: current.canSleep,
+      waking: current.waking,
+      backgroundTasks: current.backgroundTasks,
       archived: current.archived,
       pinned: current.pinned,
       createdAt: current.createdAt,
@@ -2660,6 +2873,10 @@ class FakeDaemonClient implements DaemonClient {
           ? current.completionRevision + 1
           : current.completionRevision,
       done: completed ? true : (status == SessionStatus.idle && current.done),
+      asleep: status == SessionStatus.running ? false : current.asleep,
+      canSleep: status == SessionStatus.idle && !current.archived && !current.asleep,
+      waking: false,
+      backgroundTasks: current.backgroundTasks,
       archived: current.archived,
       pinned: current.pinned,
       createdAt: current.createdAt,

@@ -24,6 +24,12 @@ enum TurnHeat {
 
   /// The turn is paused on a permission request or question.
   keepingWarm,
+
+  /// A sleeping session's agent process is starting and reloading its session.
+  waking,
+
+  /// The turn ended, while background subagents or commands continue running.
+  background,
 }
 
 const List<String> _cookingVerbs = <String>[
@@ -41,11 +47,21 @@ const List<String> _cookingVerbs = <String>[
 
 /// Status line for [heat]. [seed] (the turn's user message seq) picks the
 /// verb a turn cooks with, so it stays put for the whole turn.
-String turnHeatLabel(TurnHeat heat, int seed) => switch (heat) {
+String turnHeatLabel(
+  TurnHeat heat,
+  int seed, {
+  List<String> backgroundTasks = const <String>[],
+}) => switch (heat) {
   TurnHeat.off => '',
   TurnHeat.preheating => 'Preheating…',
   TurnHeat.cooking => '${_cookingVerbs[seed.abs() % _cookingVerbs.length]}…',
   TurnHeat.keepingWarm => 'Keeping warm…',
+  TurnHeat.waking => 'Reheating…',
+  TurnHeat.background => switch (backgroundTasks.length) {
+    0 => 'Working in background…',
+    1 => 'In background · ${backgroundTasks.first}',
+    final int n => 'In background · ${backgroundTasks.first} (+${n - 1} more)',
+  },
 };
 
 bool _reduceMotion(BuildContext context) =>
@@ -67,6 +83,7 @@ class TurnFlameRow extends StatefulWidget {
     this.seed = 0,
     this.unreachable,
     this.crew = const <Subagent>[],
+    this.backgroundTasks = const <String>[],
     this.cwd,
   });
 
@@ -82,6 +99,9 @@ class TurnFlameRow extends StatefulWidget {
 
   /// The subagents the turn has worked with so far (see [CrewSpot]).
   final List<Subagent> crew;
+
+  /// Titles of active background tasks when [heat] is [TurnHeat.background].
+  final List<String> backgroundTasks;
 
   /// The session's working directory, which their actions' paths shorten
   /// against.
@@ -129,6 +149,7 @@ class _TurnFlameRowState extends State<TurnFlameRow>
       : widget.heat;
   late int _shownSeed = widget.seed;
   late List<Subagent> _shownCrew = widget.crew;
+  late List<String> _shownBackgroundTasks = widget.backgroundTasks;
   bool _crewOpen = false;
   bool _still = false;
 
@@ -156,6 +177,7 @@ class _TurnFlameRowState extends State<TurnFlameRow>
     _shown = widget.heat;
     _shownSeed = widget.seed;
     _shownCrew = widget.crew;
+    _shownBackgroundTasks = widget.backgroundTasks;
     if (widget.unreachable != oldWidget.unreachable) _syncShimmer();
     if (_lit.isCompleted || _lit.status == AnimationStatus.forward) return;
     if (_still) {
@@ -198,7 +220,13 @@ class _TurnFlameRowState extends State<TurnFlameRow>
     final SpeedDialColors colors = theme.speedDialColors;
     final Color muted = theme.colorScheme.onSurfaceVariant;
     final String? unreachable = widget.unreachable;
-    final String label = unreachable ?? turnHeatLabel(_shown, _shownSeed);
+    final String label =
+        unreachable ??
+        turnHeatLabel(
+          _shown,
+          _shownSeed,
+          backgroundTasks: _shownBackgroundTasks,
+        );
     final List<Subagent> crew = _shownCrew;
     final Widget crewList = _crewOpen && crew.isNotEmpty
         ? SubagentList(subagents: crew, live: true, cwd: widget.cwd)
@@ -221,7 +249,10 @@ class _TurnFlameRowState extends State<TurnFlameRow>
                     size: 24,
                     glow: true,
                     phase: _shownSeed * 0.17,
-                    intensity: _shown == TurnHeat.keepingWarm
+                    intensity:
+                        _shown == TurnHeat.keepingWarm ||
+                            _shown == TurnHeat.waking ||
+                            _shown == TurnHeat.background
                         ? FlameIntensity.pilot
                         : FlameIntensity.blaze,
                     dormant: unreachable != null,
@@ -239,7 +270,10 @@ class _TurnFlameRowState extends State<TurnFlameRow>
                 child: HeatShimmer(
                   animation: _shimmer,
                   color: muted,
-                  glint: _shown == TurnHeat.keepingWarm
+                  glint:
+                      _shown == TurnHeat.keepingWarm ||
+                          _shown == TurnHeat.waking ||
+                          _shown == TurnHeat.background
                       ? colors.running
                       : colors.flameTip,
                   // The old label fades out before the new one fades in,

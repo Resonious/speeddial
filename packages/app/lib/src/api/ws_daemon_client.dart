@@ -31,8 +31,11 @@ class _DaemonNotifications {
       StreamController<String>.broadcast();
   final StreamController<SessionQueue> queues =
       StreamController<SessionQueue>.broadcast();
+  final StreamController<DaemonSettings> daemonSettings =
+      StreamController<DaemonSettings>.broadcast();
 
   Future<void> close() async {
+    await daemonSettings.close();
     await notes.close();
     await noteRemovals.close();
     await queues.close();
@@ -780,6 +783,17 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         }
       case 'projects.changed':
         _projectsChangedController.add(null);
+      case 'daemon.settingsUpdated':
+        final Object? settings = params['settings'];
+        if (settings is Map) {
+          try {
+            _notifications.daemonSettings.add(
+              DaemonSettings.fromJson(Map<String, Object?>.from(settings)),
+            );
+          } on Object {
+            // Malformed settings: drop.
+          }
+        }
       case 'note.updated':
         final Object? note = params['note'];
         if (note is Map) {
@@ -828,6 +842,10 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   Stream<void> get projectsChanged => _projectsChangedController.stream;
 
   @override
+  Stream<DaemonSettings> get daemonSettingsUpdates =>
+      _notifications.daemonSettings.stream;
+
+  @override
   Stream<void> get resynced => _resyncController.stream;
 
   @override
@@ -844,6 +862,25 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   Future<DaemonInfo> info() async {
     final Object? result = await _requirePeer().call('daemon.info');
     return DaemonInfo.fromJson(_resultMap(result));
+  }
+
+  @override
+  Future<DaemonSettings> daemonSettings() async {
+    final Object? result = await _requirePeer().call('daemon.settings');
+    return DaemonSettings.fromJson(
+      _resultMap(_resultField(result, 'settings')),
+    );
+  }
+
+  @override
+  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes}) async {
+    final Object? result = await _requirePeer().call(
+      'daemon.updateSettings',
+      <String, Object?>{'autoSleepMinutes': ?autoSleepMinutes},
+    );
+    return DaemonSettings.fromJson(
+      _resultMap(_resultField(result, 'settings')),
+    );
   }
 
   @override
@@ -1364,6 +1401,24 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     await _requirePeer().call('sessions.cancel', <String, Object?>{
       'sessionId': sessionId,
     });
+  }
+
+  @override
+  Future<Session> sleepSession(String sessionId) async {
+    final Object? result = await _requirePeer().call(
+      'sessions.sleep',
+      <String, Object?>{'sessionId': sessionId},
+    );
+    return Session.fromJson(_resultMap(_resultField(result, 'session')));
+  }
+
+  @override
+  Future<Session> wakeSession(String sessionId) async {
+    final Object? result = await _requirePeer().call(
+      'sessions.wake',
+      <String, Object?>{'sessionId': sessionId},
+    );
+    return Session.fromJson(_resultMap(_resultField(result, 'session')));
   }
 
   @override

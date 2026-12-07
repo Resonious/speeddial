@@ -179,6 +179,25 @@ class DaemonClient {
     _asMap(await _peer.call('daemon.info'), 'daemon.info'),
   );
 
+  /// `daemon.settings` — runtime daemon settings.
+  Future<DaemonSettings> daemonSettings() async {
+    final map = _asMap(await _peer.call('daemon.settings'), 'daemon.settings');
+    return DaemonSettings.fromJson(_asMap(map['settings'], 'daemon.settings'));
+  }
+
+  /// `daemon.updateSettings` — updates persisted runtime daemon settings.
+  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes}) async {
+    final map = _asMap(
+      await _peer.call('daemon.updateSettings', <String, Object?>{
+        'autoSleepMinutes': ?autoSleepMinutes,
+      }),
+      'daemon.updateSettings',
+    );
+    return DaemonSettings.fromJson(
+      _asMap(map['settings'], 'daemon.updateSettings'),
+    );
+  }
+
   /// `providers.list` — providers (with live availability) known to the daemon.
   Future<List<ProviderInfo>> listProviders() async {
     final map = _asMap(await _peer.call('providers.list'), 'providers.list');
@@ -340,6 +359,24 @@ class DaemonClient {
     await _peer.call('sessions.cancel', <String, Object?>{
       'sessionId': sessionId,
     });
+  }
+
+  /// `sessions.sleep` — stops a live idle resumable session's agent process.
+  Future<Session> sleepSession(String sessionId) async {
+    final result = await _peer.call('sessions.sleep', <String, Object?>{
+      'sessionId': sessionId,
+    });
+    final map = _asMap(result, 'sessions.sleep');
+    return Session.fromJson(_asMap(map['session'], 'sessions.sleep'));
+  }
+
+  /// `sessions.wake` — wakes a sleeping session without sending a message.
+  Future<Session> wakeSession(String sessionId) async {
+    final result = await _peer.call('sessions.wake', <String, Object?>{
+      'sessionId': sessionId,
+    });
+    final map = _asMap(result, 'sessions.wake');
+    return Session.fromJson(_asMap(map['session'], 'sessions.wake'));
   }
 
   /// `sessions.rename` — renames a session.
