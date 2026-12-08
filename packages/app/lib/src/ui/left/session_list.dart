@@ -65,16 +65,19 @@ class SessionStatusChip extends StatelessWidget {
         ? colors.idle
         : sessionStatusColor(colors, status);
     final String label = waking
-        ? 'Waking…'
+        ? 'waking…'
         : inBackground
         ? (backgroundTaskCount == 1
-              ? 'In background'
-              : 'In background · $backgroundTaskCount')
+              ? 'in background'
+              : 'in background · $backgroundTaskCount')
         : done
-        ? 'Done'
+        ? 'done'
         : (status == SessionStatus.idle && asleep)
-        ? 'Asleep'
-        : status.name;
+        ? 'asleep'
+        : switch (status) {
+            SessionStatus.waitingPermission => 'waiting',
+            _ => status.name,
+          };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(

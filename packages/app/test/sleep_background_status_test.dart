@@ -132,7 +132,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 50));
 
-      expect(find.text('In background · 2'), findsOneWidget);
+      expect(find.text('in background · 2'), findsOneWidget);
 
       // Open menu -> Sleep -> confirms because background tasks are running.
       await tester.tap(find.byTooltip('Session actions'));
@@ -148,7 +148,7 @@ void main() {
       await tester.tap(find.byKey(const Key('session-sleep-confirm')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Asleep'), findsOneWidget);
+      expect(find.text('asleep'), findsOneWidget);
 
       // Open menu again -> Wake is now in Sleep's slot.
       await tester.tap(find.byTooltip('Session actions'));

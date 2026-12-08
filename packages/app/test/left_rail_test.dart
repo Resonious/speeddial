@@ -835,7 +835,7 @@ void main() {
     }
 
     expect(app.sessions.isDone('fake', 'sess-2'), isTrue);
-    expect(find.text('Done'), findsOneWidget);
+    expect(find.text('done'), findsOneWidget);
     expect(find.text('idle'), findsOneWidget);
     expect(
       tester.getTopLeft(find.text('Plan the refactor')).dy,
@@ -845,7 +845,7 @@ void main() {
     await tester.tap(find.text('Plan the refactor'));
     await tester.pump();
     expect(app.sessions.isDone('fake', 'sess-2'), isFalse);
-    expect(find.text('Done'), findsNothing);
+    expect(find.text('done'), findsNothing);
     expect(find.text('idle'), findsNWidgets(2));
   });
 
