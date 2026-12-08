@@ -1005,15 +1005,22 @@ void main() {
       },
     );
 
-    test('isImageMimeType / isTextMimeType classify', () {
+    test('isImageMimeType / isSvgMimeType / isTextMimeType classify', () {
       expect(isImageMimeType('image/png'), isTrue);
       expect(isImageMimeType('IMAGE/JPEG'), isTrue);
+      expect(isImageMimeType('image/svg+xml; charset=utf-8'), isTrue);
       expect(isImageMimeType('text/plain'), isFalse);
+
+      expect(isSvgMimeType('image/svg+xml'), isTrue);
+      expect(isSvgMimeType('IMAGE/SVG+XML; charset=utf-8'), isTrue);
+      expect(isSvgMimeType('image/png'), isFalse);
+      expect(isSvgMimeType('text/xml'), isFalse);
 
       expect(isTextMimeType('text/plain'), isTrue);
       expect(isTextMimeType('application/json'), isTrue);
       expect(isTextMimeType('application/ld+json'), isTrue);
       expect(isTextMimeType('image/svg+xml'), isTrue);
+      expect(isTextMimeType('image/svg+xml; charset=utf-8'), isTrue);
       expect(isTextMimeType('application/octet-stream'), isFalse);
       expect(isTextMimeType('image/png'), isFalse);
     });

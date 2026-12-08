@@ -297,40 +297,84 @@ class _ImageThumbPlaceholder extends StatelessWidget {
 
 /// A decoded image thumb; tapping opens it full-screen (zooming via
 /// [InteractiveViewer]).
-class _ImageThumbnail extends StatelessWidget {
+class _ImageThumbnail extends StatefulWidget {
   const _ImageThumbnail({required this.attachment});
 
   final AttachmentData attachment;
 
   @override
-  Widget build(BuildContext context) {
-    final Uint8List bytes;
-    try {
-      bytes = base64Decode(attachment.data);
-    } on FormatException {
-      // Malformed payload from the daemon: degrade to the metadata row.
-      return _AttachmentMetaRow(attachment: attachment);
+  State<_ImageThumbnail> createState() => _ImageThumbnailState();
+}
+
+class _ImageThumbnailState extends State<_ImageThumbnail> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _decode();
+  }
+
+  @override
+  void didUpdateWidget(_ImageThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment.data != widget.attachment.data) {
+      _decode();
     }
+  }
+
+  void _decode() {
+    try {
+      _bytes = base64Decode(widget.attachment.data);
+    } on FormatException {
+      _bytes = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Uint8List? bytes = _bytes;
+    if (bytes == null) {
+      // Malformed payload from the daemon: degrade to the metadata row.
+      return _AttachmentMetaRow(attachment: widget.attachment);
+    }
+    final bool svg = isSvgMimeType(widget.attachment.mimeType);
+    final ThemeData theme = Theme.of(context);
+    final SpeedDialColors colors = context.speedDialColors;
     return GestureDetector(
       onTap: () => showImageViewer(
         context,
         bytes,
-        attachment.name,
-        mimeType: attachment.mimeType,
+        widget.attachment.name,
+        mimeType: widget.attachment.mimeType,
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(8),
-        child: Image.memory(
-          bytes,
-          width: 160,
-          height: 160,
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
+        child: RenderedImage(
+          bytes: bytes,
+          mimeType: widget.attachment.mimeType,
+          width: svg ? 144 : 160,
+          height: svg ? 144 : 160,
+          fit: svg ? BoxFit.contain : BoxFit.cover,
+          semanticsLabel: widget.attachment.name,
+          svgImageBuilder: svg
+              ? (BuildContext context, Widget child) => Container(
+                  width: 160,
+                  height: 160,
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: colors.border),
+                  ),
+                  child: child,
+                )
+              : null,
           errorBuilder: (
             BuildContext context,
             Object error,
             StackTrace? stackTrace,
-          ) => _AttachmentMetaRow(attachment: attachment),
+          ) => _AttachmentMetaRow(attachment: widget.attachment),
         ),
       ),
     );
@@ -466,11 +510,13 @@ class _AgentMessageViewState extends State<AgentMessageView> {
       builders: _elementBuilders,
       styleSheet: (context) =>
           _styleSheetFor(context, Theme.of(context).textTheme.bodyMedium),
+      imageBuilder: buildMarkdownImage,
     );
     _elementBuilders['copyableTable'] = CopyableTableBuilder(
       builders: _elementBuilders,
       styleSheet: (context) =>
           _styleSheetFor(context, Theme.of(context).textTheme.bodyMedium),
+      imageBuilder: buildMarkdownImage,
     );
     _restartSettleTimer();
   }
@@ -671,6 +717,7 @@ class _AgentMessageViewState extends State<AgentMessageView> {
                   blockSyntaxes: const <md.BlockSyntax>[CopyableTableSyntax()],
                   styleSheet: _styleSheetFor(context, bodyStyle),
                   builders: _elementBuilders,
+                  imageBuilder: buildMarkdownImage,
                 ),
               ),
             ),

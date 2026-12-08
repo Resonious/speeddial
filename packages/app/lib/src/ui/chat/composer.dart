@@ -12,6 +12,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 import '../../state/replies_store.dart';
 import '../../theme.dart';
 import 'compaction.dart' show compactTokens;
+import 'image_viewer.dart';
 import 'model_picker.dart';
 import 'queued_messages.dart';
 import 'replies.dart';
@@ -60,14 +61,38 @@ typedef ClipboardImageReader = Future<Uint8List?> Function();
       startsWith(const <int>[0x4d, 0x4d, 0x00, 0x2a])) {
     return (extension: 'tiff', mimeType: 'image/tiff');
   }
-  return switch (fallbackMimeType?.toLowerCase()) {
+  if (_looksLikeSvg(bytes)) {
+    return (extension: 'svg', mimeType: 'image/svg+xml');
+  }
+  final String? fallback = fallbackMimeType
+      ?.split(';')
+      .first
+      .trim()
+      .toLowerCase();
+  return switch (fallback) {
     'image/jpeg' || 'image/jpg' => (extension: 'jpg', mimeType: 'image/jpeg'),
     'image/gif' => (extension: 'gif', mimeType: 'image/gif'),
     'image/bmp' => (extension: 'bmp', mimeType: 'image/bmp'),
     'image/webp' => (extension: 'webp', mimeType: 'image/webp'),
     'image/tiff' => (extension: 'tiff', mimeType: 'image/tiff'),
+    'image/svg+xml' => (extension: 'svg', mimeType: 'image/svg+xml'),
     _ => (extension: 'png', mimeType: 'image/png'),
   };
+}
+
+bool _looksLikeSvg(Uint8List bytes) {
+  if (bytes.isEmpty) return false;
+  final int end = bytes.length < 512 ? bytes.length : 512;
+  int start = 0;
+  if (end >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) {
+    start = 3;
+  }
+  final String head = utf8
+      .decode(bytes.sublist(start, end), allowMalformed: true)
+      .trimLeft()
+      .toLowerCase();
+  return head.startsWith('<svg') ||
+      (head.startsWith('<?xml') && head.contains('<svg'));
 }
 
 /// Multiline message composer: Enter sends, Shift+Enter inserts a newline,
@@ -1246,26 +1271,73 @@ class _AttachmentChips extends StatelessWidget {
 
 /// One pending attachment: an image thumbnail (or a file icon plus name) and
 /// a remove affordance.
-class _AttachmentChip extends StatelessWidget {
+class _AttachmentChip extends StatefulWidget {
   const _AttachmentChip({required this.attachment, required this.onRemove});
 
   final OutgoingAttachment attachment;
   final ValueChanged<OutgoingAttachment> onRemove;
 
   @override
+  State<_AttachmentChip> createState() => _AttachmentChipState();
+}
+
+class _AttachmentChipState extends State<_AttachmentChip> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _decode();
+  }
+
+  @override
+  void didUpdateWidget(_AttachmentChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment.data != widget.attachment.data ||
+        oldWidget.attachment.mimeType != widget.attachment.mimeType) {
+      _decode();
+    }
+  }
+
+  void _decode() {
+    final String? data = widget.attachment.data;
+    if (!isImageMimeType(widget.attachment.mimeType) || data == null) {
+      _bytes = null;
+      return;
+    }
+    try {
+      _bytes = base64Decode(data);
+    } on FormatException {
+      _bytes = null;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
-    final String? data = attachment.data;
-    final bool image = isImageMimeType(attachment.mimeType) && data != null;
+    final Uint8List? bytes = _bytes;
+    final bool image = bytes != null;
+    final bool svg = isSvgMimeType(widget.attachment.mimeType);
     final Widget leading = image
         ? ClipRRect(
             borderRadius: BorderRadius.circular(6),
-            child: Image.memory(
-              base64Decode(data),
-              width: 40,
-              height: 40,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
+            child: RenderedImage(
+              bytes: bytes,
+              mimeType: widget.attachment.mimeType,
+              width: svg ? 32 : 40,
+              height: svg ? 32 : 40,
+              fit: svg ? BoxFit.contain : BoxFit.cover,
+              semanticsLabel: widget.attachment.name,
+              svgImageBuilder: svg
+                  ? (BuildContext context, Widget child) => SizedBox(
+                      width: 40,
+                      height: 40,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: child,
+                      ),
+                    )
+                  : null,
               errorBuilder:
                   (
                     BuildContext context,
@@ -1299,7 +1371,7 @@ class _AttachmentChip extends StatelessWidget {
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 160),
               child: Text(
-                attachment.name,
+                widget.attachment.name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: Theme.of(context).textTheme.labelMedium,
@@ -1312,7 +1384,7 @@ class _AttachmentChip extends StatelessWidget {
             visualDensity: VisualDensity.compact,
             iconSize: 16,
             icon: const Icon(Icons.close),
-            onPressed: () => onRemove(attachment),
+            onPressed: () => widget.onRemove(widget.attachment),
           ),
         ],
       ),

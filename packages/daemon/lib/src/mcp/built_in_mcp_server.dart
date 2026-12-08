@@ -456,15 +456,18 @@ class BuiltInMcpServer {
     });
     return <String, Object?>{
       'content': <Object?>[
-        <String, Object?>{
-          'type': 'image',
-          'data': data,
-          'mimeType': mimeType,
-          'annotations': <String, Object?>{
-            'audience': <String>['user'],
-            'priority': 1.0,
+        // Model APIs reject image/svg+xml in raster image tool-result blocks;
+        // the SVG has already been persisted and emitted to the user timeline.
+        if (!isSvgMimeType(mimeType))
+          <String, Object?>{
+            'type': 'image',
+            'data': data,
+            'mimeType': mimeType,
+            'annotations': <String, Object?>{
+              'audience': <String>['user'],
+              'priority': 1.0,
+            },
           },
-        },
         <String, Object?>{
           'type': 'text',
           'text': 'Displayed $name in SpeedDial session $_sessionId.',

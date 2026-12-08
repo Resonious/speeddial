@@ -1,9 +1,179 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../files/downloaded_file_saver.dart';
+
+/// Builds a Markdown `![alt](uri)` image widget, rendering SVG URLs and
+/// `data:image/svg+xml` URIs through `flutter_svg` and raster images through
+/// Flutter's [Image] codecs.
+Widget buildMarkdownImage(Uri uri, String? title, String? alt) {
+  final String? label = alt ?? title;
+  Widget emptyError(BuildContext context, Object error, StackTrace? stack) =>
+      const SizedBox.shrink();
+
+  if (uri.scheme == 'data') {
+    final UriData? data = uri.data;
+    if (data == null) return const SizedBox.shrink();
+    if (isSvgMimeType(data.mimeType)) {
+      String? svg;
+      try {
+        svg = data.contentAsString();
+      } on FormatException {
+        try {
+          svg = utf8.decode(data.contentAsBytes(), allowMalformed: true);
+        } on FormatException {
+          return const SizedBox.shrink();
+        }
+      }
+      final String markup = svg;
+      return Builder(
+        builder: (BuildContext context) => ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 480),
+          child: SvgPicture.string(
+            markup,
+            fit: BoxFit.contain,
+            semanticsLabel: label,
+            theme: SvgTheme(
+              currentColor: Theme.of(context).colorScheme.onSurface,
+            ),
+            errorBuilder: emptyError,
+          ),
+        ),
+      );
+    }
+    if (isImageMimeType(data.mimeType)) {
+      final Uint8List bytes;
+      try {
+        bytes = data.contentAsBytes();
+      } on FormatException {
+        return const SizedBox.shrink();
+      }
+      return Image.memory(
+        bytes,
+        semanticLabel: label,
+        gaplessPlayback: true,
+        errorBuilder: emptyError,
+      );
+    }
+    if (data.mimeType.toLowerCase().startsWith('text/')) {
+      try {
+        return Text(data.contentAsString());
+      } on FormatException {
+        return const SizedBox.shrink();
+      }
+    }
+    return const SizedBox.shrink();
+  }
+
+  if (uri.scheme == 'http' || uri.scheme == 'https') {
+    if (uri.path.toLowerCase().endsWith('.svg')) {
+      return Builder(
+        builder: (BuildContext context) => ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 480),
+          child: SvgPicture.network(
+            uri.toString(),
+            fit: BoxFit.contain,
+            semanticsLabel: label,
+            theme: SvgTheme(
+              currentColor: Theme.of(context).colorScheme.onSurface,
+            ),
+            errorBuilder: emptyError,
+          ),
+        ),
+      );
+    }
+    return Image.network(
+      uri.toString(),
+      semanticLabel: label,
+      errorBuilder: emptyError,
+    );
+  }
+
+  if (uri.scheme == 'resource') {
+    if (uri.path.toLowerCase().endsWith('.svg')) {
+      return Builder(
+        builder: (BuildContext context) => ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 480),
+          child: SvgPicture.asset(
+            uri.path,
+            fit: BoxFit.contain,
+            semanticsLabel: label,
+            theme: SvgTheme(
+              currentColor: Theme.of(context).colorScheme.onSurface,
+            ),
+            errorBuilder: emptyError,
+          ),
+        ),
+      );
+    }
+    return Image.asset(
+      uri.path,
+      semanticLabel: label,
+      errorBuilder: emptyError,
+    );
+  }
+
+  return const SizedBox.shrink();
+}
+
+/// Renders decoded raster or SVG image bytes.
+///
+/// Callers should retain a stable [Uint8List] reference across rebuilds so
+/// Flutter's image cache and `flutter_svg`'s `SvgBytesLoader` cache stay warm.
+class RenderedImage extends StatelessWidget {
+  const RenderedImage({
+    super.key,
+    required this.bytes,
+    required this.mimeType,
+    this.width,
+    this.height,
+    this.fit = BoxFit.contain,
+    this.semanticsLabel,
+    this.errorBuilder,
+    this.svgImageBuilder,
+  });
+
+  final Uint8List bytes;
+  final String mimeType;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+  final String? semanticsLabel;
+  final ImageErrorWidgetBuilder? errorBuilder;
+  final SvgImageWidgetBuilder? svgImageBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    if (isSvgMimeType(mimeType)) {
+      return SvgPicture.memory(
+        bytes,
+        width: width,
+        height: height,
+        fit: fit,
+        semanticsLabel: semanticsLabel,
+        theme: SvgTheme(currentColor: Theme.of(context).colorScheme.onSurface),
+        imageBuilder: svgImageBuilder,
+        errorBuilder: errorBuilder == null
+            ? null
+            : (BuildContext context, Object error, StackTrace stackTrace) =>
+                  errorBuilder!(context, error, stackTrace),
+      );
+    }
+    return Image.memory(
+      bytes,
+      width: width,
+      height: height,
+      fit: fit,
+      gaplessPlayback: true,
+      semanticLabel: semanticsLabel,
+      errorBuilder: errorBuilder,
+    );
+  }
+}
 
 /// All attachment sources use the same viewer and save the original image.
 Future<void> showImageViewer(
@@ -14,7 +184,11 @@ Future<void> showImageViewer(
 }) => showDialog<void>(
   context: context,
   builder: (BuildContext context) => Dialog.fullscreen(
-    child: _ImageViewer(bytes: bytes, name: imageDownloadName(name, mimeType)),
+    child: _ImageViewer(
+      bytes: bytes,
+      name: imageDownloadName(name, mimeType),
+      mimeType: mimeType,
+    ),
   ),
 );
 
@@ -45,10 +219,15 @@ String imageDownloadName(String name, String mimeType) {
 }
 
 class _ImageViewer extends StatefulWidget {
-  const _ImageViewer({required this.bytes, required this.name});
+  const _ImageViewer({
+    required this.bytes,
+    required this.name,
+    required this.mimeType,
+  });
 
   final Uint8List bytes;
   final String name;
+  final String mimeType;
 
   @override
   State<_ImageViewer> createState() => _ImageViewerState();
@@ -100,9 +279,49 @@ class _ImageViewerState extends State<_ImageViewer> {
     }
   }
 
+  Widget _buildPreviewError(
+    BuildContext context,
+    Object error,
+    StackTrace? stackTrace,
+  ) {
+    final ThemeData theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.broken_image_outlined,
+              size: 40,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 12),
+            Text('Unable to preview image', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              'Use Download to save the original file.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
+    final bool svg = isSvgMimeType(widget.mimeType);
+    final Widget preview = RenderedImage(
+      bytes: widget.bytes,
+      mimeType: widget.mimeType,
+      fit: BoxFit.contain,
+      semanticsLabel: widget.name,
+      errorBuilder: _buildPreviewError,
+    );
     return Scaffold(
       appBar: AppBar(
         automaticallyImplyLeading: false,
@@ -125,13 +344,13 @@ class _ImageViewerState extends State<_ImageViewer> {
           children: <Widget>[
             Expanded(
               child: InteractiveViewer(
-                child: Center(
-                  child: Image.memory(
-                    widget.bytes,
-                    fit: BoxFit.contain,
-                    gaplessPlayback: true,
-                  ),
-                ),
+                maxScale: 10,
+                child: svg
+                    ? Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: SizedBox.expand(child: preview),
+                      )
+                    : Center(child: preview),
               ),
             ),
             ConstrainedBox(

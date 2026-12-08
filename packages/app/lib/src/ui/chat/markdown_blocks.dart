@@ -91,10 +91,15 @@ class InlineCodeBuilder extends MarkdownElementBuilder {
 /// Reuses the markdown renderer on the quote's already parsed children, so
 /// lists, links, nested quotes and code retain their normal presentation.
 class QuoteBuilder extends MarkdownElementBuilder {
-  QuoteBuilder({required this.builders, required this.styleSheet});
+  QuoteBuilder({
+    required this.builders,
+    required this.styleSheet,
+    this.imageBuilder,
+  });
 
   final Map<String, MarkdownElementBuilder> builders;
   final MarkdownStyleSheet Function(BuildContext) styleSheet;
+  final MarkdownImageBuilder? imageBuilder;
 
   @override
   Widget visitElementAfterWithContext(
@@ -109,7 +114,7 @@ class QuoteBuilder extends MarkdownElementBuilder {
       selectable: false,
       styleSheet: styles.copyWith(p: styles.p?.merge(styles.blockquote)),
       imageDirectory: null,
-      imageBuilder: null,
+      imageBuilder: imageBuilder,
       checkboxBuilder: null,
       bulletBuilder: null,
       builders: builders,
@@ -280,10 +285,15 @@ class CopyableTableSyntax extends md.TableSyntax {
 }
 
 class CopyableTableBuilder extends MarkdownElementBuilder {
-  CopyableTableBuilder({required this.builders, required this.styleSheet});
+  CopyableTableBuilder({
+    required this.builders,
+    required this.styleSheet,
+    this.imageBuilder,
+  });
 
   final Map<String, MarkdownElementBuilder> builders;
   final MarkdownStyleSheet Function(BuildContext) styleSheet;
+  final MarkdownImageBuilder? imageBuilder;
 
   @override
   bool isBlockElement() => true;
@@ -300,7 +310,7 @@ class CopyableTableBuilder extends MarkdownElementBuilder {
       selectable: false,
       styleSheet: styleSheet(context),
       imageDirectory: null,
-      imageBuilder: null,
+      imageBuilder: imageBuilder,
       checkboxBuilder: null,
       bulletBuilder: null,
       builders: builders,

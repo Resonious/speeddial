@@ -542,10 +542,11 @@ lib/src/ui/chat/             timeline (virtualized centered CustomScrollView, re
                              into place in reading order and a view at the live end lands in
                              sparks; rows already showing stay put),
                              MCP-displayed images with lazy attachment payload loading,
-                             a shared full-screen image viewer (`chat/image_viewer.dart`)
-                             for user, agent, and tool images with pan/zoom and original-byte
-                             downloads through the platform saver (adding an image extension from attachment
-                             MIME metadata when the display name lacks one),
+                             a shared image renderer and full-screen viewer (`chat/image_viewer.dart`)
+                             for raster and SVG (`flutter_svg`, with theme-aware `currentColor`)
+                             user, agent, tool, composer, and Markdown images, with pan/zoom and
+                             original-byte downloads through the platform saver (adding an image
+                             extension from attachment MIME metadata when the display name lacks one),
                              markdown + syntax-highlighted code blocks, Mermaid flowcharts drawn
                              natively (`chat/mermaid/`: subset parser, layered layout, painter;
                              anything unsupported stays a code block), MCP `show_explainer`

@@ -568,6 +568,38 @@ void main() {
     expect(calls.last.params['data'], png);
   });
 
+  test(
+    'display_image persists SVG for the timeline without returning an image block to the model',
+    () async {
+      const String svgMarkup =
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+          '<rect width="16" height="16" fill="#ff7a33"/></svg>';
+      final String encoded = base64Encode(utf8.encode(svgMarkup));
+      final File image = File(p.join(tempDir.path, 'icon.svg'))
+        ..writeAsStringSync(svgMarkup);
+
+      final Map<String, Object?> response = await request(
+        1,
+        'tools/call',
+        <String, Object?>{
+          'name': 'display_image',
+          'arguments': <String, Object?>{'path': p.basename(image.path)},
+        },
+      );
+      final result = (response['result'] as Map).cast<String, Object?>();
+      expect(result['isError'], isFalse);
+      final content = (result['content'] as List<Object?>)
+          .cast<Map<String, Object?>>();
+      expect(content.where((Map<String, Object?> c) => c['type'] == 'image'), isEmpty);
+      expect(content.single['type'], 'text');
+      expect(content.single['text'], contains('icon.svg'));
+      expect(calls.last.method, 'internal.mcpDisplayImage');
+      expect(calls.last.params['name'], 'icon.svg');
+      expect(calls.last.params['mimeType'], 'image/svg+xml');
+      expect(calls.last.params['data'], encoded);
+    },
+  );
+
   test('relative image paths follow a changed session directory', () async {
     final Directory moved = Directory(p.join(tempDir.path, 'moved'))..createSync();
     File(p.join(moved.path, 'pixel.png')).writeAsBytesSync([1, 2, 3]);

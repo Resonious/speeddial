@@ -1758,15 +1758,22 @@ String mimeTypeForFileName(String name) {
   return _kExtensionMimeTypes[ext] ?? 'application/octet-stream';
 }
 
+String _normalizedMimeType(String mimeType) =>
+    mimeType.split(';').first.trim().toLowerCase();
+
 /// Whether [mimeType] denotes an image agents can consume as an ACP `image`
 /// content block.
 bool isImageMimeType(String mimeType) =>
-    mimeType.toLowerCase().startsWith('image/');
+    _normalizedMimeType(mimeType).startsWith('image/');
+
+/// Whether [mimeType] denotes an SVG image (`image/svg+xml`).
+bool isSvgMimeType(String mimeType) =>
+    _normalizedMimeType(mimeType) == 'image/svg+xml';
 
 /// Whether [mimeType] denotes text that can be inlined as the `text` of an
 /// ACP embedded resource (as opposed to a base64 `blob`).
 bool isTextMimeType(String mimeType) {
-  final String type = mimeType.toLowerCase();
+  final String type = _normalizedMimeType(mimeType);
   if (type.startsWith('text/')) return true;
   if (type.endsWith('+json') ||
       type.endsWith('+xml') ||
