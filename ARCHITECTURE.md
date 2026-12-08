@@ -148,6 +148,16 @@ lib/src/ante/       Ante's `ante serve --stdio` JSONL client. Reports the resolv
                     ChatStore applies that marker during live delivery and reconnect,
                     removes stale cached conversation/derived state, and filters stale
                     history pages. Message actions and slash aliases share the same operations; partial-message forks keep portable semantics.
+lib/src/freehand/   FreehandClient wraps `freehand acp` (AcpClient) to expose live
+                    `model` and `thought_level` config options until Freehand adds native
+                    ACP config options. It reads the session's `$FREEHAND_HOME/sessions/<id>/config.json`,
+                    discovers selectable models from saved connection models or `freehand models`
+                    (cached per connection, falling back to `$FREEHAND_HOME/models.json`),
+                    resolves per-model effort levels from synced/bundled metadata (defaulting to
+                    Freehand's five levels), and applies model or effort switches by atomically
+                    updating `config.json` and reloading the session via `session/load` while
+                    suppressing replayed history updates. Native ACP config options take
+                    precedence automatically if advertised.
 lib/src/mcp/        BuiltInMcpServer: daemon-owned stdio MCP JSON-RPC subprocess injected
                     into every compatible provider session. ACP and Codex receive its
                     descriptor directly; Ante receives it through its transient home.

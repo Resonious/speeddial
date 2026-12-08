@@ -36,6 +36,7 @@ import '../agents/agent_client.dart';
 import '../agents/native_commands.dart';
 import '../ante/ante_client.dart';
 import '../codex/codex_client.dart';
+import '../freehand/freehand_client.dart';
 import '../git/git_service.dart';
 import '../git/pull_request_receipt.dart';
 import '../mcp/built_in_mcp_server.dart';
@@ -444,6 +445,7 @@ class SessionEngine {
   /// marked and parked before their next prompt. Agents without
   /// `session/load` keep their process (and its environment) until they end.
   Future<void> reloadEnvironment() async {
+    FreehandClient.clearCaches();
     for (final _LiveSession live in _live.values.toList(growable: false)) {
       if (live.turn != null) {
         _environmentReloadPending.add(live.session.id);
@@ -1209,6 +1211,8 @@ class SessionEngine {
             modelOption.configId,
             requestedModel,
           );
+          modelOption = _modelOptionOf(adoptedOptions);
+          thinking = _thinkingOptionOf(adoptedOptions);
         } on Object {
           // Fall through to the pre-call reported state.
         }
@@ -1393,6 +1397,19 @@ class SessionEngine {
     );
     final List<String> command = spec.commandFor(yolo: session.yolo);
     return switch (spec.protocol) {
+      ProviderProtocol.acp when spec.id == 'freehand' => FreehandClient.spawn(
+        command,
+        cwd: session.cwd,
+        environment: environment,
+        requestPermission: permissionHandler,
+        requestQuestions: questionHandler,
+        readTextFile: (providerSessionId, path) =>
+            _readTextFile(session.id, path),
+        writeTextFile: (providerSessionId, path, content) =>
+            _writeTextFile(session.id, path, content),
+        busyWaitChanged: (providerSessionId, waiting) =>
+            _onBusyWaitChanged(session.id, waiting),
+      ),
       ProviderProtocol.acp => AcpClient.spawn(
         command,
         cwd: session.cwd,
@@ -2627,6 +2644,8 @@ class SessionEngine {
         // Best-effort; keep the load-reported state.
       }
       reported = _configSnapshotOf(currentOptions);
+      live.modelConfigId = _modelOptionOf(currentOptions)?.configId;
+      live.thinkingConfigId = _thinkingOptionOf(currentOptions)?.configId;
     }
     final String? persistedLevel = session.thinkingLevel;
     if (persistedLevel != null &&
@@ -3768,11 +3787,14 @@ class SessionEngine {
     void appendAttachments(List<_PreparedAttachment> preparedAttachments) {
       for (final prepared in preparedAttachments) {
         final data = prepared.data;
+        final bool isAcpLike =
+            live.client is AcpClient || live.client is FreehandClient;
         final bool linkInline =
-            live.client is AcpClient &&
+            isAcpLike &&
             prepared.text == null &&
             !isImageMimeType(data.mimeType) &&
-            data.mimeType.toLowerCase() != 'application/pdf';
+            (live.client is FreehandClient ||
+                data.mimeType.toLowerCase() != 'application/pdf');
         final String? path =
             prepared.path ??
             (linkInline

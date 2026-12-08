@@ -825,6 +825,24 @@ void main() {
       expect(defaulted.model, 'omp-default');
       expect(defaulted.models, ompModels);
 
+      // Freehand sessions advertise selectable models and effort levels.
+      final Session freehandSession = await fake.createSession(
+        projectId: projectId,
+        providerId: 'freehand',
+      );
+      expect(freehandSession.model, 'gemini-4-neon');
+      expect(freehandSession.models, const <String>[
+        'gemini-4-neon',
+        'gemini-4-argon',
+      ]);
+      expect(freehandSession.thinkingLevel, 'high');
+      expect(freehandSession.thinkingLevels, const <String>[
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+      ]);
+
       // Other providers advertise no models and keep the caller's id as-is.
       final Session claude = await fake.createSession(
         projectId: projectId,

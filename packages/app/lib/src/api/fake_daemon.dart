@@ -925,7 +925,8 @@ class FakeDaemonClient implements DaemonClient {
     _project(projectId);
     final DateTime now = DateTime.now().toUtc();
     final String id = 'sess-${_sessionCounter++}';
-    // omp and ante advertise selectable models; other providers expose none.
+    // omp, ante, and freehand advertise selectable models; other providers
+    // expose none.
     final List<String> models = switch (providerId) {
       'omp' => const <String>['omp-default', 'kimi-k3', 'gpt-5.2'],
       'ante' => const <String>[
@@ -934,6 +935,7 @@ class FakeDaemonClient implements DaemonClient {
         'openai-subscription/gpt-5.6-luna',
         'zai/glm-5.2',
       ],
+      'freehand' => const <String>['gemini-4-neon', 'gemini-4-argon'],
       _ => const <String>[],
     };
     final String? resolvedModel;
@@ -942,12 +944,12 @@ class FakeDaemonClient implements DaemonClient {
       resolvedModel = model ?? models.first;
       sessionModels = <String>{...models, resolvedModel}.toList();
     } else {
-      // falls back to the omp default (mirrors the agent's best-effort
-      // adoption of an unlisted model id). Providers without a model option
-      // keep the caller's id as a locally persisted preference.
+      // Falls back to the provider's default model (mirrors the agent's
+      // best-effort adoption of an unlisted model id). Providers without a
+      // model option keep the caller's id as a locally persisted preference.
       resolvedModel = models.isEmpty
           ? model
-          : (models.contains(model) ? model : 'omp-default');
+          : (models.contains(model) ? model : models.first);
       sessionModels = models;
     }
     final Session session = Session(
@@ -965,12 +967,17 @@ class FakeDaemonClient implements DaemonClient {
           : '${_project(projectId).path}/../.speeddial-worktrees/'
                 '${_project(projectId).name.toLowerCase()}-$id',
       baseBranch: baseBranch,
-      // omp advertises its five thinking levels (current `max`); other
-      // providers expose none.
-      thinkingLevel: providerId == 'omp' ? 'max' : null,
-      thinkingLevels: providerId == 'omp'
-          ? const <String>['off', 'auto', 'low', 'high', 'max']
-          : const <String>[],
+      // omp and freehand advertise thinking levels; other providers expose none.
+      thinkingLevel: switch (providerId) {
+        'omp' => 'max',
+        'freehand' => 'high',
+        _ => null,
+      },
+      thinkingLevels: switch (providerId) {
+        'omp' => const <String>['off', 'auto', 'low', 'high', 'max'],
+        'freehand' => const <String>['low', 'medium', 'high', 'xhigh'],
+        _ => const <String>[],
+      },
       sandboxMode: sandboxMode,
       yolo: yolo,
       shortPrompt: shortPrompt,
