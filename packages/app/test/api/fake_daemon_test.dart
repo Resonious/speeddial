@@ -31,13 +31,19 @@ void main() {
     final DaemonInfo info = await client.info();
     expect(info.version, '0.0.0-fake');
     expect(info.protocolVersion, 1);
-    expect(info.providers, hasLength(6));
+    expect(info.providers, hasLength(7));
     final ProviderInfo antigravity = info.providers.firstWhere(
       (ProviderInfo info) => info.id == 'antigravity',
     );
     expect(antigravity.name, 'Google Antigravity');
     expect(antigravity.command, 'agy acp');
     expect(antigravity.protocol, 'acp');
+    final ProviderInfo freehand = info.providers.firstWhere(
+      (ProviderInfo info) => info.id == 'freehand',
+    );
+    expect(freehand.name, 'Freehand');
+    expect(freehand.command, 'freehand acp');
+    expect(freehand.protocol, 'acp');
     expect(
       info.providers
           .firstWhere((ProviderInfo info) => info.id == 'codex')

@@ -46,7 +46,7 @@ DaemonSettings = {
 }
 
 ProviderInfo = {
-  id: string,                 // "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity" | custom
+  id: string,                 // "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity" | "freehand" | custom
   name: string,               // display name
   available: boolean,         // command resolvable on this host
   command: string,            // resolved spawn command (display/debug)
@@ -76,7 +76,7 @@ ProviderInfo = {
 }
 
 HarnessInfo = {
-  id: string,                 // "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity"
+  id: string,                 // "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity" | "freehand"
   name: string,               // display name
   version: string,            // installed CLI's version output
 }
@@ -485,7 +485,7 @@ expires when the turn ends or is cancelled.
 
 ### Harnesses
 - `harnesses.list {}` → `{harnesses: HarnessInfo[]}` — returns only installed built-in
-  harnesses (OMP, Claude Code, Codex, Ante, Goose, and Google Antigravity) and probes each with its native `--version`
+  harnesses (OMP, Claude Code, Codex, Ante, Goose, Google Antigravity, and Freehand) and probes each with its native `--version`
   command
 - `harnesses.update {id: string}` → `{harness: HarnessInfo}` — runs the installed harness's
   native `update` command and returns its newly probed version; errors `-32002` for an unknown

@@ -28,6 +28,7 @@ const List<_HarnessSpec> _supportedHarnesses = <_HarnessSpec>[
   (id: 'ante', name: 'Ante', executable: 'ante'),
   (id: 'goose', name: 'Goose', executable: 'goose'),
   (id: 'antigravity', name: 'Google Antigravity', executable: 'agy'),
+  (id: 'freehand', name: 'Freehand', executable: 'freehand'),
 ];
 
 /// Runs only fixed commands for SpeedDial's supported, installed harnesses.

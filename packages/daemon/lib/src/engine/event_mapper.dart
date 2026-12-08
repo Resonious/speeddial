@@ -24,7 +24,7 @@ ToolCallStatus toolCallStatusFromAcp(String? status) => switch (status) {
   'pending' => ToolCallStatus.pending,
   'in_progress' => ToolCallStatus.running,
   'completed' => ToolCallStatus.completed,
-  'cancelled' => ToolCallStatus.failed,
+  'failed' || 'cancelled' => ToolCallStatus.failed,
   _ => ToolCallStatus.pending,
 };
 

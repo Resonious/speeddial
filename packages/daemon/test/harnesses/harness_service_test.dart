@@ -45,6 +45,7 @@ void main() {
         'ante',
         'goose',
         'antigravity',
+        'freehand',
       ]);
       expect(harnesses.map((HarnessInfo value) => value.version), <String>[
         'omp version 1.2.3',
@@ -52,6 +53,7 @@ void main() {
         'ante version 1.2.3',
         'goose version 1.2.3',
         'agy version 1.2.3',
+        'freehand version 1.2.3',
       ]);
       expect(invocations, <String>[
         'omp --version',
@@ -59,6 +61,7 @@ void main() {
         'ante --version',
         'goose --version',
         'agy --version',
+        'freehand --version',
       ]);
     },
   );
@@ -89,6 +92,15 @@ void main() {
     expect(updated.name, 'Google Antigravity');
     expect(updated.version, 'agy 2.0.0');
     expect(invocations, <String>['agy update', 'agy --version']);
+
+    invocations.clear();
+    version = '1.0.0';
+    final HarnessInfo freehandUpdated = await service.update('freehand');
+
+    expect(freehandUpdated.id, 'freehand');
+    expect(freehandUpdated.name, 'Freehand');
+    expect(freehandUpdated.version, 'freehand 2.0.0');
+    expect(invocations, <String>['freehand update', 'freehand --version']);
   });
 
   test('reports unknown, unavailable, and failed updates', () async {

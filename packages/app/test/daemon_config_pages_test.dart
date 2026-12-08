@@ -30,6 +30,7 @@ void main() {
     expect(find.text('Codex'), findsOneWidget);
     expect(find.text('Ante'), findsOneWidget);
     expect(find.text('Google Antigravity'), findsOneWidget);
+    expect(find.text('Freehand'), findsOneWidget);
     expect(find.text('codex-cli 0.148.0'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('harness-update-codex')));
@@ -48,6 +49,21 @@ void main() {
     expect(client.harnessUpdateCalls, <String>['codex', 'antigravity']);
     expect(
       find.textContaining('Google Antigravity is now 1.5.9'),
+      findsOneWidget,
+    );
+
+    final Finder freehand = find.byKey(const Key('harness-update-freehand'));
+    await tester.ensureVisible(freehand);
+    await tester.tap(freehand);
+    await tester.pumpAndSettle();
+
+    expect(client.harnessUpdateCalls, <String>[
+      'codex',
+      'antigravity',
+      'freehand',
+    ]);
+    expect(
+      find.textContaining('Freehand is now freehand 0.1.3'),
       findsOneWidget,
     );
   });

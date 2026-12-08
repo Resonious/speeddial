@@ -7,6 +7,7 @@
 ///   * `ante`   → `ante serve --stdio` (Ante)
 ///   * `goose`  → `goose acp` (ACP)
 ///   * `antigravity` → `agy acp` (ACP)
+///   * `freehand` → `freehand acp` (ACP)
 ///
 /// `~/.speeddial/config.json` may add or override providers under the
 /// `providers` key:
@@ -83,7 +84,7 @@ class ProviderSpec {
     this.catalogCommand,
   });
 
-  /// Provider id ("omp", "claude", "codex", "ante", "goose", "antigravity", or a custom id).
+  /// Provider id ("omp", "claude", "codex", "ante", "goose", "antigravity", "freehand", or a custom id).
   final String id;
 
   /// Display name.
@@ -187,6 +188,11 @@ class ProviderRegistry {
         id: 'antigravity',
         name: 'Google Antigravity',
         command: <String>['agy', 'acp'],
+      ),
+      'freehand': const ProviderSpec(
+        id: 'freehand',
+        name: 'Freehand',
+        command: <String>['freehand', 'acp'],
       ),
     };
     _applyConfig(configOverrides ?? _readConfigFile());

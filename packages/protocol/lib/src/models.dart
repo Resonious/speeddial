@@ -1405,7 +1405,7 @@ class ProviderInfo {
     this.sandboxModes = const <SessionSandboxMode>[],
   });
 
-  /// "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity" | custom id.
+  /// "omp" | "claude" | "codex" | "ante" | "goose" | "antigravity" | "freehand" | custom id.
   final String id;
 
   /// Display name.
@@ -1467,7 +1467,7 @@ class HarnessInfo {
     required this.version,
   });
 
-  /// Stable built-in id: "omp", "claude", "codex", "ante", "goose", or "antigravity".
+  /// Stable built-in id: "omp", "claude", "codex", "ante", "goose", "antigravity", or "freehand".
   final String id;
 
   /// Human-readable CLI name.

@@ -81,6 +81,7 @@ void main() {
       'ante',
       'goose',
       'antigravity',
+      'freehand',
     ]);
     final omp = registry.byId('omp')!;
     expect(omp.name, 'OMP');
@@ -129,6 +130,16 @@ void main() {
     expect(antigravityInfo.protocol, 'acp');
     expect(antigravityInfo.models, isEmpty);
     expect(antigravityInfo.sandboxModes, isEmpty);
+    final freehand = registry.byId('freehand')!;
+    expect(freehand.name, 'Freehand');
+    expect(freehand.commandFor(yolo: false), <String>['freehand', 'acp']);
+    expect(freehand.commandFor(yolo: true), <String>['freehand', 'acp']);
+    expect(freehand.protocol, ProviderProtocol.acp);
+    final freehandInfo = providers.firstWhere((info) => info.id == 'freehand');
+    expect(freehandInfo.command, 'freehand acp');
+    expect(freehandInfo.protocol, 'acp');
+    expect(freehandInfo.models, isEmpty);
+    expect(freehandInfo.sandboxModes, isEmpty);
 
     // ProviderInfo carries the joined command and the (stubbed) model list.
     expect(providers.first.command, 'omp acp');
@@ -159,6 +170,28 @@ void main() {
       });
       final ProviderInfo info = (await registry.list()).firstWhere(
         (info) => info.id == 'antigravity',
+      );
+      expect(info.available, command == Platform.resolvedExecutable);
+      expect(info.command, '$command acp');
+      expect(info.protocol, 'acp');
+    }
+  });
+
+  test('Freehand command overrides control availability', () async {
+    for (final String command in <String>[
+      Platform.resolvedExecutable,
+      'definitely-not-a-real-binary-xyz-9876',
+    ]) {
+      final ProviderRegistry registry = registryWith(<String, Object?>{
+        'providers': <String, Object?>{
+          'freehand': <String, Object?>{
+            'name': 'Freehand',
+            'command': <String>[command, 'acp'],
+          },
+        },
+      });
+      final ProviderInfo info = (await registry.list()).firstWhere(
+        (info) => info.id == 'freehand',
       );
       expect(info.available, command == Platform.resolvedExecutable);
       expect(info.command, '$command acp');
@@ -259,6 +292,7 @@ void main() {
       'ante',
       'goose',
       'antigravity',
+      'freehand',
       'custom',
     ]);
     final customInfo = providers.firstWhere((info) => info.id == 'custom');
@@ -343,6 +377,7 @@ void main() {
       'ante',
       'goose',
       'antigravity',
+      'freehand',
     ]);
     expect(registry.byId('omp')!.command, <String>['omp', 'acp']);
   });

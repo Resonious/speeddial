@@ -67,6 +67,11 @@ class FakeDaemonClient implements DaemonClient {
       name: 'Google Antigravity',
       version: '1.5.9',
     ),
+    'freehand': const HarnessInfo(
+      id: 'freehand',
+      name: 'Freehand',
+      version: 'freehand 0.1.3',
+    ),
   };
   final Map<String, String> _environment = <String, String>{};
   DaemonSettings _daemonSettings = const DaemonSettings();
@@ -393,6 +398,13 @@ class FakeDaemonClient implements DaemonClient {
           name: 'Google Antigravity',
           available: true,
           command: 'agy acp',
+          models: <String>[],
+        ),
+        ProviderInfo(
+          id: 'freehand',
+          name: 'Freehand',
+          available: true,
+          command: 'freehand acp',
           models: <String>[],
         ),
       ],
