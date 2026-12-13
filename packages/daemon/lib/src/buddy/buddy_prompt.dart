@@ -180,8 +180,11 @@ String buildFreshSessionContextPrefix({
     out.writeln();
     out.writeln('Earlier unseen user messages since your last reply:');
     for (final BuddyMessageRecord msg in priorUnseenUserMessages) {
+      final String attNote = msg.attachments.isEmpty
+          ? ''
+          : ' ${msg.attachments.map((Attachment a) => '[Attachment: ${a.name} (${a.mimeType}, ${a.size} bytes)]').join(' ')}';
       out.writeln(
-        '- [#${msg.id}, ${_shortIso(msg.createdAt)}] ${msg.content.trim()}',
+        '- [#${msg.id}, ${_shortIso(msg.createdAt)}] ${msg.content.trim()}$attNote',
       );
     }
   }

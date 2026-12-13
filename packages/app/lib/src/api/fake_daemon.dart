@@ -1674,7 +1674,14 @@ class FakeDaemonClient implements DaemonClient {
     String attachmentId,
   ) async {
     _ensureSeeded();
-    _requireSession(sessionId);
+    if (sessionId.startsWith('buddy:')) {
+      final String buddyId = sessionId.substring('buddy:'.length);
+      if (!_buddies.containsKey(buddyId)) {
+        throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+      }
+    } else {
+      _requireSession(sessionId);
+    }
     final AttachmentData? stored =
         _attachmentsBySession[sessionId]?[attachmentId];
     if (stored == null) {
@@ -2383,14 +2390,22 @@ class FakeDaemonClient implements DaemonClient {
   @override
   Future<FileDownload> downloadFile(String sessionId, String path) async {
     _ensureSeeded();
-    final Session? session = _sessions[sessionId];
-    if (session == null) {
-      throw DaemonError(kErrNotFound, 'unknown session: $sessionId');
+    final String rootPath;
+    if (sessionId.startsWith('buddy:')) {
+      final String buddyId = sessionId.substring('buddy:'.length);
+      if (!_buddies.containsKey(buddyId)) {
+        throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+      }
+      rootPath = '/tmp/speeddial-buddies/$buddyId';
+    } else {
+      final Session? session = _sessions[sessionId];
+      if (session == null) {
+        throw DaemonError(kErrNotFound, 'unknown session: $sessionId');
+      }
+      rootPath = session.cwd;
     }
     var relative = path;
-    final String cwdPrefix = session.cwd.endsWith('/')
-        ? session.cwd
-        : '${session.cwd}/';
+    final String cwdPrefix = rootPath.endsWith('/') ? rootPath : '$rootPath/';
     if (relative.startsWith(cwdPrefix)) {
       relative = relative.substring(cwdPrefix.length);
     }
@@ -3088,7 +3103,14 @@ class FakeDaemonClient implements DaemonClient {
     if (buddy == null) {
       throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
     }
-    _emitBuddyEvent(buddyId, UserMessageEvent(text: text));
+    final List<Attachment> metadata = _persistAttachments(
+      'buddy:$buddyId',
+      attachments,
+    );
+    _emitBuddyEvent(
+      buddyId,
+      UserMessageEvent(text: text, attachments: metadata),
+    );
     final int userSeq = _buddySeq[buddyId]!;
     final Buddy running = buddy.copyWith(
       status: BuddyStatus.running,
@@ -3102,12 +3124,13 @@ class FakeDaemonClient implements DaemonClient {
       await _delay();
       if (_disposed || !_buddies.containsKey(buddyId)) return;
       final String msgId = 'buddy-msg-${++_buddyTurnCounter}';
+      final String replySummary = metadata.isEmpty
+          ? 'Got it ("$text"). I checked my SQLite memory and memos—everything is up to date.'
+          : 'Received ${metadata.map((Attachment a) => a.name).join(', ')}'
+                '${text.trim().isEmpty ? '' : ' ("$text")'}.';
       _emitBuddyEvent(
         buddyId,
-        AgentMessageChunkEvent(
-          text: 'Got it ("$text"). I checked my SQLite memory and memos—everything is up to date.',
-          messageId: msgId,
-        ),
+        AgentMessageChunkEvent(text: replySummary, messageId: msgId),
       );
       _emitBuddyEvent(buddyId, const TurnCompleteEvent(stopReason: 'end_turn'));
       final DateTime doneAt = DateTime.now().toUtc();

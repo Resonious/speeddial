@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../api/daemon_client.dart';
+import 'streamed_attachment.dart';
 
 typedef _BuddyKey = ({String daemonId, String buddyId});
 
@@ -456,20 +457,50 @@ class BuddiesStore extends ChangeNotifier {
     String buddyId,
     String text, {
     List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+    void Function(double progress)? onUploadProgress,
   }) async {
+    final List<OutgoingAttachment> outgoing = streamOversizedAttachments(
+      attachments,
+    );
+    final bool hasStreamed = outgoing.any(
+      (OutgoingAttachment a) => a is StreamedAttachment,
+    );
+    final DaemonClient client = _clientFor(daemonId);
+    final List<String> uploadIds = <String>[];
+    final ValueNotifier<double>? progress = hasStreamed
+        ? ValueNotifier<double>(0)
+        : null;
+    void forwardProgress() => onUploadProgress?.call(progress!.value);
+    if (progress != null && onUploadProgress != null) {
+      progress.addListener(forwardProgress);
+    }
     try {
       _ensureDaemonSubscribed(daemonId);
       _ensureEventSubscribed(daemonId, buddyId);
-      await _clientFor(daemonId).sendBuddyMessage(
-        buddyId,
-        text,
-        attachments: attachments,
-      );
+      final List<OutgoingAttachment> sent = hasStreamed
+          ? await uploadStreamedAttachments(
+              client,
+              outgoing,
+              uploadIds,
+              progress!,
+            )
+          : outgoing;
+      await client.sendBuddyMessage(buddyId, text, attachments: sent);
     } on Object catch (error) {
+      for (final String id in uploadIds) {
+        unawaited(
+          client.cancelUpload(id).then<void>((_) {}, onError: (Object _) {}),
+        );
+      }
       _lastError = error;
       _errorByDaemon[daemonId] = error;
       if (!_disposed) notifyListeners();
       rethrow;
+    } finally {
+      if (progress != null) {
+        progress.removeListener(forwardProgress);
+        progress.dispose();
+      }
     }
   }
 

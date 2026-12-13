@@ -113,7 +113,8 @@ class RawBuddyWatcher {
   );
 }
 
-/// Attachment blob stored in `buddy.db`.
+/// Attachment blob stored in `buddy.db` (or on disk under `<workspace>/attachments/`
+/// when [path] is non-null).
 class BuddyAttachmentBlob {
   const BuddyAttachmentBlob({
     required this.id,
@@ -121,6 +122,7 @@ class BuddyAttachmentBlob {
     required this.mimeType,
     required this.size,
     required this.data,
+    this.path,
   });
 
   final String id;
@@ -128,6 +130,7 @@ class BuddyAttachmentBlob {
   final String mimeType;
   final int size;
   final Uint8List data;
+  final String? path;
 }
 
 /// Manages one Buddy's isolated `buddy.db`.
@@ -273,7 +276,8 @@ class BuddyStore {
         name TEXT NOT NULL,
         mime_type TEXT NOT NULL,
         size INTEGER NOT NULL,
-        data BLOB NOT NULL
+        data BLOB NOT NULL,
+        path TEXT
       ) STRICT;
     ''');
 
@@ -295,6 +299,17 @@ class BuddyStore {
       ) STRICT;
     ''');
     _migrateSourceConstraints();
+    _migrateAttachmentsTable();
+  }
+
+  void _migrateAttachmentsTable() {
+    final ResultSet cols = _db.select('PRAGMA table_info(attachments)');
+    final Set<String> names = <String>{
+      for (final Row row in cols) row['name']! as String,
+    };
+    if (!names.contains('path')) {
+      _db.execute('ALTER TABLE attachments ADD COLUMN path TEXT');
+    }
   }
 
   /// Migrates pre-existing `buddy.db` files whose `turns`/`messages` CHECK
@@ -941,8 +956,8 @@ class BuddyStore {
   }) {
     _db.execute(
       '''
-      INSERT OR REPLACE INTO attachments (id, name, mime_type, size, data)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT OR REPLACE INTO attachments (id, name, mime_type, size, data, path)
+      VALUES (?, ?, ?, ?, ?, NULL)
       ''',
       <Object?>[id, name, mimeType, bytes.length, bytes],
     );
@@ -954,9 +969,85 @@ class BuddyStore {
     );
   }
 
+  /// Persists an oversized attachment by moving [stagedPath] into a read-only
+  /// file under `<workspaceDir>/attachments/<id>/<safeName>` and recording its
+  /// metadata row in `attachments`.
+  ({Attachment attachment, String path}) saveFileAttachment({
+    required String id,
+    required String name,
+    required String mimeType,
+    required int size,
+    required String stagedPath,
+  }) {
+    final String target = _attachmentFilePath(id, name);
+    final Directory dir = File(target).parent..createSync(recursive: true);
+    try {
+      File(stagedPath).renameSync(target);
+    } on FileSystemException {
+      // Cross-device move fallback.
+      File(stagedPath).copySync(target);
+      File(stagedPath).deleteSync();
+    }
+    _makeReadOnly(target);
+    try {
+      _db.execute(
+        '''
+        INSERT OR REPLACE INTO attachments (id, name, mime_type, size, data, path)
+        VALUES (?, ?, ?, ?, X'', ?)
+        ''',
+        <Object?>[id, name, mimeType, size, target],
+      );
+    } on Object {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+      rethrow;
+    }
+    return (
+      attachment: Attachment(
+        id: id,
+        name: name,
+        mimeType: mimeType,
+        size: size,
+      ),
+      path: target,
+    );
+  }
+
+  /// Writes a read-only on-disk copy of an inline [blob] for agents that
+  /// consume binary files via `resource_link` paths.
+  String writeAttachmentCopy(BuddyAttachmentBlob blob) {
+    final String target = _attachmentFilePath(blob.id, blob.name);
+    final File file = File(target);
+    if (file.existsSync()) return target;
+    file.parent.createSync(recursive: true);
+    file.writeAsBytesSync(blob.data, flush: true);
+    _makeReadOnly(target);
+    return target;
+  }
+
+  String _attachmentFilePath(String id, String name) {
+    final String safeName = name.replaceAll(RegExp(r'[/\\\x00]'), '_');
+    return p.join(
+      workspaceDir,
+      'attachments',
+      id,
+      safeName.isEmpty || safeName == '.' || safeName == '..'
+          ? 'attachment'
+          : safeName,
+    );
+  }
+
+  static void _makeReadOnly(String path) {
+    if (!Platform.isLinux && !Platform.isMacOS) return;
+    try {
+      Process.runSync('chmod', <String>['0400', path]);
+    } on ProcessException {
+      // Best-effort; the workspace directory is already private.
+    }
+  }
+
   BuddyAttachmentBlob? getAttachment(String id) {
     final ResultSet rows = _db.select(
-      'SELECT id, name, mime_type, size, data FROM attachments WHERE id = ?',
+      'SELECT id, name, mime_type, size, data, path FROM attachments WHERE id = ?',
       <Object?>[id],
     );
     if (rows.isEmpty) return null;
@@ -971,6 +1062,7 @@ class BuddyStore {
       mimeType: row['mime_type']! as String,
       size: row['size']! as int,
       data: bytes,
+      path: row['path'] as String?,
     );
   }
 

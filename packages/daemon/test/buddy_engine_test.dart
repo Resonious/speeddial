@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:speeddial_daemon/src/acp/acp_client.dart';
 import 'package:speeddial_daemon/src/acp/acp_types.dart';
@@ -34,11 +35,13 @@ class _FakeBuddyAgentClient implements AgentClient {
   _FakeBuddyAgentClient({
     required this.scriptedTurns,
     required this.recordedPrompts,
+    this.recordedPromptBlocks,
     this.systemPromptAppend,
   });
 
   final List<_ScriptedTurn> scriptedTurns;
   final List<String> recordedPrompts;
+  final List<List<Map<String, Object?>>>? recordedPromptBlocks;
   final String? systemPromptAppend;
   final List<AcpConfigOption> configOptions = const <AcpConfigOption>[];
 
@@ -109,6 +112,9 @@ class _FakeBuddyAgentClient implements AgentClient {
         .map((Map<String, Object?> b) => b['text'] as String? ?? '')
         .join('\n');
     recordedPrompts.add(text);
+    recordedPromptBlocks?.add(
+      List<Map<String, Object?>>.of(promptBlocks),
+    );
     final _ScriptedTurn turn = scriptedTurns.isNotEmpty
         ? scriptedTurns.removeAt(0)
         : _ScriptedTurn(reply: 'ok');
@@ -874,6 +880,230 @@ void main() {
         expect(notifications, contains('buddy.removed'));
       } finally {
         await sub.cancel();
+        peer.close();
+        await ws.close();
+        await server.close();
+        await buddyEngine.dispose();
+        await sessionEngine.dispose();
+        store.dispose();
+      }
+    });
+
+    test('supports inline, chunked upload attachments, and workspace downloads over WS', () async {
+      final Directory tmp = Directory.systemTemp.createTempSync(
+        'speeddial-buddy-files-',
+      );
+      addTearDown(() => tmp.deleteSync(recursive: true));
+
+      final DaemonStore store = DaemonStore('${tmp.path}/speeddial.db');
+      final ProviderRegistry providers = ProviderRegistry(
+        modelsProbe: (_) async => const <String>[],
+        catalogProbe: (_) async => const <String>[],
+      );
+      final SessionEngine sessionEngine = SessionEngine(
+        store: store,
+        providers: providers,
+      );
+      final List<String> prompts = <String>[];
+      final List<List<Map<String, Object?>>> promptBlocks =
+          <List<Map<String, Object?>>>[];
+      final List<_ScriptedTurn> turns = <_ScriptedTurn>[
+        _ScriptedTurn(reply: 'Got inline files'),
+        _ScriptedTurn(reply: 'Got oversized upload'),
+      ];
+      final BuddyEngine buddyEngine = BuddyEngine(
+        store: store,
+        providers: providers,
+        watcherPollInterval: const Duration(hours: 1),
+        agentSpawner: ({
+          required ProviderSpec spec,
+          required String cwd,
+          required Map<String, String>? environment,
+          required String? systemPromptAppend,
+          required AgentPermissionHandler requestPermission,
+          required AgentQuestionHandler requestQuestions,
+          required AcpReadTextFileHandler readTextFile,
+          required AcpWriteTextFileHandler writeTextFile,
+        }) => _FakeBuddyAgentClient(
+          scriptedTurns: turns,
+          recordedPrompts: prompts,
+          recordedPromptBlocks: promptBlocks,
+          systemPromptAppend: systemPromptAppend,
+        ),
+      );
+      await buddyEngine.restore();
+
+      final SpeedDialServer server = await SpeedDialServer.bind(
+        host: '127.0.0.1',
+        port: 0,
+        engine: sessionEngine,
+        store: store,
+        providers: providers,
+        buddies: buddyEngine,
+      );
+
+      final WebSocket ws = await WebSocket.connect(
+        'ws://127.0.0.1:${server.port}/ws',
+      );
+      final RpcPeer peer = RpcPeer(
+        send: (Object? msg) => ws.add(jsonEncode(msg)),
+        incoming: ws.cast<String>().map<Object?>(jsonDecode),
+      );
+
+      try {
+        final Map<String, Object?> created = (await peer.call(
+          'buddies.create',
+          <String, Object?>{'name': 'Files Buddy', 'providerId': 'omp'},
+        ))! as Map<String, Object?>;
+        final Buddy buddy = Buddy.fromJson(
+          (created['buddy']! as Map).cast<String, Object?>(),
+        );
+
+        // 1. Send inline text + image with empty text.
+        final List<int> pngBytes = <int>[0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4];
+        await peer.call('buddies.send', <String, Object?>{
+          'buddyId': buddy.id,
+          'text': '',
+          'attachments': <Map<String, Object?>>[
+            <String, Object?>{
+              'name': 'notes.txt',
+              'mimeType': 'text/plain',
+              'data': base64Encode(utf8.encode('hello from file')),
+            },
+            <String, Object?>{
+              'name': 'shot.png',
+              'mimeType': 'image/png',
+              'data': base64Encode(pngBytes),
+            },
+          ],
+        });
+        await _waitUntil(() => !buddyEngine.isBusy && promptBlocks.isNotEmpty);
+
+        final List<Map<String, Object?>> firstBlocks = promptBlocks.first;
+        expect(
+          firstBlocks.any(
+            (Map<String, Object?> b) =>
+                b['type'] == 'resource' &&
+                ((b['resource'] as Map?)?['text'] == 'hello from file'),
+          ),
+          isTrue,
+        );
+        expect(
+          firstBlocks.any(
+            (Map<String, Object?> b) =>
+                b['type'] == 'image' && b['mimeType'] == 'image/png',
+          ),
+          isTrue,
+        );
+
+        // Verify persisted attachments are readable via attachments.read.
+        final BuddyHistoryPage page1 = BuddyHistoryPage.fromJson(
+          (await peer.call('buddies.history', <String, Object?>{
+            'buddyId': buddy.id,
+          }))! as Map<String, Object?>,
+        );
+        final UserMessageEvent userEvt = page1.events
+            .whereType<UserMessageEvent>()
+            .first;
+        expect(userEvt.attachments, hasLength(2));
+        final Map<String, Object?> readAtt = (await peer.call(
+          'attachments.read',
+          <String, Object?>{
+            'sessionId': 'buddy:${buddy.id}',
+            'attachmentId': userEvt.attachments.first.id,
+          },
+        ))! as Map<String, Object?>;
+        final AttachmentData attData = AttachmentData.fromJson(
+          (readAtt['attachment']! as Map).cast<String, Object?>(),
+        );
+        expect(utf8.decode(base64Decode(attData.data)), 'hello from file');
+
+        // 2. Upload an oversized binary file (> kMaxAttachmentBytes) in chunks.
+        final int oversizedLen = kMaxAttachmentBytes + 1024;
+        final Uint8List oversized = Uint8List(oversizedLen);
+        for (int i = 0; i < oversizedLen; i++) {
+          oversized[i] = i & 0xff;
+        }
+        final Map<String, Object?> beginRes = (await peer.call(
+          'uploads.begin',
+          <String, Object?>{'size': oversizedLen},
+        ))! as Map<String, Object?>;
+        final String uploadId = beginRes['uploadId']! as String;
+        int offset = 0;
+        while (offset < oversizedLen) {
+          final int end = offset + kMaxUploadChunkBytes < oversizedLen
+              ? offset + kMaxUploadChunkBytes
+              : oversizedLen;
+          final Map<String, Object?> appRes = (await peer.call(
+            'uploads.append',
+            <String, Object?>{
+              'uploadId': uploadId,
+              'offset': offset,
+              'data': base64Encode(Uint8List.sublistView(oversized, offset, end)),
+            },
+          ))! as Map<String, Object?>;
+          offset = appRes['received']! as int;
+        }
+        await peer.call('buddies.send', <String, Object?>{
+          'buddyId': buddy.id,
+          'text': 'Check this archive',
+          'attachments': <Map<String, Object?>>[
+            <String, Object?>{
+              'name': 'bundle.bin',
+              'mimeType': 'application/octet-stream',
+              'uploadId': uploadId,
+            },
+          ],
+        });
+        await _waitUntil(() => !buddyEngine.isBusy && promptBlocks.length >= 2);
+
+        final List<Map<String, Object?>> secondBlocks = promptBlocks[1];
+        final Map<String, Object?> linkBlock = secondBlocks.firstWhere(
+          (Map<String, Object?> b) => b['type'] == 'resource_link',
+        );
+        final String linkedPath = Uri.parse(linkBlock['uri']! as String)
+            .toFilePath();
+        expect(File(linkedPath).existsSync(), isTrue);
+        expect(File(linkedPath).lengthSync(), equals(oversizedLen));
+
+        // Oversized file-backed attachment is rejected by attachments.read.
+        final BuddyHistoryPage page2 = BuddyHistoryPage.fromJson(
+          (await peer.call('buddies.history', <String, Object?>{
+            'buddyId': buddy.id,
+          }))! as Map<String, Object?>,
+        );
+        final UserMessageEvent uploadEvt = page2.events
+            .whereType<UserMessageEvent>()
+            .last;
+        expect(
+          () => peer.call('attachments.read', <String, Object?>{
+            'sessionId': 'buddy:${buddy.id}',
+            'attachmentId': uploadEvt.attachments.first.id,
+          }),
+          throwsA(
+            isA<DaemonError>().having((DaemonError e) => e.code, 'code', -32602),
+          ),
+        );
+
+        // 3. Download a file from the Buddy's workspace via fs.downloadChunk.
+        final String wsFile =
+            '${buddyEngine.workspaceDirectory(buddy.id)}/report.txt';
+        File(wsFile).writeAsStringSync('buddy workspace output');
+        final Map<String, Object?> chunkRes = (await peer.call(
+          'fs.downloadChunk',
+          <String, Object?>{
+            'sessionId': 'buddy:${buddy.id}',
+            'path': 'report.txt',
+            'offset': 0,
+          },
+        ))! as Map<String, Object?>;
+        final FileDownloadChunk chunk = FileDownloadChunk.fromJson(chunkRes);
+        expect(chunk.name, equals('report.txt'));
+        expect(
+          utf8.decode(base64Decode(chunk.data)),
+          equals('buddy workspace output'),
+        );
+      } finally {
         peer.close();
         await ws.close();
         await server.close();

@@ -263,8 +263,71 @@ class _DismissCommandIntent extends Intent {
   const _DismissCommandIntent();
 }
 
-class _PasteImageAction extends Action<PasteTextIntent> {
-  _PasteImageAction(this.onPaste);
+/// Default file picker: multi-select with bytes on every desktop, mobile,
+/// and web platform (`file_picker` returns null on cancel).
+Future<List<({String name, Uint8List bytes})>> defaultAttachmentPicker() async {
+  final FilePickerResult? result = await FilePicker.platform.pickFiles(
+    allowMultiple: true,
+    withData: true,
+  );
+  if (result == null) return const <({String name, Uint8List bytes})>[];
+  return <({String name, Uint8List bytes})>[
+    for (final PlatformFile file in result.files)
+      if (file.bytes != null) (name: file.name, bytes: file.bytes!),
+  ];
+}
+
+/// Converts raw clipboard or keyboard image [bytes] into an
+/// [OutgoingAttachment], re-encoding uncompressed BMPs (e.g. from Windows)
+/// as PNG off the UI thread when possible.
+Future<OutgoingAttachment> preparePastedImageAttachment(
+  Uint8List bytes, {
+  required int sequenceNumber,
+  String? fallbackMimeType,
+}) async {
+  Uint8List imageBytes = bytes;
+  ({String extension, String mimeType}) format = _imageFormat(
+    imageBytes,
+    fallbackMimeType: fallbackMimeType,
+  );
+  if (format.mimeType == 'image/bmp') {
+    final Uint8List? png = await _bmpToPng(imageBytes);
+    if (png != null) {
+      imageBytes = png;
+      format = (extension: 'png', mimeType: 'image/png');
+    }
+  }
+  return OutgoingAttachment(
+    name: sequenceNumber == 1
+        ? 'pasted-image.${format.extension}'
+        : 'pasted-image-$sequenceNumber.${format.extension}',
+    mimeType: format.mimeType,
+    data: base64Encode(imageBytes),
+  );
+}
+
+Future<Uint8List?> _bmpToPng(Uint8List bmp) async {
+  ui.Codec? codec;
+  ui.Image? image;
+  try {
+    codec = await ui.instantiateImageCodec(bmp);
+    image = (await codec.getNextFrame()).image;
+    final ByteData? png = await image.toByteData(
+      format: ui.ImageByteFormat.png,
+    );
+    return png?.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
+  } on Object {
+    return null;
+  } finally {
+    image?.dispose();
+    codec?.dispose();
+  }
+}
+
+/// Intercepts [PasteTextIntent] so pasting an image stages an attachment
+/// before falling back to normal text paste.
+class PasteImageAction extends Action<PasteTextIntent> {
+  PasteImageAction(this.onPaste);
 
   final Future<bool> Function() onPaste;
 
@@ -298,7 +361,7 @@ class _ComposerState extends State<Composer>
 
   late final TextEditingController _controller;
   final FocusNode _ownedFocusNode = FocusNode();
-  late final _PasteImageAction _pasteImageAction;
+  late final PasteImageAction _pasteImageAction;
 
   /// Shakes the field when a rejected message comes back into it.
   late final AnimationController _bounce = AnimationController(
@@ -344,7 +407,7 @@ class _ComposerState extends State<Composer>
     _controller = TextEditingController(text: widget.draft);
     _lastText = widget.draft;
     _hasText = widget.draft.trim().isNotEmpty;
-    _pasteImageAction = _PasteImageAction(_pasteImage);
+    _pasteImageAction = PasteImageAction(_pasteImage);
     _controller.addListener(_onTextChanged);
     _refilterCommands();
   }
@@ -436,24 +499,9 @@ class _ComposerState extends State<Composer>
     });
   }
 
-  /// Default file picker: multi-select with bytes on every desktop, mobile
-  /// and web platform (file_picker returns null on cancel).
-  static Future<List<({String name, Uint8List bytes})>>
-  _defaultAttachmentPicker() async {
-    final FilePickerResult? result = await FilePicker.platform.pickFiles(
-      allowMultiple: true,
-      withData: true,
-    );
-    if (result == null) return const <({String name, Uint8List bytes})>[];
-    return <({String name, Uint8List bytes})>[
-      for (final PlatformFile file in result.files)
-        if (file.bytes != null) (name: file.name, bytes: file.bytes!),
-    ];
-  }
-
   Future<void> _pickFiles() async {
     final AttachmentPicker picker =
-        widget.attachmentPicker ?? _defaultAttachmentPicker;
+        widget.attachmentPicker ?? defaultAttachmentPicker;
     final List<({String name, Uint8List bytes})> picked;
     try {
       picked = await picker();
@@ -495,59 +543,21 @@ class _ComposerState extends State<Composer>
     unawaited(_addPastedImage(bytes, fallbackMimeType: content.mimeType));
   }
 
-  /// Stages a pasted image. Uncompressed BMPs (what Windows puts on the
-  /// clipboard) are re-encoded as PNG first, which usually shrinks them by
-  /// an order of magnitude; if the engine cannot decode one it is attached
-  /// as-is.
+  /// Stages a pasted image (see [preparePastedImageAttachment]).
   Future<void> _addPastedImage(
     Uint8List bytes, {
     String? fallbackMimeType,
   }) async {
-    Uint8List imageBytes = bytes;
-    ({String extension, String mimeType}) format = _imageFormat(
-      imageBytes,
+    final OutgoingAttachment staged = await preparePastedImageAttachment(
+      bytes,
+      sequenceNumber: _pastedImageCount + 1,
       fallbackMimeType: fallbackMimeType,
     );
-    if (format.mimeType == 'image/bmp') {
-      final Uint8List? png = await _bmpToPng(imageBytes);
-      if (png != null) {
-        imageBytes = png;
-        format = (extension: 'png', mimeType: 'image/png');
-      }
-    }
     if (!mounted) return;
     setState(() {
       _pastedImageCount += 1;
-      _attachments.add(
-        OutgoingAttachment(
-          name: _pastedImageCount == 1
-              ? 'pasted-image.${format.extension}'
-              : 'pasted-image-$_pastedImageCount.${format.extension}',
-          mimeType: format.mimeType,
-          data: base64Encode(imageBytes),
-        ),
-      );
+      _attachments.add(staged);
     });
-  }
-
-  /// Decodes [bmp] and re-encodes it as PNG off the UI thread, or returns
-  /// null when the engine cannot decode it (the BMP is then sent as-is).
-  static Future<Uint8List?> _bmpToPng(Uint8List bmp) async {
-    ui.Codec? codec;
-    ui.Image? image;
-    try {
-      codec = await ui.instantiateImageCodec(bmp);
-      image = (await codec.getNextFrame()).image;
-      final ByteData? png = await image.toByteData(
-        format: ui.ImageByteFormat.png,
-      );
-      return png?.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
-    } on Object {
-      return null;
-    } finally {
-      image?.dispose();
-      codec?.dispose();
-    }
   }
 
   Widget _buildContextMenu(
@@ -712,7 +722,7 @@ class _ComposerState extends State<Composer>
                   if (_attachments.isNotEmpty ||
                       widget.sharedAttachments.isNotEmpty ||
                       widget.replies.isNotEmpty)
-                    _AttachmentChips(
+                    AttachmentChips(
                       replies: <Widget>[
                         for (final ReplyDraft reply in widget.replies)
                           ReplyChip(
@@ -1234,8 +1244,9 @@ class _UsageFooter extends StatelessWidget {
 
 /// Horizontally scrollable row of pending-attachment chips, shown above the
 /// text field while files are staged for the next send.
-class _AttachmentChips extends StatelessWidget {
-  const _AttachmentChips({
+class AttachmentChips extends StatelessWidget {
+  const AttachmentChips({
+    super.key,
     this.replies = const <Widget>[],
     required this.attachments,
     required this.onRemove,

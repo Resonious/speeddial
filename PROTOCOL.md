@@ -1059,7 +1059,8 @@ Every successful create/update publishes `note.updated`; delete publishes `note.
 - `fs.list {projectId: string, path?: string}` → `{entries: FileEntry[]}` — default path `"."`; skips `.git` internals; dirs first, then name ascending
 - `fs.read {projectId: string, path: string, maxBytes?: int}` → `{content: string, truncated: boolean, isBinary: boolean}` — default maxBytes 512 KiB, hard cap 4 MiB; binary files return `isBinary: true` with empty content
 - `fs.download {sessionId: string, path: string}` → `FileDownload` — fetches a complete
-  binary-safe file for a chat link. Relative paths resolve from the session's `cwd`, including `..`;
+  binary-safe file for a chat link. Relative paths resolve from the session's `cwd` (or the Buddy's
+  workspace directory when `sessionId` is `"buddy:<buddyId>"`), including `..`;
   absolute paths and symlinks may point to any readable file on the daemon host. Directories,
   missing files, and files larger than 64 MiB are rejected with `-32602`.
 
@@ -1233,7 +1234,7 @@ Buddy sessions also receive two Buddy-only built-in MCP tools on the `speeddial`
 When a turn finishes (completes, cancels, or errors) on a Buddy-started session, the daemon automatically wakes the owning Buddy with a `sub_session` turn carrying the session metadata and final reply (or error) so Buddy can inspect, reply via `send_session_message`, or update the user.
 - `buddies.delete {buddyId: string}` → `{}` — stops any live process/timers and deletes `<db-dir>/buddies/<buddyId>/`
 - `buddies.history {buddyId: string, beforeSeq?: int, limit?: int, includeSilent?: boolean}` → `{events: SessionEvent[], hasMore: boolean}`
-- `buddies.send {buddyId: string, text: string, attachments?: OutgoingAttachment[]}` → `{seq: int}` — enqueues/sends a user message to the Buddy
+- `buddies.send {buddyId: string, text?: string, attachments?: OutgoingAttachment[]}` → `{seq: int}` — enqueues/sends a user message to the Buddy. Accepts the same `OutgoingAttachment` rules and caps as `sessions.send` (up to 10 attachments, inline `data` up to 5 MiB / 10 MiB total or chunked `uploadId` from `uploads.*`; `text` may be empty when `attachments` is non-empty). Inline attachments are persisted in the Buddy's `attachments` table (readable via `attachments.read` with `sessionId: "buddy:<buddyId>"`); oversized uploads are moved to read-only files under the Buddy's workspace `attachments/` directory. Images are sent as `image` blocks, UTF-8 text files as embedded `resource` blocks, inline PDFs as embedded `resource` blobs (or `resource_link` on Freehand), and file-backed or other binary files as `resource_link` blocks pointing to read-only local files.
 - `buddies.cancel {buddyId: string}` → `{}` — cancels the Buddy's active turn
 - `buddies.markRead {buddyId: string}` → `{buddy: Buddy}` — resets `unreadCount` to 0
 - `buddies.nudge {buddyId: string}` → `{}` — triggers an immediate heartbeat check

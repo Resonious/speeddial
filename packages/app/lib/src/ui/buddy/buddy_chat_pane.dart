@@ -1,11 +1,17 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:pasteboard/pasteboard.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
+import '../../state/file_transfer_store.dart';
 import '../../theme.dart';
+import '../chat/composer.dart';
+import '../chat/file_action_dialog.dart';
+import '../chat/file_transfer_banner.dart';
 import '../chat/oven.dart';
 import '../chat/timeline.dart';
 import '../toast.dart';
@@ -23,11 +29,15 @@ class BuddyChatPane extends StatefulWidget {
     required this.daemonId,
     required this.buddyId,
     this.onOpenWatchers,
+    this.attachmentPicker,
+    this.clipboardImageReader,
   });
 
   final String daemonId;
   final String buddyId;
   final VoidCallback? onOpenWatchers;
+  final AttachmentPicker? attachmentPicker;
+  final ClipboardImageReader? clipboardImageReader;
 
   @override
   State<BuddyChatPane> createState() => _BuddyChatPaneState();
@@ -36,9 +46,23 @@ class BuddyChatPane extends StatefulWidget {
 class _BuddyChatPaneState extends State<BuddyChatPane> {
   final TextEditingController _composerController = TextEditingController();
   final FocusNode _composerFocus = FocusNode();
+  final List<OutgoingAttachment> _attachments = <OutgoingAttachment>[];
+  final ValueNotifier<double> _uploadProgress = ValueNotifier<double>(0);
+  late final PasteImageAction _pasteImageAction;
   int _followLatestRequest = 0;
+  int _pastedImageCount = 0;
   bool _sending = false;
+  bool _uploading = false;
+  bool _choosingFile = false;
   String? _loadedKey;
+
+  String get _buddySessionKey => 'buddy:${widget.buddyId}';
+
+  @override
+  void initState() {
+    super.initState();
+    _pasteImageAction = PasteImageAction(_pasteImage);
+  }
 
   @override
   void didChangeDependencies() {
@@ -51,6 +75,8 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.daemonId != widget.daemonId ||
         oldWidget.buddyId != widget.buddyId) {
+      _attachments.clear();
+      _pastedImageCount = 0;
       _ensureLoaded();
     }
   }
@@ -74,27 +100,180 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 
   @override
   void dispose() {
+    _uploadProgress.dispose();
     _composerController.dispose();
     _composerFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _send() async {
-    final String text = _composerController.text.trim();
-    if (text.isEmpty || _sending) return;
-    setState(() => _sending = true);
+  Future<void> _pickFiles() async {
+    final AttachmentPicker picker =
+        widget.attachmentPicker ?? defaultAttachmentPicker;
+    final List<({String name, Uint8List bytes})> picked;
     try {
-      await AppScope.of(
-        context,
-      ).buddies.sendMessage(widget.daemonId, widget.buddyId, text);
-      if (!mounted) return;
+      picked = await picker();
+    } on Object {
+      return;
+    }
+    if (!mounted || picked.isEmpty) return;
+    setState(() {
+      _attachments.addAll(<OutgoingAttachment>[
+        for (final ({String name, Uint8List bytes}) file in picked)
+          OutgoingAttachment(
+            name: file.name,
+            mimeType: mimeTypeForFileName(file.name),
+            data: base64Encode(file.bytes),
+          ),
+      ]);
+    });
+  }
+
+  Future<bool> _pasteImage() async {
+    final ClipboardImageReader reader =
+        widget.clipboardImageReader ?? (() => Pasteboard.image);
+    final Uint8List? bytes;
+    try {
+      bytes = await reader();
+    } on Object {
+      return false;
+    }
+    if (!mounted || bytes == null || bytes.isEmpty) return false;
+    await _addPastedImage(bytes);
+    return true;
+  }
+
+  void _onContentInserted(KeyboardInsertedContent content) {
+    final Uint8List? bytes = content.data;
+    if (!isImageMimeType(content.mimeType) || bytes == null || bytes.isEmpty) {
+      return;
+    }
+    unawaited(_addPastedImage(bytes, fallbackMimeType: content.mimeType));
+  }
+
+  Future<void> _addPastedImage(
+    Uint8List bytes, {
+    String? fallbackMimeType,
+  }) async {
+    final OutgoingAttachment staged = await preparePastedImageAttachment(
+      bytes,
+      sequenceNumber: _pastedImageCount + 1,
+      fallbackMimeType: fallbackMimeType,
+    );
+    if (!mounted) return;
+    setState(() {
+      _pastedImageCount += 1;
+      _attachments.add(staged);
+    });
+  }
+
+  Widget _buildContextMenu(
+    BuildContext context,
+    EditableTextState editableTextState,
+  ) {
+    final List<ContextMenuButtonItem> items = <ContextMenuButtonItem>[
+      for (final ContextMenuButtonItem item
+          in editableTextState.contextMenuButtonItems)
+        if (item.type == ContextMenuButtonType.paste)
+          item.copyWith(
+            onPressed: () {
+              editableTextState.hideToolbar();
+              unawaited(_pasteFromToolbar(editableTextState));
+            },
+          )
+        else
+          item,
+    ];
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: editableTextState.contextMenuAnchors,
+      buttonItems: items,
+    );
+  }
+
+  Future<void> _pasteFromToolbar(EditableTextState editableTextState) async {
+    if (!await _pasteImage()) {
+      await editableTextState.pasteText(SelectionChangedCause.toolbar);
+    }
+  }
+
+  Future<void> _openLocalFile(String path) async {
+    final AppData data = AppScope.of(context);
+    final FileTransferStore transfers = data.fileTransfers;
+    if (_choosingFile || transfers.busy) return;
+    _choosingFile = true;
+    try {
+      final FileAction? action = await chooseFileAction(context, path);
+      if (action == null || !mounted) return;
+      await transfers.start(
+        data.clientFor(widget.daemonId),
+        _buddySessionKey,
+        path,
+        action,
+      );
+    } on Object {
+      if (transfers.lastError == null) rethrow;
+    } finally {
+      _choosingFile = false;
+    }
+  }
+
+  Future<void> _send() async {
+    final AppData data = AppScope.of(context);
+    final String text = _composerController.text.trim();
+    final List<OutgoingAttachment> localAttachments =
+        List<OutgoingAttachment>.of(_attachments);
+    final List<OutgoingAttachment> sharedAttachments =
+        List<OutgoingAttachment>.of(
+          data.shares.stagedFor(widget.daemonId, _buddySessionKey),
+        );
+    final List<OutgoingAttachment> allAttachments = <OutgoingAttachment>[
+      ...localAttachments,
+      ...sharedAttachments,
+    ];
+    if ((text.isEmpty && allAttachments.isEmpty) || _sending) return;
+    _uploadProgress.value = 0;
+    setState(() {
+      _sending = true;
+      _uploading = allAttachments.isNotEmpty;
       _composerController.clear();
+      _attachments.clear();
+    });
+    try {
+      await data.buddies.sendMessage(
+        widget.daemonId,
+        widget.buddyId,
+        text,
+        attachments: allAttachments,
+        onUploadProgress: allAttachments.isNotEmpty
+            ? (double value) {
+                if (mounted) _uploadProgress.value = value;
+              }
+            : null,
+      );
+      if (sharedAttachments.isNotEmpty) {
+        data.shares.removeStaged(
+          widget.daemonId,
+          _buddySessionKey,
+          sharedAttachments,
+        );
+      }
+      if (!mounted) return;
       setState(() => _followLatestRequest++);
     } on Object catch (error) {
       if (!mounted) return;
+      _composerController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+      setState(() => _attachments.addAll(localAttachments));
       showToast(context, 'Send failed: $error', tone: ToastTone.error);
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        _uploadProgress.value = 0;
+        setState(() {
+          _sending = false;
+          _uploading = false;
+        });
+      }
     }
   }
 
@@ -155,6 +334,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
       listenable: Listenable.merge(<Listenable>[
         data.buddies,
         data.connections,
+        data.shares,
       ]),
       builder: (BuildContext context, Widget? _) {
         final Buddy? buddy = data.buddies.buddyById(
@@ -164,6 +344,8 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
         if (buddy == null) {
           return const Center(child: Text('Select a Buddy to start chatting.'));
         }
+        final List<OutgoingAttachment> sharedAttachments = data.shares
+            .stagedFor(widget.daemonId, _buddySessionKey);
         final ConnectionStatus conn = data.connections.statusOf(widget.daemonId);
         final bool dormant = conn.outOfReach;
         final List<SessionEvent> events = data.buddies.eventsFor(
@@ -194,6 +376,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 
         return Column(
           children: <Widget>[
+            const FileTransferBanner(),
             // Slim single-line status strip (the app top bar already shows the
             // Buddy's name, so avoid repeating a second full title header).
             Container(
@@ -398,18 +581,17 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                         widget.buddyId,
                       ),
                       unreachable: dormant ? 'Daemon unreachable' : null,
+                      openLocalFile: _openLocalFile,
                       attachmentLoader: (String attachmentId) => data
                           .clientFor(widget.daemonId)
-                          .readAttachment(
-                            'buddy:${widget.buddyId}',
-                            attachmentId,
-                          ),
+                          .readAttachment(_buddySessionKey, attachmentId),
                     ),
             ),
 
-            // Composer — matches regular chat Composer (send/stop inside
-            // TextField suffixIcon so Android padded tap targets never drift
-            // out of vertical alignment with the input border).
+            // Composer — matches regular chat Composer (file attach, paste,
+            // attachment chips, and send/stop inside TextField suffixIcon so
+            // Android padded tap targets never drift out of vertical alignment
+            // with the input border).
             Material(
               color: scheme.surfaceContainerLow,
               child: SafeArea(
@@ -419,78 +601,151 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
                     const Divider(height: 1),
+                    if (_uploading)
+                      ValueListenableBuilder<double>(
+                        valueListenable: _uploadProgress,
+                        builder: (BuildContext _, double value, Widget? _) =>
+                            value > 0 && value < 1
+                            ? LinearProgressIndicator(
+                                key: const Key('buddy-upload-progress'),
+                                value: value,
+                                minHeight: 2,
+                              )
+                            : const SizedBox.shrink(),
+                      ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-                      child: Focus(
-                        onKeyEvent: (FocusNode _, KeyEvent event) {
-                          if (event is KeyDownEvent &&
-                              event.logicalKey == LogicalKeyboardKey.enter &&
-                              !HardwareKeyboard.instance.isShiftPressed) {
-                            unawaited(_send());
-                            return KeyEventResult.handled;
-                          }
-                          return KeyEventResult.ignored;
-                        },
-                        child: TextField(
-                          key: const Key('buddy-composer-input'),
-                          controller: _composerController,
-                          focusNode: _composerFocus,
-                          enabled: !dormant,
-                          minLines: 1,
-                          maxLines: 5,
-                          keyboardType: TextInputType.multiline,
-                          textInputAction: TextInputAction.newline,
-                          decoration: InputDecoration(
-                            hintText: dormant
-                                ? 'Daemon unreachable…'
-                                : 'Message ${buddy.name}…',
-                            suffixIcon: active
-                                ? Padding(
-                                    padding: const EdgeInsets.all(4),
-                                    child: IconButton(
-                                      key: const Key('buddy-cancel-button'),
-                                      tooltip: 'Cancel turn',
-                                      onPressed: _cancel,
-                                      icon: const Icon(
-                                        Icons.stop_circle_outlined,
-                                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          if (_attachments.isNotEmpty ||
+                              sharedAttachments.isNotEmpty)
+                            AttachmentChips(
+                              key: const Key('buddy-attachment-chips'),
+                              attachments: <OutgoingAttachment>[
+                                ..._attachments,
+                                ...sharedAttachments,
+                              ],
+                              onRemove: (OutgoingAttachment attachment) {
+                                if (sharedAttachments.contains(attachment)) {
+                                  data.shares.removeStaged(
+                                    widget.daemonId,
+                                    _buddySessionKey,
+                                    <OutgoingAttachment>[attachment],
+                                  );
+                                } else {
+                                  setState(
+                                    () => _attachments.remove(attachment),
+                                  );
+                                }
+                              },
+                            ),
+                          Actions(
+                            actions: <Type, Action<Intent>>{
+                              PasteTextIntent: _pasteImageAction,
+                            },
+                            child: Focus(
+                              onKeyEvent: (FocusNode _, KeyEvent event) {
+                                if (event is KeyDownEvent &&
+                                    event.logicalKey ==
+                                        LogicalKeyboardKey.enter &&
+                                    !HardwareKeyboard.instance.isShiftPressed) {
+                                  unawaited(_send());
+                                  return KeyEventResult.handled;
+                                }
+                                return KeyEventResult.ignored;
+                              },
+                              child: TextField(
+                                key: const Key('buddy-composer-input'),
+                                controller: _composerController,
+                                focusNode: _composerFocus,
+                                enabled: !dormant,
+                                minLines: 1,
+                                maxLines: 5,
+                                keyboardType: TextInputType.multiline,
+                                textInputAction: TextInputAction.newline,
+                                contentInsertionConfiguration:
+                                    ContentInsertionConfiguration(
+                                      onContentInserted: _onContentInserted,
                                     ),
-                                  )
-                                : ValueListenableBuilder<TextEditingValue>(
-                                    valueListenable: _composerController,
-                                    builder: (
-                                      BuildContext context,
-                                      TextEditingValue value,
-                                      Widget? _,
-                                    ) {
-                                      final bool canSend =
-                                          !dormant &&
-                                          !_sending &&
-                                          value.text.trim().isNotEmpty;
-                                      return Padding(
-                                        padding: const EdgeInsets.all(4),
-                                        child: IconButton(
-                                          key: const Key('buddy-send-button'),
-                                          tooltip: 'Send message',
-                                          onPressed: canSend ? _send : null,
-                                          style: IconButton.styleFrom(
-                                            backgroundColor: scheme.primary,
-                                            foregroundColor: scheme.onPrimary,
-                                            disabledBackgroundColor:
-                                                Colors.transparent,
-                                            disabledForegroundColor:
-                                                scheme.onSurfaceVariant,
-                                          ),
-                                          icon: const Icon(
-                                            Icons.send,
-                                            size: 18,
-                                          ),
-                                        ),
-                                      );
-                                    },
+                                contextMenuBuilder: _buildContextMenu,
+                                decoration: InputDecoration(
+                                  hintText: dormant
+                                      ? 'Daemon unreachable…'
+                                      : 'Message ${buddy.name}…',
+                                  prefixIcon: IconButton(
+                                    key: const Key('buddy-attach-button'),
+                                    tooltip: 'Attach files',
+                                    icon: const Icon(Icons.attach_file),
+                                    onPressed: dormant || _sending
+                                        ? null
+                                        : _pickFiles,
                                   ),
+                                  suffixIcon: active
+                                      ? Padding(
+                                          padding: const EdgeInsets.all(4),
+                                          child: IconButton(
+                                            key: const Key(
+                                              'buddy-cancel-button',
+                                            ),
+                                            tooltip: 'Cancel turn',
+                                            onPressed: _cancel,
+                                            icon: const Icon(
+                                              Icons.stop_circle_outlined,
+                                            ),
+                                          ),
+                                        )
+                                      : ValueListenableBuilder<
+                                          TextEditingValue
+                                        >(
+                                          valueListenable: _composerController,
+                                          builder: (
+                                            BuildContext context,
+                                            TextEditingValue value,
+                                            Widget? _,
+                                          ) {
+                                            final bool hasContent =
+                                                value.text.trim().isNotEmpty ||
+                                                _attachments.isNotEmpty ||
+                                                sharedAttachments.isNotEmpty;
+                                            final bool canSend =
+                                                !dormant &&
+                                                !_sending &&
+                                                hasContent;
+                                            return Padding(
+                                              padding: const EdgeInsets.all(4),
+                                              child: IconButton(
+                                                key: const Key(
+                                                  'buddy-send-button',
+                                                ),
+                                                tooltip: 'Send message',
+                                                onPressed: canSend
+                                                    ? _send
+                                                    : null,
+                                                style: IconButton.styleFrom(
+                                                  backgroundColor:
+                                                      scheme.primary,
+                                                  foregroundColor:
+                                                      scheme.onPrimary,
+                                                  disabledBackgroundColor:
+                                                      Colors.transparent,
+                                                  disabledForegroundColor:
+                                                      scheme.onSurfaceVariant,
+                                                ),
+                                                icon: const Icon(
+                                                  Icons.send,
+                                                  size: 18,
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ],

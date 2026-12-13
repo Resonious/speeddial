@@ -1,8 +1,5 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:convert';
-import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart'
     show ValueListenable, ValueNotifier, immutable;
@@ -509,7 +506,9 @@ class ChatStore extends StoreBase {
   }) {
     // Inline payloads past the protocol caps go up as chunked uploads (and
     // reach the agent as a file) instead of being rejected by the daemon.
-    final List<OutgoingAttachment> outgoing = _streamOversized(attachments);
+    final List<OutgoingAttachment> outgoing = streamOversizedAttachments(
+      attachments,
+    );
     final ValueNotifier<double>? upload =
         outgoing.any((OutgoingAttachment a) => a is StreamedAttachment)
         ? ValueNotifier<double>(0)
@@ -543,7 +542,7 @@ class ChatStore extends StoreBase {
       if (upload == null) return deliver(client, outgoing);
       final List<String> uploadIds = <String>[];
       try {
-        final List<OutgoingAttachment> sent = await _uploadStreamed(
+        final List<OutgoingAttachment> sent = await uploadStreamedAttachments(
           client,
           outgoing,
           uploadIds,
@@ -561,97 +560,6 @@ class ChatStore extends StoreBase {
         rethrow;
       }
     }, upload: upload);
-  }
-
-  /// Returns [attachments] with every inline payload that would break the
-  /// per-attachment or per-message inline cap swapped for an in-memory
-  /// [StreamedAttachment], so it travels through `uploads.*` instead.
-  static List<OutgoingAttachment> _streamOversized(
-    List<OutgoingAttachment> attachments,
-  ) {
-    int inlineTotal = 0;
-    List<OutgoingAttachment>? result;
-    for (int i = 0; i < attachments.length; i++) {
-      final OutgoingAttachment attachment = attachments[i];
-      final String? data = attachment.data;
-      if (attachment is StreamedAttachment || data == null) continue;
-      final int size = _decodedLength(data);
-      if (size <= kMaxAttachmentBytes &&
-          inlineTotal + size <= kMaxAttachmentTotalBytes) {
-        inlineTotal += size;
-        continue;
-      }
-      final Uint8List bytes = base64Decode(data);
-      result ??= List<OutgoingAttachment>.of(attachments);
-      result[i] = StreamedAttachment(
-        name: attachment.name,
-        mimeType: attachment.mimeType,
-        size: bytes.length,
-        read: (int offset, int length) async => Uint8List.sublistView(
-          bytes,
-          offset,
-          math.min(bytes.length, offset + length),
-        ),
-      );
-    }
-    return result ?? attachments;
-  }
-
-  /// Decoded size of padded base64 [data] without decoding it.
-  static int _decodedLength(String data) {
-    int padding = 0;
-    if (data.endsWith('==')) {
-      padding = 2;
-    } else if (data.endsWith('=')) {
-      padding = 1;
-    }
-    return data.length ~/ 4 * 3 - padding;
-  }
-
-  /// Uploads each [StreamedAttachment] in order, one chunk in flight at a
-  /// time, and returns [attachments] with those replaced by upload ids.
-  Future<List<OutgoingAttachment>> _uploadStreamed(
-    DaemonClient client,
-    List<OutgoingAttachment> attachments,
-    List<String> uploadIds,
-    ValueNotifier<double> progress,
-  ) async {
-    int total = 0;
-    for (final OutgoingAttachment attachment in attachments) {
-      if (attachment is StreamedAttachment) total += attachment.size;
-    }
-    int done = 0;
-    final List<OutgoingAttachment> sent = <OutgoingAttachment>[];
-    for (final OutgoingAttachment attachment in attachments) {
-      if (attachment is! StreamedAttachment) {
-        sent.add(attachment);
-        continue;
-      }
-      final String uploadId = await client.beginUpload(attachment.size);
-      uploadIds.add(uploadId);
-      int offset = 0;
-      while (offset < attachment.size) {
-        final Uint8List chunk = await attachment.read(
-          offset,
-          math.min(kMaxUploadChunkBytes, attachment.size - offset),
-        );
-        if (chunk.isEmpty) {
-          throw StateError('${attachment.name} ended before its full size');
-        }
-        offset = await client.appendUpload(uploadId, offset, chunk);
-        done += chunk.length;
-        progress.value = total == 0 ? 1 : done / total;
-      }
-      sent.add(
-        OutgoingAttachment(
-          name: attachment.name,
-          mimeType: attachment.mimeType,
-          uploadId: uploadId,
-        ),
-      );
-    }
-    progress.value = 1;
-    return sent;
   }
 
   Future<List<NativeCommand>> listCommands(String daemonId, String sessionId) =>

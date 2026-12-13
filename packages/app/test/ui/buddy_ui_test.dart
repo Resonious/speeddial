@@ -1,9 +1,13 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/theme.dart';
+import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
 import 'package:speeddial_app/src/ui/shell.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
@@ -344,5 +348,106 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 500));
     expect(tester.hasRunningAnimations, isFalse);
+  });
+
+  testWidgets('attaches files in BuddyChatPane and sends with empty text', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 700);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final AppData data = await _createTestAppData();
+    addTearDown(data.dispose);
+    final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+    await tester.pumpWidget(
+      AppScope(
+        data: data,
+        child: MaterialApp(
+          theme: buildSpeedDialTheme(),
+          home: Scaffold(
+            body: BuddyChatPane(
+              daemonId: 'test',
+              buddyId: buddy.id,
+              attachmentPicker: () async => <({String name, Uint8List bytes})>[
+                (
+                  name: 'spec.md',
+                  bytes: Uint8List.fromList(utf8.encode('# Buddy Spec')),
+                ),
+                (
+                  name: 'drop-me.txt',
+                  bytes: Uint8List.fromList(utf8.encode('temp')),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Pick two files -> both chips appear.
+    await tester.tap(find.byKey(const Key('buddy-attach-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('buddy-attachment-chips')), findsOneWidget);
+    expect(find.text('spec.md'), findsOneWidget);
+    expect(find.text('drop-me.txt'), findsOneWidget);
+
+    // Remove the second chip before sending.
+    await tester.tap(find.byTooltip('Remove').last);
+    await tester.pumpAndSettle();
+    expect(find.text('drop-me.txt'), findsNothing);
+    expect(find.text('spec.md'), findsOneWidget);
+
+    // Send with empty text (file-only message).
+    await tester.tap(find.byKey(const Key('buddy-send-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('buddy-attachment-chips')), findsNothing);
+    expect(find.textContaining('Received spec.md'), findsOneWidget);
+  });
+
+  testWidgets('floating shared file attaches directly to selected Buddy', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final AppData data = await _createTestAppData();
+    addTearDown(data.dispose);
+    final Buddy buddy = data.buddies.buddiesFor('test').first;
+    data.selection.selectBuddy(daemonId: 'test', buddyId: buddy.id);
+
+    await tester.pumpWidget(_wrapShell(data));
+    await tester.pumpAndSettle();
+
+    data.shares.floatFile(
+      OutgoingAttachment(
+        name: 'metrics.csv',
+        mimeType: 'text/csv',
+        data: base64Encode(utf8.encode('k,v\na,1\n')),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Attach to Buddy'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('attach-shared-file')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('buddy-attachment-chips')), findsOneWidget);
+    expect(find.text('metrics.csv'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('buddy-send-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Received metrics.csv'), findsOneWidget);
+    expect(
+      data.shares.stagedFor('test', 'buddy:${buddy.id}'),
+      isEmpty,
+    );
   });
 }

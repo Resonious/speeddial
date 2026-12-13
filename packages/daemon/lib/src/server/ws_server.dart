@@ -376,6 +376,7 @@ class SpeedDialServer {
     });
 
     _buddies
+      ..uploads ??= _engine.uploads
       ..onBuddyCreated = (Buddy buddy) {
         _broadcast('buddy.created', <String, Object?>{'buddy': buddy.toJson()});
       }
@@ -1872,120 +1873,125 @@ class SpeedDialServer {
     return <String, Object?>{};
   }
 
-  Future<Object?> _sessionsSend(Map<String, Object?> params) async {
-    final sessionId = _requiredString(params, 'sessionId');
-    final rawAttachments = params['attachments'];
-    final List<OutgoingAttachment> attachments;
-    if (rawAttachments != null) {
-      if (rawAttachments is! List) {
-        throw DaemonError(
-          _kErrInvalidParams,
-          'Missing or invalid parameter: attachments',
-        );
-      }
-      if (rawAttachments.length > kMaxAttachmentsPerMessage) {
-        throw DaemonError(
-          _kErrInvalidParams,
-          'Too many attachments: ${rawAttachments.length} '
-          '(max $kMaxAttachmentsPerMessage)',
-        );
-      }
-      attachments = <OutgoingAttachment>[];
-      var totalBytes = 0;
-      final Set<String> uploadIds = <String>{};
-      for (final entry in rawAttachments) {
-        if (entry is! Map) {
-          throw DaemonError(
-            _kErrInvalidParams,
-            'Each attachment must be an object with name, mimeType, and '
-            'data or uploadId',
-          );
-        }
-        final map = Map<String, Object?>.from(entry);
-        final name = map['name'];
-        final mimeType = map['mimeType'];
-        final rawData = map['data'];
-        final rawUploadId = map['uploadId'];
-        if (name is! String ||
-            mimeType is! String ||
-            (rawData is String) == (rawUploadId is String) ||
-            (rawData != null && rawData is! String) ||
-            (rawUploadId != null && rawUploadId is! String)) {
-          throw DaemonError(
-            _kErrInvalidParams,
-            'Each attachment must be an object with string name, mimeType, '
-            'and exactly one of data or uploadId',
-          );
-        }
-        final int size;
-        if (rawUploadId is String) {
-          if (!uploadIds.add(rawUploadId)) {
-            throw DaemonError(
-              _kErrInvalidParams,
-              'Upload $rawUploadId is attached more than once',
-            );
-          }
-          size = _engine.uploads.completedSize(rawUploadId);
-        } else {
-          try {
-            size = base64Decode(rawData! as String).length;
-          } on FormatException {
-            throw DaemonError(
-              _kErrInvalidParams,
-              'Attachment "$name" carries malformed base64 data',
-            );
-          }
-          if (size > kMaxAttachmentBytes) {
-            throw DaemonError(
-              _kErrInvalidParams,
-              'Attachment "$name" is $size bytes '
-              '(max $kMaxAttachmentBytes per inline attachment)',
-            );
-          }
-        }
-        // Uploads above the inline cap reach the agent as a file path, so
-        // only inline-sized payloads count toward the per-message total.
-        if (size <= kMaxAttachmentBytes) totalBytes += size;
-        if (totalBytes > kMaxAttachmentTotalBytes) {
-          throw DaemonError(
-            _kErrInvalidParams,
-            'Attachments total $totalBytes bytes '
-            '(max $kMaxAttachmentTotalBytes per message)',
-          );
-        }
-        attachments.add(
-          OutgoingAttachment(
-            name: name,
-            mimeType: mimeType,
-            data: rawData as String?,
-            uploadId: rawUploadId as String?,
-          ),
-        );
-      }
-    } else {
-      attachments = const <OutgoingAttachment>[];
+  List<OutgoingAttachment> _parseOutgoingAttachments(
+    Map<String, Object?> params,
+  ) {
+    final Object? rawAttachments = params['attachments'];
+    if (rawAttachments == null) return const <OutgoingAttachment>[];
+    if (rawAttachments is! List) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: attachments',
+      );
     }
-    // `text` may be empty only when attachments are present; otherwise it
-    // keeps the non-empty required semantics.
-    final rawText = params['text'];
-    final String text;
+    if (rawAttachments.length > kMaxAttachmentsPerMessage) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'Too many attachments: ${rawAttachments.length} '
+        '(max $kMaxAttachmentsPerMessage)',
+      );
+    }
+    final List<OutgoingAttachment> attachments = <OutgoingAttachment>[];
+    int totalBytes = 0;
+    final Set<String> uploadIds = <String>{};
+    for (final Object? entry in rawAttachments) {
+      if (entry is! Map) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'Each attachment must be an object with name, mimeType, and '
+          'data or uploadId',
+        );
+      }
+      final Map<String, Object?> map = Map<String, Object?>.from(entry);
+      final Object? name = map['name'];
+      final Object? mimeType = map['mimeType'];
+      final Object? rawData = map['data'];
+      final Object? rawUploadId = map['uploadId'];
+      if (name is! String ||
+          mimeType is! String ||
+          (rawData is String) == (rawUploadId is String) ||
+          (rawData != null && rawData is! String) ||
+          (rawUploadId != null && rawUploadId is! String)) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'Each attachment must be an object with string name, mimeType, '
+          'and exactly one of data or uploadId',
+        );
+      }
+      final int size;
+      if (rawUploadId is String) {
+        if (!uploadIds.add(rawUploadId)) {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'Upload $rawUploadId is attached more than once',
+          );
+        }
+        size = _engine.uploads.completedSize(rawUploadId);
+      } else {
+        try {
+          size = base64Decode(rawData! as String).length;
+        } on FormatException {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'Attachment "$name" carries malformed base64 data',
+          );
+        }
+        if (size > kMaxAttachmentBytes) {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'Attachment "$name" is $size bytes '
+            '(max $kMaxAttachmentBytes per inline attachment)',
+          );
+        }
+      }
+      // Uploads above the inline cap reach the agent as a file path, so
+      // only inline-sized payloads count toward the per-message total.
+      if (size <= kMaxAttachmentBytes) totalBytes += size;
+      if (totalBytes > kMaxAttachmentTotalBytes) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'Attachments total $totalBytes bytes '
+          '(max $kMaxAttachmentTotalBytes per message)',
+        );
+      }
+      attachments.add(
+        OutgoingAttachment(
+          name: name,
+          mimeType: mimeType,
+          data: rawData as String?,
+          uploadId: rawUploadId as String?,
+        ),
+      );
+    }
+    return attachments;
+  }
+
+  String _parseMessageText(
+    Map<String, Object?> params,
+    List<OutgoingAttachment> attachments,
+  ) {
+    final Object? rawText = params['text'];
     if (rawText is String) {
       if (rawText.isNotEmpty || attachments.isNotEmpty) {
-        text = rawText;
-      } else {
-        throw DaemonError(
-          _kErrInvalidParams,
-          'Missing or invalid parameter: text',
-        );
+        return rawText;
       }
-    } else if (rawText == null && attachments.isNotEmpty) {
-      text = '';
-    } else {
       throw DaemonError(
         _kErrInvalidParams,
         'Missing or invalid parameter: text',
       );
     }
+    if (rawText == null && attachments.isNotEmpty) return '';
+    throw DaemonError(_kErrInvalidParams, 'Missing or invalid parameter: text');
+  }
+
+  Future<Object?> _sessionsSend(Map<String, Object?> params) async {
+    final sessionId = _requiredString(params, 'sessionId');
+    final List<OutgoingAttachment> attachments = _parseOutgoingAttachments(
+      params,
+    );
+    // `text` may be empty only when attachments are present; otherwise it
+    // keeps the non-empty required semantics.
+    final String text = _parseMessageText(params, attachments);
     final Object? queue = params['queue'];
     if (queue != null && queue is! bool) {
       throw DaemonError(
@@ -2306,19 +2312,28 @@ class SpeedDialServer {
     return result.toJson();
   }
 
-  Future<Object?> _fsDownloadChunk(Map<String, Object?> params) async {
-    final String sessionId = _requiredString(params, 'sessionId');
-    final session = _store.getSession(sessionId);
+  String _downloadRootForSession(String sessionId) {
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    if (buddyId != null) {
+      return _buddies.workspaceDirectory(buddyId);
+    }
+    final Session? session = _store.getSession(sessionId);
     if (session == null) {
       throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
     }
+    return session.cwd;
+  }
+
+  Future<Object?> _fsDownloadChunk(Map<String, Object?> params) async {
+    final String sessionId = _requiredString(params, 'sessionId');
+    final String rootPath = _downloadRootForSession(sessionId);
     final Object? offset = params['offset'];
     final Object? revision = params['revision'];
     if (offset is! int || (revision != null && revision is! String)) {
       throw const DaemonError(-32602, 'Invalid download parameters');
     }
     return (await _fs.downloadChunk(
-      rootPath: session.cwd,
+      rootPath: rootPath,
       path: _requiredString(params, 'path'),
       offset: offset,
       revision: revision as String?,
@@ -2326,13 +2341,10 @@ class SpeedDialServer {
   }
 
   Object? _fsDownload(Map<String, Object?> params) {
-    final sessionId = _requiredString(params, 'sessionId');
-    final session = _store.getSession(sessionId);
-    if (session == null) {
-      throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
-    }
+    final String sessionId = _requiredString(params, 'sessionId');
+    final String rootPath = _downloadRootForSession(sessionId);
     return _fs
-        .download(rootPath: session.cwd, path: _requiredString(params, 'path'))
+        .download(rootPath: rootPath, path: _requiredString(params, 'path'))
         .toJson();
   }
 
@@ -2780,22 +2792,10 @@ class SpeedDialServer {
 
   Future<Object?> _buddiesSend(Map<String, Object?> params) async {
     final String buddyId = _requiredString(params, 'buddyId');
-    final String text = params['text'] as String? ?? '';
-    final List<OutgoingAttachment> attachments = <OutgoingAttachment>[];
-    final Object? rawAttachments = params['attachments'];
-    if (rawAttachments is List) {
-      for (final Object? item in rawAttachments) {
-        if (item is! Map) {
-          throw DaemonError(
-            _kErrInvalidParams,
-            'attachments entries must be objects',
-          );
-        }
-        attachments.add(
-          OutgoingAttachment.fromJson(item.cast<String, Object?>()),
-        );
-      }
-    }
+    final List<OutgoingAttachment> attachments = _parseOutgoingAttachments(
+      params,
+    );
+    final String text = _parseMessageText(params, attachments);
     final int seq = await _buddies.sendMessage(
       buddyId,
       text: text,

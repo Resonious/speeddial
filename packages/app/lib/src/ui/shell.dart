@@ -135,10 +135,14 @@ class _FloatingShareState extends State<_FloatingShare> {
         if (file == null && error == null) return const SizedBox.shrink();
         final String? daemonId = data.selection.selectedDaemonId;
         final String? sessionId = data.selection.selectedSessionId;
+        final String? buddyId = data.selection.selectedBuddyId;
+        final String? targetId = sessionId ??
+            (buddyId != null ? 'buddy:$buddyId' : null);
+        final bool isBuddyTarget = sessionId == null && buddyId != null;
         final bool canAttach =
             file != null &&
             daemonId != null &&
-            sessionId != null &&
+            targetId != null &&
             !data.shares.creating;
         // A shrunk window may leave the card partly off screen; pull it back.
         final Offset offset = _clamp(_offset, screen, padding);
@@ -222,13 +226,15 @@ class _FloatingShareState extends State<_FloatingShare> {
                               onPressed: canAttach
                                   ? () => data.shares.attachTo(
                                       daemonId,
-                                      sessionId,
+                                      targetId,
                                     )
                                   : null,
                               icon: const Icon(Icons.add, size: 18),
                               label: Text(
                                 canAttach
-                                    ? 'Attach to session'
+                                    ? (isBuddyTarget
+                                          ? 'Attach to Buddy'
+                                          : 'Attach to session')
                                     : 'Open a session to attach',
                               ),
                             ),

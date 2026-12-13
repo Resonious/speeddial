@@ -24,6 +24,7 @@ import '../engine/event_mapper.dart';
 import '../freehand/freehand_client.dart';
 import '../providers/provider_registry.dart';
 import '../store/daemon_store.dart';
+import '../store/upload_store.dart';
 import 'buddy_prompt.dart';
 import 'buddy_store.dart';
 import 'watcher_runner.dart';
@@ -52,19 +53,32 @@ typedef BuddyMcpServersProvider = List<Map<String, Object?>> Function(
   Buddy buddy,
 );
 
+/// Prepared attachment ready to convert into provider prompt blocks.
+class _PreparedBuddyAttachment {
+  const _PreparedBuddyAttachment({
+    required this.blob,
+    required this.text,
+    this.path,
+  });
+
+  final BuddyAttachmentBlob blob;
+  final String? text;
+  final String? path;
+}
+
 /// Queued user turn waiting for the active Buddy turn to finish.
 class _PendingUserTurn {
   _PendingUserTurn({
     required this.text,
     required this.messageId,
     required this.attachments,
-    required this.attachmentBlobs,
+    required this.preparedAttachments,
   });
 
   final String text;
   final int messageId;
   final List<Attachment> attachments;
-  final List<BuddyAttachmentBlob> attachmentBlobs;
+  final List<_PreparedBuddyAttachment> preparedAttachments;
 }
 
 class _BuddyRuntime {
@@ -117,6 +131,7 @@ class BuddyEngine {
     WatcherScriptExecutor? watcherExecutor,
     BuddyAgentSpawner? agentSpawner,
     Duration watcherPollInterval = const Duration(seconds: 15),
+    this.uploads,
     this.mcpServersForBuddy,
     this.onBuddyCreated,
     this.onBuddyUpdated,
@@ -140,6 +155,7 @@ class BuddyEngine {
   final BuddyAgentSpawner? _agentSpawner;
   final Duration _watcherPollInterval;
 
+  UploadStore? uploads;
   BuddyMcpServersProvider? mcpServersForBuddy;
   void Function(Buddy buddy)? onBuddyCreated;
   void Function(Buddy buddy)? onBuddyUpdated;
@@ -501,21 +517,87 @@ class BuddyEngine {
     }
 
     final List<Attachment> savedAttachments = <Attachment>[];
-    final List<BuddyAttachmentBlob> blobs = <BuddyAttachmentBlob>[];
+    final List<_PreparedBuddyAttachment> preparedAttachments =
+        <_PreparedBuddyAttachment>[];
     for (final OutgoingAttachment outgoing in attachments) {
-      if (outgoing.data == null) {
+      final String attId = _uuid.v4().replaceAll('-', '').substring(0, 16);
+      final String? uploadId = outgoing.uploadId;
+      final Uint8List bytes;
+      if (uploadId != null) {
+        final UploadStore? uploadStore = uploads;
+        if (uploadStore == null) {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'Chunked attachment uploads are not enabled',
+          );
+        }
+        final ({String path, int size}) upload = uploadStore.take(uploadId);
+        if (upload.size > kMaxAttachmentBytes) {
+          final ({Attachment attachment, String path}) savedFile;
+          try {
+            savedFile = runtime.store.saveFileAttachment(
+              id: attId,
+              name: outgoing.name,
+              mimeType: outgoing.mimeType,
+              size: upload.size,
+              stagedPath: upload.path,
+            );
+          } on Object {
+            final File staged = File(upload.path);
+            if (staged.existsSync()) staged.deleteSync();
+            rethrow;
+          }
+          savedAttachments.add(savedFile.attachment);
+          preparedAttachments.add(
+            _PreparedBuddyAttachment(
+              blob: BuddyAttachmentBlob(
+                id: attId,
+                name: outgoing.name,
+                mimeType: outgoing.mimeType,
+                size: upload.size,
+                data: Uint8List(0),
+                path: savedFile.path,
+              ),
+              text: null,
+              path: savedFile.path,
+            ),
+          );
+          continue;
+        }
+        final File staged = File(upload.path);
+        try {
+          bytes = staged.readAsBytesSync();
+        } finally {
+          if (staged.existsSync()) staged.deleteSync();
+        }
+      } else if (outgoing.data != null) {
+        try {
+          bytes = base64Decode(outgoing.data!);
+        } on FormatException {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'Attachment "${outgoing.name}" carries malformed base64 data',
+          );
+        }
+      } else {
         throw DaemonError(
           _kErrInvalidParams,
-          'Buddy attachments must provide inline base64 data',
+          'Attachment "${outgoing.name}" must provide data or uploadId',
         );
       }
-      final Uint8List bytes;
-      try {
-        bytes = base64Decode(outgoing.data!);
-      } on FormatException {
-        throw DaemonError(_kErrInvalidParams, 'Invalid base64 attachment data');
+
+      String? attachmentText;
+      if (isTextMimeType(outgoing.mimeType)) {
+        try {
+          attachmentText = utf8.decode(bytes);
+        } on FormatException {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'Attachment "${outgoing.name}" is not valid UTF-8 text',
+          );
+        }
       }
-      final String attId = _uuid.v4().replaceAll('-', '').substring(0, 16);
+
       final Attachment saved = runtime.store.saveAttachment(
         id: attId,
         name: outgoing.name,
@@ -523,13 +605,16 @@ class BuddyEngine {
         bytes: bytes,
       );
       savedAttachments.add(saved);
-      blobs.add(
-        BuddyAttachmentBlob(
-          id: attId,
-          name: outgoing.name,
-          mimeType: outgoing.mimeType,
-          size: bytes.length,
-          data: bytes,
+      preparedAttachments.add(
+        _PreparedBuddyAttachment(
+          blob: BuddyAttachmentBlob(
+            id: attId,
+            name: outgoing.name,
+            mimeType: outgoing.mimeType,
+            size: bytes.length,
+            data: bytes,
+          ),
+          text: attachmentText,
         ),
       );
     }
@@ -563,7 +648,7 @@ class BuddyEngine {
         text: text,
         messageId: msg.id,
         attachments: savedAttachments,
-        attachmentBlobs: blobs,
+        preparedAttachments: preparedAttachments,
       ),
     );
     unawaited(_drainQueue(buddyId));
@@ -846,6 +931,13 @@ class BuddyEngine {
     if (runtime == null) return null;
     final BuddyAttachmentBlob? blob = runtime.store.getAttachment(attachmentId);
     if (blob == null) return null;
+    if (blob.path != null) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'Attachment "${blob.name}" is ${blob.size} bytes; only '
+        'attachments up to $kMaxAttachmentBytes bytes can be read',
+      );
+    }
     return AttachmentData(
       id: blob.id,
       name: blob.name,
@@ -1135,21 +1227,16 @@ class BuddyEngine {
       }
 
       final List<Map<String, Object?>> promptBlocks = <Map<String, Object?>>[
-        <String, Object?>{'type': 'text', 'text': promptText},
+        if (promptText.isNotEmpty ||
+            userTurn == null ||
+            userTurn.preparedAttachments.isEmpty)
+          <String, Object?>{'type': 'text', 'text': promptText},
         if (userTurn != null)
-          for (final BuddyAttachmentBlob blob in userTurn.attachmentBlobs)
-            if (isImageMimeType(blob.mimeType))
-              <String, Object?>{
-                'type': 'image',
-                'mimeType': blob.mimeType,
-                'data': base64Encode(blob.data),
-              }
-            else
-              <String, Object?>{
-                'type': 'text',
-                'text':
-                    '[Attached file: ${blob.name} (${blob.mimeType}, ${blob.size} bytes)]',
-              },
+          ..._attachmentPromptBlocks(
+            runtime,
+            client,
+            userTurn.preparedAttachments,
+          ),
       ];
 
       turnSub = client.sessionUpdates(providerSessionId).listen((
@@ -1467,6 +1554,72 @@ class BuddyEngine {
       }
       onIdleChanged?.call();
     }
+  }
+
+  /// Converts prepared user attachments into ACP/Codex/Ante prompt blocks
+  /// (mirroring `SessionEngine._promptBlocks`).
+  List<Map<String, Object?>> _attachmentPromptBlocks(
+    _BuddyRuntime runtime,
+    AgentClient client,
+    List<_PreparedBuddyAttachment> attachments,
+  ) {
+    final List<Map<String, Object?>> blocks = <Map<String, Object?>>[];
+    final bool isAcpLike = client is AcpClient || client is FreehandClient;
+    for (final _PreparedBuddyAttachment prepared in attachments) {
+      final BuddyAttachmentBlob blob = prepared.blob;
+      final bool linkInline =
+          isAcpLike &&
+          prepared.text == null &&
+          !isImageMimeType(blob.mimeType) &&
+          (client is FreehandClient ||
+              blob.mimeType.toLowerCase() != 'application/pdf');
+      final String? path =
+          prepared.path ??
+          (linkInline ? runtime.store.writeAttachmentCopy(blob) : null);
+      if (path != null) {
+        blocks.add(<String, Object?>{
+          'type': 'resource_link',
+          'uri': Uri.file(path).toString(),
+          'name': blob.name,
+          'mimeType': blob.mimeType,
+          'size': blob.size,
+        });
+        continue;
+      }
+      final String? attachmentText = prepared.text;
+      if (attachmentText != null) {
+        blocks.add(<String, Object?>{
+          'type': 'resource',
+          'resource': <String, Object?>{
+            'uri':
+                'speeddial-attachment:///${blob.id}/'
+                '${Uri.encodeComponent(blob.name)}',
+            'mimeType': blob.mimeType,
+            'text': attachmentText,
+          },
+        });
+        continue;
+      }
+      if (isImageMimeType(blob.mimeType)) {
+        blocks.add(<String, Object?>{
+          'type': 'image',
+          'mimeType': blob.mimeType,
+          'data': base64Encode(blob.data),
+        });
+        continue;
+      }
+      blocks.add(<String, Object?>{
+        'type': 'resource',
+        'resource': <String, Object?>{
+          'uri':
+              'speeddial-attachment:///${blob.id}/'
+              '${Uri.encodeComponent(blob.name)}',
+          'mimeType': blob.mimeType,
+          'blob': base64Encode(blob.data),
+        },
+      });
+    }
+    return blocks;
   }
 
   /// Checks whether [candidate] (already `trimLeft`ed) could still become the
