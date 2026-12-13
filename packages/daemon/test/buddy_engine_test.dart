@@ -12,12 +12,41 @@ import 'package:speeddial_daemon/src/buddy/buddy_store.dart';
 import 'package:speeddial_daemon/src/buddy/watcher_runner.dart';
 import 'package:speeddial_daemon/src/engine/session_engine.dart';
 import 'package:speeddial_daemon/src/mcp/built_in_mcp_server.dart';
+import 'package:speeddial_daemon/src/mcp/mcp_upstream.dart';
 import 'package:speeddial_daemon/src/providers/provider_registry.dart';
 import 'package:speeddial_daemon/src/server/ws_server.dart';
 import 'package:speeddial_daemon/src/store/daemon_store.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
+
+class _FakeMcpUpstream implements McpUpstreamConnection {
+  _FakeMcpUpstream(this.serverName);
+
+  final String serverName;
+
+  @override
+  Future<List<Map<String, Object?>>> listTools() async => <Map<String, Object?>>[
+    <String, Object?>{
+      'name': 'open_tab',
+      'description': 'Open a browser tab',
+      'inputSchema': <String, Object?>{'type': 'object'},
+    },
+  ];
+
+  @override
+  Future<Map<String, Object?>> callTool(
+    String name,
+    Map<String, Object?> arguments,
+  ) async => <String, Object?>{
+    'content': <Object?>[
+      <String, Object?>{'type': 'text', 'text': '$serverName:$name'},
+    ],
+  };
+
+  @override
+  Future<void> close() async {}
+}
 
 class _ScriptedTurn {
   _ScriptedTurn({
@@ -1112,5 +1141,268 @@ void main() {
         store.dispose();
       }
     });
+
+    test('scopes MCP servers to Buddies and reloads warm Buddy sessions on change', () async {
+      final Directory tmp = Directory.systemTemp.createTempSync(
+        'speeddial-buddy-mcp-',
+      );
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final Directory projectDir = Directory('${tmp.path}/backoffice')
+        ..createSync(recursive: true);
+
+      final DaemonStore store = DaemonStore('${tmp.path}/speeddial.db');
+      final ProviderRegistry providers = ProviderRegistry(
+        modelsProbe: (_) async => const <String>[],
+        catalogProbe: (_) async => const <String>[],
+      );
+      final SessionEngine sessionEngine = SessionEngine(
+        store: store,
+        providers: providers,
+      );
+      int spawnCount = 0;
+      final List<List<Map<String, Object?>>> capturedMcpConfigs =
+          <List<Map<String, Object?>>>[];
+      final List<_ScriptedTurn> turns = <_ScriptedTurn>[
+        _ScriptedTurn(reply: 'First reply'),
+        _ScriptedTurn(reply: 'Reloaded reply'),
+      ];
+      final BuddyEngine buddyEngine = BuddyEngine(
+        store: store,
+        providers: providers,
+        watcherPollInterval: const Duration(hours: 1),
+        agentSpawner: ({
+          required ProviderSpec spec,
+          required String cwd,
+          required Map<String, String>? environment,
+          required String? systemPromptAppend,
+          required AgentPermissionHandler requestPermission,
+          required AgentQuestionHandler requestQuestions,
+          required AcpReadTextFileHandler readTextFile,
+          required AcpWriteTextFileHandler writeTextFile,
+        }) {
+          spawnCount++;
+          return _RecordingMcpBuddyAgentClient(
+            scriptedTurns: turns,
+            capturedMcpConfigs: capturedMcpConfigs,
+          );
+        },
+      );
+      await buddyEngine.restore();
+
+      final SpeedDialServer server = await SpeedDialServer.bind(
+        host: '127.0.0.1',
+        port: 0,
+        engine: sessionEngine,
+        store: store,
+        providers: providers,
+        buddies: buddyEngine,
+        mcpConnector: (
+          StoredMcpServer stored,
+          String cwd,
+        ) async => _FakeMcpUpstream(stored.profile.name),
+      );
+
+      final WebSocket ws = await WebSocket.connect(
+        'ws://127.0.0.1:${server.port}/ws',
+      );
+      final RpcPeer peer = RpcPeer(
+        send: (Object? msg) => ws.add(jsonEncode(msg)),
+        incoming: ws.cast<String>().map<Object?>(jsonDecode),
+      );
+
+      try {
+        final Project project = Project.fromJson(
+          ((await peer.call('projects.add', <String, Object?>{
+                    'path': projectDir.path,
+                    'name': 'backoffice',
+                  }))!
+                  as Map<String, Object?>)['project']!
+              as Map<String, Object?>,
+        );
+        final Buddy buddy = Buddy.fromJson(
+          ((await peer.call('buddies.create', <String, Object?>{
+                    'name': 'Ops Buddy',
+                    'providerId': 'omp',
+                  }))!
+                  as Map<String, Object?>)['buddy']!
+              as Map<String, Object?>,
+        );
+
+        // Create Firefox MCP scoped ONLY to backoffice project.
+        final McpServerProfile firefox = McpServerProfile.fromJson(
+          ((await peer.call('mcp.create', <String, Object?>{
+                    'name': 'Firefox',
+                    'transport': 'stdio',
+                    'enabled': true,
+                    'projectIds': <String>[project.id],
+                    'command': 'npx',
+                    'args': <String>['@mozilla/firefox-devtools-mcp'],
+                  }))!
+                  as Map<String, Object?>)['server']!
+              as Map<String, Object?>,
+        );
+        expect(firefox.projectIds, <String>[project.id]);
+        expect(firefox.buddyIds, isEmpty);
+
+        // Start Buddy's warm session.
+        await peer.call('buddies.send', <String, Object?>{
+          'buddyId': buddy.id,
+          'text': 'Hello',
+        });
+        await _waitUntil(() => !buddyEngine.isBusy && spawnCount == 1);
+        expect(capturedMcpConfigs, hasLength(1));
+
+        // Connect as Buddy's BuiltInMcpServer over loopback WS.
+        final Map<String, Object?> mcpDesc = capturedMcpConfigs.single.single;
+        final Map<String, String> mcpEnv = <String, String>{
+          for (final Map<Object?, Object?> entry
+              in (mcpDesc['env']! as List<Object?>).cast<Map<Object?, Object?>>())
+            entry['name']! as String: entry['value']! as String,
+        };
+        final WebSocket mcpWs = await WebSocket.connect(
+          mcpEnv[kMcpDaemonUrlEnv]!,
+        );
+        final RpcPeer mcpPeer = RpcPeer(
+          send: (Object? msg) => mcpWs.add(jsonEncode(msg)),
+          incoming: mcpWs.cast<String>().map<Object?>(jsonDecode),
+        );
+        try {
+          await mcpPeer.call('internal.mcpAuthenticate', <String, Object?>{
+            'secret': mcpEnv[kMcpSecretEnv],
+            'sessionId': mcpEnv[kMcpSessionIdEnv],
+          });
+
+          // Before granting Buddy access: Firefox is NOT visible to Buddy.
+          final Map<String, Object?> beforeList = (await mcpPeer.call(
+            'internal.mcpListTools',
+            const <String, Object?>{},
+          ))! as Map<String, Object?>;
+          expect(beforeList['tools'], isEmpty);
+
+          // Grant Firefox to Buddy alongside backoffice -> warm Buddy rotates!
+          final McpServerProfile updated = McpServerProfile.fromJson(
+            ((await peer.call('mcp.update', <String, Object?>{
+                      'id': firefox.id,
+                      'name': firefox.name,
+                      'transport': 'stdio',
+                      'enabled': true,
+                      'projectIds': <String>[project.id],
+                      'buddyIds': <String>[buddy.id],
+                      'command': 'npx',
+                      'args': <String>['@mozilla/firefox-devtools-mcp'],
+                    }))!
+                    as Map<String, Object?>)['server']!
+                as Map<String, Object?>,
+          );
+          expect(updated.buddyIds, <String>[buddy.id]);
+
+          // Buddy's MCP proxy now lists and calls Firefox__open_tab.
+          final Map<String, Object?> afterList = (await mcpPeer.call(
+            'internal.mcpListTools',
+            const <String, Object?>{},
+          ))! as Map<String, Object?>;
+          final List<Map<String, Object?>> tools = (afterList['tools']! as List)
+              .cast<Map<String, Object?>>();
+          expect(
+            tools.map((Map<String, Object?> t) => t['name']),
+            contains('Firefox__open_tab'),
+          );
+
+          final Map<String, Object?> callRes = (await mcpPeer.call(
+            'internal.mcpCallTool',
+            <String, Object?>{
+              'name': 'Firefox__open_tab',
+              'arguments': const <String, Object?>{},
+            },
+          ))! as Map<String, Object?>;
+          expect(callRes.toString(), contains('Firefox:open_tab'));
+
+          // Next turn must spawn a fresh Buddy session (not reuse the stale one).
+          await peer.call('buddies.send', <String, Object?>{
+            'buddyId': buddy.id,
+            'text': 'Check browser now',
+          });
+          await _waitUntil(() => !buddyEngine.isBusy && spawnCount == 2);
+          expect(spawnCount, equals(2));
+
+          // Buddy-only server must NOT leak into regular projects.
+          final McpServerProfile buddyOnly = McpServerProfile.fromJson(
+            ((await peer.call('mcp.create', <String, Object?>{
+                      'name': 'BuddySecret',
+                      'transport': 'stdio',
+                      'enabled': true,
+                      'projectIds': const <String>[],
+                      'buddyIds': <String>[buddy.id],
+                      'command': 'echo',
+                    }))!
+                    as Map<String, Object?>)['server']!
+                as Map<String, Object?>,
+          );
+          expect(
+            store
+                .listEnabledMcpServersFor(project.id)
+                .map((s) => s.profile.id),
+            isNot(contains(buddyOnly.id)),
+          );
+          expect(
+            store
+                .listEnabledMcpServersForBuddy(buddy.id)
+                .map((s) => s.profile.id),
+            containsAll(<String>[firefox.id, buddyOnly.id]),
+          );
+
+          // Deleting the Buddy removes it from Firefox and deletes BuddySecret.
+          await peer.call('buddies.delete', <String, Object?>{
+            'buddyId': buddy.id,
+          });
+          expect(store.getMcpServer(buddyOnly.id), isNull);
+          expect(store.getMcpServer(firefox.id)?.buddyIds, isEmpty);
+          expect(store.getMcpServer(firefox.id)?.projectIds, <String>[
+            project.id,
+          ]);
+        } finally {
+          mcpPeer.close();
+          await mcpWs.close();
+        }
+      } finally {
+        peer.close();
+        await ws.close();
+        await server.close();
+        await buddyEngine.dispose();
+        await sessionEngine.dispose();
+        store.dispose();
+      }
+    });
   });
+}
+
+class _RecordingMcpBuddyAgentClient extends _FakeBuddyAgentClient {
+  _RecordingMcpBuddyAgentClient({
+    required super.scriptedTurns,
+    required this.capturedMcpConfigs,
+  }) : super(recordedPrompts: <String>[]);
+
+  final List<List<Map<String, Object?>>> capturedMcpConfigs;
+
+  @override
+  Future<({String sessionId, List<AcpConfigOption> configOptions})> newSession({
+    required String cwd,
+    List<Map<String, Object?>> mcpServers = const <Map<String, Object?>>[],
+    String? model,
+    String? provider,
+    SessionSandboxMode? sandboxMode,
+    bool yolo = false,
+    bool shortPrompt = false,
+  }) {
+    capturedMcpConfigs.add(mcpServers);
+    return super.newSession(
+      cwd: cwd,
+      mcpServers: mcpServers,
+      model: model,
+      provider: provider,
+      sandboxMode: sandboxMode,
+      yolo: yolo,
+      shortPrompt: shortPrompt,
+    );
+  }
 }

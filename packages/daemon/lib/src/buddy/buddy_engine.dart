@@ -107,6 +107,7 @@ class _BuddyRuntime {
 
   bool running = false;
   bool cancelling = false;
+  bool mcpReloadPending = false;
   String? activeTurnId;
   BuddyTurnSource? activeTurnSource;
   bool activeTurnSpoke = false;
@@ -157,6 +158,7 @@ class BuddyEngine {
 
   UploadStore? uploads;
   BuddyMcpServersProvider? mcpServersForBuddy;
+  Future<void> Function()? prepareMcpAuth;
   void Function(Buddy buddy)? onBuddyCreated;
   void Function(Buddy buddy)? onBuddyUpdated;
   void Function(String buddyId)? onBuddyRemoved;
@@ -947,6 +949,24 @@ class BuddyEngine {
     );
   }
 
+  /// Rotates live Buddy sessions after an MCP server or OAuth change so the
+  /// next turn discovers the updated tools immediately instead of waiting for
+  /// the 30-minute idle timeout. Idle Buddies disconnect right away; running
+  /// Buddies rotate before their next turn.
+  Future<void> reloadMcpServers({String? buddyId}) async {
+    final Iterable<_BuddyRuntime> targets = buddyId != null
+        ? <_BuddyRuntime>[if (_runtimes[buddyId] case final _BuddyRuntime r) r]
+        : _runtimes.values.toList();
+    for (final _BuddyRuntime runtime in targets) {
+      if (runtime.running) {
+        runtime.mcpReloadPending = true;
+      } else if (runtime.client != null) {
+        runtime.mcpReloadPending = false;
+        await _disposeLiveClient(runtime);
+      }
+    }
+  }
+
   /// Disposes all live agent processes, timers, and per-Buddy SQLite handles.
   Future<void> dispose() async {
     if (_disposed) return;
@@ -1641,7 +1661,8 @@ class BuddyEngine {
   ) {
     if (runtime.client == null ||
         runtime.client!.isClosed ||
-        runtime.providerSessionId == null) {
+        runtime.providerSessionId == null ||
+        runtime.mcpReloadPending) {
       return true;
     }
     if (runtime.sessionConfigFingerprint != _configFingerprint(config)) {
@@ -1775,9 +1796,15 @@ class BuddyEngine {
         );
 
     try {
-      await client.initialized;
+      final InitializeResult info = await client.initialized;
       final List<Map<String, Object?>> mcpServers =
-          mcpServersForBuddy?.call(decorated) ?? const <Map<String, Object?>>[];
+          info.agentCapabilities['mcpServers'] == false
+          ? const <Map<String, Object?>>[]
+          : (mcpServersForBuddy?.call(decorated) ??
+                const <Map<String, Object?>>[]);
+      if (mcpServers.isNotEmpty) {
+        await prepareMcpAuth?.call();
+      }
       final ({String sessionId, List<AcpConfigOption> configOptions}) created =
           await client.newSession(
             cwd: runtime.store.workspaceDir,
@@ -1832,6 +1859,7 @@ class BuddyEngine {
       runtime.sessionContextTokens = 0;
       runtime.sessionContextLimit = null;
       runtime.nativeSystemPromptUsed = useNativeSystemPrompt;
+      runtime.mcpReloadPending = false;
 
       if (!probeOnly) {
         runtime.status = runtime.activeTurnSource == BuddyTurnSource.user

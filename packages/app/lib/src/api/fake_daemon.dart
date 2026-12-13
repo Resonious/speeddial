@@ -809,6 +809,7 @@ class FakeDaemonClient implements DaemonClient {
     required bool enabled,
     String? projectId,
     List<String>? projectIds,
+    List<String>? buddyIds,
     String? command,
     List<String> args = const <String>[],
     String? url,
@@ -817,8 +818,14 @@ class FakeDaemonClient implements DaemonClient {
     String? oauthClientId,
     String? oauthClientSecret,
   }) async {
+    _ensureSeeded();
     for (final id in projectIds ?? [?projectId]) {
       _project(id);
+    }
+    for (final String buddyId in buddyIds ?? const <String>[]) {
+      if (!_buddies.containsKey(buddyId)) {
+        throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+      }
     }
     final DateTime now = DateTime.now().toUtc();
     final String id = 'mcp-${_mcpServerCounter++}';
@@ -827,6 +834,7 @@ class FakeDaemonClient implements DaemonClient {
       id: id,
       projectId: projectId,
       projectIds: projectIds,
+      buddyIds: buddyIds?.toSet().toList() ?? const <String>[],
       name: name,
       transport: transport,
       enabled: enabled,
@@ -853,6 +861,7 @@ class FakeDaemonClient implements DaemonClient {
     required bool enabled,
     required String? projectId,
     List<String>? projectIds,
+    List<String>? buddyIds,
     String? command,
     List<String> args = const <String>[],
     String? url,
@@ -862,12 +871,18 @@ class FakeDaemonClient implements DaemonClient {
     String? oauthClientId,
     String? oauthClientSecret,
   }) async {
+    _ensureSeeded();
     final McpServerProfile? current = _mcpServers[id];
     if (current == null) {
       throw DaemonError(kErrNotFound, 'Unknown MCP server: $id');
     }
     for (final id in projectIds ?? [?projectId]) {
       _project(id);
+    }
+    for (final String buddyId in buddyIds ?? const <String>[]) {
+      if (!_buddies.containsKey(buddyId)) {
+        throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+      }
     }
     final Map<String, String> stored = _mcpSecrets.putIfAbsent(
       id,
@@ -884,6 +899,7 @@ class FakeDaemonClient implements DaemonClient {
     final McpServerProfile profile = McpServerProfile(
       projectId: projectId,
       projectIds: projectIds,
+      buddyIds: buddyIds != null ? buddyIds.toSet().toList() : current.buddyIds,
       id: id,
       name: name,
       transport: transport,

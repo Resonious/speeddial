@@ -33,7 +33,7 @@ void main() {
     await tester.enterText(find.byKey(const Key('mcp-name')), 'Filesystem');
     await tester.tap(find.byKey(const Key('mcp-scope')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Selected projects').last);
+    await tester.tap(find.text('Selected projects & Buddies').last);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('mcp-project-proj-demo')));
     await tester.pumpAndSettle();
@@ -108,11 +108,14 @@ void main() {
       await tester.ensureVisible(find.byKey(const Key('mcp-scope')));
       await tester.tap(find.byKey(const Key('mcp-scope')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Selected projects').last);
+      await tester.tap(find.text('Selected projects & Buddies').last);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('mcp-save')));
       await tester.pumpAndSettle();
-      expect(find.text('Select at least one project'), findsOneWidget);
+      expect(
+        find.text('Select at least one project or Buddy'),
+        findsOneWidget,
+      );
       await tester.ensureVisible(
         find.byKey(const Key('mcp-project-proj-demo')),
       );
@@ -324,6 +327,49 @@ void main() {
     expect(callback.successResponded, isTrue);
     expect(callback.closed, isTrue);
     expect(find.text('OAuth: Authorized'), findsOneWidget);
+  });
+
+  testWidgets('scopes an MCP server to a Buddy alongside a project', (
+    WidgetTester tester,
+  ) async {
+    final FakeDaemonClient client = FakeDaemonClient();
+    final Buddy buddy = (await client.listBuddies()).first;
+    final AppData data = AppData()..registerClient('daemon', client);
+    addTearDown(data.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AppScope(
+          data: data,
+          child: const McpSettingsPage(
+            daemonId: 'daemon',
+            daemonName: 'Test daemon',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('mcp-add-server')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('mcp-name')), 'Firefox');
+    await tester.tap(find.byKey(const Key('mcp-scope')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Selected projects & Buddies').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mcp-project-proj-demo')));
+    await tester.tap(find.byKey(Key('mcp-buddy-${buddy.id}')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('mcp-endpoint')), 'npx');
+    await tester.tap(find.byKey(const Key('mcp-save')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Available to: Demo Project, ${buddy.name}'),
+      findsOneWidget,
+    );
+    final McpServerProfile saved = (await client.listMcpServers()).single;
+    expect(saved.projectIds, const <String>['proj-demo']);
+    expect(saved.buddyIds, <String>[buddy.id]);
   });
 }
 

@@ -446,6 +446,11 @@ class DaemonStore {
         rethrow;
       }
     }
+    if (!mcpServerColumns.contains('buddy_ids')) {
+      _db.execute(
+        "ALTER TABLE mcp_servers ADD COLUMN buddy_ids TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
     _db.execute('''
       CREATE TABLE IF NOT EXISTS mcp_secrets (
         server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
@@ -867,7 +872,7 @@ class DaemonStore {
 
   List<McpServerProfile> listMcpServers() {
     final rows = _db.select(
-      'SELECT id, project_id, project_ids, name, transport, enabled, command, args, url, '
+      'SELECT id, project_id, project_ids, buddy_ids, name, transport, enabled, command, args, url, '
       'auth_type, created_at, updated_at FROM mcp_servers '
       'ORDER BY created_at DESC, rowid DESC',
     );
@@ -878,13 +883,36 @@ class DaemonStore {
 
   List<StoredMcpServer> listEnabledMcpServersFor(String projectId) {
     final rows = _db.select(
-      'SELECT id, project_id, project_ids, name, transport, enabled, command, args, url, '
+      'SELECT id, project_id, project_ids, buddy_ids, name, transport, enabled, command, args, url, '
       'auth_type, created_at, updated_at FROM mcp_servers '
-      'WHERE enabled = 1 AND (json_array_length(project_ids) = 0 OR EXISTS '
-      '(SELECT 1 FROM json_each(project_ids) WHERE value = ?)) '
+      'WHERE enabled = 1 AND ('
+      '(json_array_length(project_ids) = 0 AND json_array_length(buddy_ids) = 0) '
+      'OR EXISTS (SELECT 1 FROM json_each(project_ids) WHERE value = ?)'
+      ') '
       'ORDER BY name COLLATE NOCASE, id',
       <Object?>[projectId],
     );
+    return _hydrateStoredMcpServers(rows);
+  }
+
+  /// Returns all enabled MCP servers available to [buddyId]: daemon-wide
+  /// servers (no explicit project or Buddy scope) plus any servers whose
+  /// `buddy_ids` includes [buddyId].
+  List<StoredMcpServer> listEnabledMcpServersForBuddy(String buddyId) {
+    final rows = _db.select(
+      'SELECT id, project_id, project_ids, buddy_ids, name, transport, enabled, command, args, url, '
+      'auth_type, created_at, updated_at FROM mcp_servers '
+      'WHERE enabled = 1 AND ('
+      '(json_array_length(project_ids) = 0 AND json_array_length(buddy_ids) = 0) '
+      'OR EXISTS (SELECT 1 FROM json_each(buddy_ids) WHERE value = ?)'
+      ') '
+      'ORDER BY name COLLATE NOCASE, id',
+      <Object?>[buddyId],
+    );
+    return _hydrateStoredMcpServers(rows);
+  }
+
+  List<StoredMcpServer> _hydrateStoredMcpServers(ResultSet rows) {
     final List<StoredMcpServer> servers = <StoredMcpServer>[];
     for (final Row row in rows) {
       final McpServerProfile profile = _mcpProfileFromRow(row);
@@ -904,7 +932,7 @@ class DaemonStore {
 
   McpServerProfile? getMcpServer(String id) {
     final rows = _db.select(
-      'SELECT id, project_id, project_ids, name, transport, enabled, command, args, url, '
+      'SELECT id, project_id, project_ids, buddy_ids, name, transport, enabled, command, args, url, '
       'auth_type, created_at, updated_at FROM mcp_servers WHERE id = ?',
       <Object?>[id],
     );
@@ -916,13 +944,14 @@ class DaemonStore {
     try {
       _db.execute(
         'INSERT INTO mcp_servers '
-        '(id, project_id, project_ids, name, transport, enabled, command, args, url, '
+        '(id, project_id, project_ids, buddy_ids, name, transport, enabled, command, args, url, '
         'auth_type, created_at, updated_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         <Object?>[
           profile.id,
           profile.projectId,
           jsonEncode(profile.projectIds),
+          jsonEncode(profile.buddyIds),
           profile.name,
           profile.transport.wire,
           profile.enabled ? 1 : 0,
@@ -959,12 +988,13 @@ class DaemonStore {
     _db.execute('BEGIN');
     try {
       _db.execute(
-        'UPDATE mcp_servers SET project_id = ?, project_ids = ?, name = ?, transport = ?, enabled = ?, '
+        'UPDATE mcp_servers SET project_id = ?, project_ids = ?, buddy_ids = ?, name = ?, transport = ?, enabled = ?, '
         'command = ?, args = ?, url = ?, auth_type = ?, updated_at = ? '
         'WHERE id = ?',
         <Object?>[
           profile.projectId,
           jsonEncode(profile.projectIds),
+          jsonEncode(profile.buddyIds),
           profile.name,
           profile.transport.wire,
           profile.enabled ? 1 : 0,
@@ -1019,6 +1049,7 @@ class DaemonStore {
     return McpServerProfile(
       id: id,
       projectIds: _models(row['project_ids'] as String?),
+      buddyIds: _models(row['buddy_ids'] as String?),
       name: row['name'] as String,
       transport: McpTransport.parse(row['transport'] as String),
       enabled: (row['enabled'] as int) != 0,
@@ -1280,12 +1311,12 @@ class DaemonStore {
       final List<String> remaining = profile.projectIds
           .where((value) => value != id)
           .toList();
-      if (remaining.isEmpty) {
+      if (remaining.isEmpty && profile.buddyIds.isEmpty) {
         deleteMcpServer(profile.id);
       } else {
         _db.execute(
           'UPDATE mcp_servers SET project_id = ?, project_ids = ? WHERE id = ?',
-          [remaining.first, jsonEncode(remaining), profile.id],
+          [remaining.firstOrNull, jsonEncode(remaining), profile.id],
         );
       }
     }
@@ -2430,6 +2461,20 @@ class DaemonStore {
   }
 
   bool deleteBuddyConfig(String id) {
+    for (final McpServerProfile profile in listMcpServers()) {
+      if (!profile.buddyIds.contains(id)) continue;
+      final List<String> remaining = profile.buddyIds
+          .where((String value) => value != id)
+          .toList();
+      if (remaining.isEmpty && profile.projectIds.isEmpty) {
+        deleteMcpServer(profile.id);
+      } else {
+        _db.execute(
+          'UPDATE mcp_servers SET buddy_ids = ? WHERE id = ?',
+          <Object?>[jsonEncode(remaining), profile.id],
+        );
+      }
+    }
     _db.execute('DELETE FROM buddies WHERE id = ?', <Object?>[id]);
     return _db.updatedRows > 0;
   }

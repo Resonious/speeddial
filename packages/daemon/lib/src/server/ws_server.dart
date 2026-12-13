@@ -507,11 +507,16 @@ class SpeedDialServer {
     }
     _oauth = McpOAuthService(
       store: _store,
-      onChanged: (String serverId) => _reloadMcpScopes(
-        _store.getMcpServer(serverId)?.projectIds ?? const [],
-      ),
+      onChanged: (String serverId) {
+        final McpServerProfile? server = _store.getMcpServer(serverId);
+        return _reloadMcpScopes(
+          projectIds: server?.projectIds ?? const <String>[],
+          buddyIds: server?.buddyIds ?? const <String>[],
+        );
+      },
     );
     _engine.configureMcpAuth(prepare: _oauth!.refreshEnabled);
+    _buddies.prepareMcpAuth = _oauth!.refreshEnabled;
     _httpServer!.listen(_handleRequest);
   }
 
@@ -801,10 +806,13 @@ class SpeedDialServer {
     if (previous != null) unawaited(previous.close());
     client.authenticated = false;
     client.mcpSessionId = sessionId;
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
     client.mcpProxy = LiveMcpProxy(
-      servers: () => _store.listEnabledMcpServersFor(credential.projectId),
+      servers: () => buddyId != null
+          ? _store.listEnabledMcpServersForBuddy(buddyId)
+          : _store.listEnabledMcpServersFor(credential.projectId),
       cwd: credential.cwd,
-      currentCwd: () => sessionId.startsWith(kBuddyMcpSessionPrefix)
+      currentCwd: () => buddyId != null
           ? credential.cwd
           : (_store.getSession(sessionId)?.cwd ?? credential.cwd),
       connector: _mcpConnector,
@@ -1381,13 +1389,17 @@ class SpeedDialServer {
       params,
       id: _uuid.v4(),
       projectIds: _mcpProjectIdsFromParams(params),
+      buddyIds: _mcpBuddyIdsFromParams(params),
       createdAt: now,
       updatedAt: now,
     );
     _validateMcpOAuthParams(profile, params);
     _store.insertMcpServer(profile, _mcpSecretsParam(params));
     _configureMcpOAuth(profile, params, reset: true);
-    await _reloadMcpScopes(profile.projectIds);
+    await _reloadMcpScopes(
+      projectIds: profile.projectIds,
+      buddyIds: profile.buddyIds,
+    );
     return <String, Object?>{
       'server': _store.getMcpServer(profile.id)!.toJson(),
     };
@@ -1410,10 +1422,14 @@ class SpeedDialServer {
                 !params.containsKey('projectId'))
         ? existing.projectIds
         : _mcpProjectIdsFromParams(params);
+    final List<String> buddyIds = params.containsKey('buddyIds')
+        ? _mcpBuddyIdsFromParams(params)
+        : existing.buddyIds;
     final McpServerProfile profile = _mcpProfileFromParams(
       params,
       id: id,
       projectIds: projectIds,
+      buddyIds: buddyIds,
       createdAt: existing.createdAt,
       updatedAt: DateTime.now().toUtc(),
     );
@@ -1443,28 +1459,47 @@ class SpeedDialServer {
     );
     _configureMcpOAuth(profile, params, reset: resetOAuth);
     await _reloadMcpServersAfterScopeChange(
-      existing.projectIds,
-      profile.projectIds,
+      previousProjects: existing.projectIds,
+      currentProjects: profile.projectIds,
+      previousBuddies: existing.buddyIds,
+      currentBuddies: profile.buddyIds,
     );
     return <String, Object?>{'server': _store.getMcpServer(id)!.toJson()};
   }
 
-  Future<void> _reloadMcpScopes(List<String> projectIds) async {
-    if (projectIds.isEmpty) {
+  Future<void> _reloadMcpScopes({
+    List<String> projectIds = const <String>[],
+    List<String> buddyIds = const <String>[],
+  }) async {
+    if (projectIds.isEmpty && buddyIds.isEmpty) {
       await _engine.reloadMcpServers();
-    } else {
-      for (final String projectId in projectIds.toSet()) {
-        await _engine.reloadMcpServers(projectId: projectId);
-      }
+      await _buddies.reloadMcpServers();
+      return;
+    }
+    for (final String projectId in projectIds.toSet()) {
+      await _engine.reloadMcpServers(projectId: projectId);
+    }
+    for (final String buddyId in buddyIds.toSet()) {
+      await _buddies.reloadMcpServers(buddyId: buddyId);
     }
   }
 
-  Future<void> _reloadMcpServersAfterScopeChange(
-    List<String> previous,
-    List<String> current,
-  ) => _reloadMcpScopes(
-    previous.isEmpty || current.isEmpty ? const [] : [...previous, ...current],
-  );
+  Future<void> _reloadMcpServersAfterScopeChange({
+    required List<String> previousProjects,
+    required List<String> currentProjects,
+    required List<String> previousBuddies,
+    required List<String> currentBuddies,
+  }) {
+    final bool wasGlobal = previousProjects.isEmpty && previousBuddies.isEmpty;
+    final bool isGlobal = currentProjects.isEmpty && currentBuddies.isEmpty;
+    if (wasGlobal || isGlobal) {
+      return _reloadMcpScopes();
+    }
+    return _reloadMcpScopes(
+      projectIds: <String>[...previousProjects, ...currentProjects],
+      buddyIds: <String>[...previousBuddies, ...currentBuddies],
+    );
+  }
 
   Future<Object?> _mcpDelete(Map<String, Object?> params) async {
     final String id = _requiredString(params, 'id');
@@ -1472,7 +1507,10 @@ class SpeedDialServer {
     if (existing == null || !_store.deleteMcpServer(id)) {
       throw DaemonError(kErrNotFound, 'Unknown MCP server: $id');
     }
-    await _reloadMcpScopes(existing.projectIds);
+    await _reloadMcpScopes(
+      projectIds: existing.projectIds,
+      buddyIds: existing.buddyIds,
+    );
     return const <String, Object?>{'ok': true};
   }
 
@@ -1627,6 +1665,7 @@ class SpeedDialServer {
     Map<String, Object?> params, {
     required String id,
     required List<String> projectIds,
+    required List<String> buddyIds,
     required DateTime createdAt,
     required DateTime updatedAt,
   }) {
@@ -1689,6 +1728,7 @@ class SpeedDialServer {
     }
     return McpServerProfile(
       projectIds: projectIds,
+      buddyIds: buddyIds,
       id: id,
       name: name,
       transport: transport,
@@ -1724,6 +1764,24 @@ class SpeedDialServer {
     for (final String id in ids) {
       if (_store.getProject(id) == null) {
         throw DaemonError(kErrNotFound, 'Unknown project: $id');
+      }
+    }
+    return ids;
+  }
+
+  List<String> _mcpBuddyIdsFromParams(Map<String, Object?> params) {
+    if (!params.containsKey('buddyIds')) return const <String>[];
+    final Object? raw = params['buddyIds'];
+    if (raw is! List || raw.any((Object? id) => id is! String || id.isEmpty)) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'buddyIds must be an array of Buddy IDs',
+      );
+    }
+    final List<String> ids = raw.cast<String>().toSet().toList();
+    for (final String id in ids) {
+      if (_store.getBuddyConfig(id) == null) {
+        throw DaemonError(kErrNotFound, 'Unknown buddy: $id');
       }
     }
     return ids;

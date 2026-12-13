@@ -53,6 +53,9 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
     try {
       final scope = AppScope.of(context);
       await scope.projects.refresh(widget.daemonId);
+      await scope.buddies
+          .refresh(widget.daemonId)
+          .catchError((Object _) {});
       await scope.mcp.refresh(widget.daemonId);
     } on Object catch (error) {
       if (!silent && mounted) _showError(error);
@@ -64,12 +67,14 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
   }
 
   Future<void> _openEditor([McpServerProfile? existing]) async {
+    final AppData scope = AppScope.of(context);
     await showDialog<void>(
       context: context,
       builder: (BuildContext dialogContext) => _McpServerDialog(
         daemonId: widget.daemonId,
-        store: AppScope.of(context).mcp,
-        projects: AppScope.of(context).projects.projectsFor(widget.daemonId),
+        store: scope.mcp,
+        projects: scope.projects.projectsFor(widget.daemonId),
+        buddies: scope.buddies.buddiesFor(widget.daemonId),
         existing: existing,
       ),
     );
@@ -85,6 +90,7 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
         enabled: enabled,
         projectId: profile.projectId,
         projectIds: profile.projectIds,
+        buddyIds: profile.buddyIds,
         command: profile.command,
         args: profile.args,
         url: profile.url,
@@ -209,7 +215,8 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final McpStore store = AppScope.of(context).mcp;
+    final AppData scope = AppScope.of(context);
+    final McpStore store = scope.mcp;
     return Scaffold(
       appBar: AppBar(title: Text('${widget.daemonName} MCP servers')),
       floatingActionButton: FloatingActionButton.extended(
@@ -219,12 +226,21 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
         label: const Text('Add MCP server'),
       ),
       body: ListenableBuilder(
-        listenable: store,
+        listenable: Listenable.merge(<Listenable>[
+          store,
+          scope.projects,
+          scope.buddies,
+        ]),
         builder: (BuildContext context, Widget? child) {
-          final List<Project> projects = AppScope.of(context).projects
-              .projectsFor(widget.daemonId);
+          final List<Project> projects = scope.projects.projectsFor(
+            widget.daemonId,
+          );
           final Map<String, String> projectNames = <String, String>{
             for (final Project project in projects) project.id: project.name,
+          };
+          final List<Buddy> buddies = scope.buddies.buddiesFor(widget.daemonId);
+          final Map<String, String> buddyNames = <String, String>{
+            for (final Buddy buddy in buddies) buddy.id: buddy.name,
           };
           final List<McpServerProfile> servers = store.serversFor(
             widget.daemonId,
@@ -266,9 +282,11 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
                         ) ...<Widget>[
                           _McpServerTile(
                             profile: servers[index],
-                            scopeLabel: servers[index].projectIds.isEmpty
-                                ? 'Available to: All projects'
-                                : 'Available to: ${servers[index].projectIds.map((id) => projectNames[id] ?? 'Unavailable project').join(', ')}',
+                            scopeLabel: _scopeLabel(
+                              servers[index],
+                              projectNames: projectNames,
+                              buddyNames: buddyNames,
+                            ),
                             onEnabledChanged: (bool value) =>
                                 _toggle(servers[index], value),
                             onEdit: () => _openEditor(servers[index]),
@@ -288,6 +306,20 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
         },
       ),
     );
+  }
+  static String _scopeLabel(
+    McpServerProfile profile, {
+    required Map<String, String> projectNames,
+    required Map<String, String> buddyNames,
+  }) {
+    if (profile.isGlobal) return 'Available to: All projects & Buddies';
+    final List<String> targets = <String>[
+      for (final String id in profile.projectIds)
+        projectNames[id] ?? 'Unavailable project',
+      for (final String id in profile.buddyIds)
+        buddyNames[id] ?? 'Unavailable Buddy',
+    ];
+    return 'Available to: ${targets.join(', ')}';
   }
 }
 
@@ -553,11 +585,13 @@ class _McpServerDialog extends StatefulWidget {
     required this.daemonId,
     required this.store,
     required this.projects,
+    required this.buddies,
     this.existing,
   });
 
   final String daemonId;
   final List<Project> projects;
+  final List<Buddy> buddies;
   final McpStore store;
   final McpServerProfile? existing;
 
@@ -575,6 +609,7 @@ class _McpServerDialogState extends State<_McpServerDialog> {
   late McpAuthType _authType;
   late bool _allProjects;
   late Set<String> _scopeProjectIds;
+  late Set<String> _scopeBuddyIds;
   late McpTransport _transport;
   late bool _enabled;
   late final Set<String> _storedSecrets;
@@ -589,8 +624,9 @@ class _McpServerDialogState extends State<_McpServerDialog> {
     final McpServerProfile? existing = widget.existing;
     _transport = existing?.transport ?? McpTransport.stdio;
     _enabled = existing?.enabled ?? true;
-    _scopeProjectIds = {...?existing?.projectIds};
-    _allProjects = _scopeProjectIds.isEmpty;
+    _scopeProjectIds = <String>{...?existing?.projectIds};
+    _scopeBuddyIds = <String>{...?existing?.buddyIds};
+    _allProjects = _scopeProjectIds.isEmpty && _scopeBuddyIds.isEmpty;
     _authType = existing?.authType ?? McpAuthType.none;
     _name = TextEditingController(text: existing?.name);
     _endpoint = TextEditingController(
@@ -661,7 +697,8 @@ class _McpServerDialogState extends State<_McpServerDialog> {
           transport: _transport,
           enabled: _enabled,
           projectId: null,
-          projectIds: _allProjects ? const [] : _scopeProjectIds.toList(),
+          projectIds: _allProjects ? const <String>[] : _scopeProjectIds.toList(),
+          buddyIds: _allProjects ? const <String>[] : _scopeBuddyIds.toList(),
           command: _transport == McpTransport.stdio
               ? _endpoint.text.trim()
               : null,
@@ -689,7 +726,8 @@ class _McpServerDialogState extends State<_McpServerDialog> {
           transport: _transport,
           enabled: _enabled,
           projectId: null,
-          projectIds: _allProjects ? const [] : _scopeProjectIds.toList(),
+          projectIds: _allProjects ? const <String>[] : _scopeProjectIds.toList(),
+          buddyIds: _allProjects ? const <String>[] : _scopeBuddyIds.toList(),
           command: _transport == McpTransport.stdio
               ? _endpoint.text.trim()
               : null,
@@ -752,50 +790,106 @@ class _McpServerDialogState extends State<_McpServerDialog> {
                   isExpanded: true,
                   initialValue: _allProjects,
                   decoration: const InputDecoration(
-                    labelText: 'Project access',
+                    labelText: 'Access scope',
                   ),
-                  items: const [
-                    DropdownMenuItem(value: true, child: Text('All projects')),
-                    DropdownMenuItem(
+                  items: const <DropdownMenuItem<bool>>[
+                    DropdownMenuItem<bool>(
+                      value: true,
+                      child: Text('All projects & Buddies'),
+                    ),
+                    DropdownMenuItem<bool>(
                       value: false,
-                      child: Text('Selected projects'),
+                      child: Text('Selected projects & Buddies'),
                     ),
                   ],
-                  onChanged: (value) {
+                  onChanged: (bool? value) {
                     if (value != null) setState(() => _allProjects = value);
                   },
-                  validator: (_) => !_allProjects && _scopeProjectIds.isEmpty
-                      ? 'Select at least one project'
+                  validator: (_) =>
+                      !_allProjects &&
+                          _scopeProjectIds.isEmpty &&
+                          _scopeBuddyIds.isEmpty
+                      ? 'Select at least one project or Buddy'
                       : null,
                 ),
                 const SizedBox(height: 8),
                 Text(
                   _allProjects
-                      ? 'Every project on this daemon can use this server, including new projects.'
-                      : 'Only checked projects can use this server. Other projects cannot discover its tools.',
+                      ? 'Every project and Buddy on this daemon can use this server, including new ones.'
+                      : 'Only checked projects and Buddies can use this server. Unchecked scopes cannot discover its tools.',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 if (!_allProjects)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final Project project in widget.projects)
-                          FilterChip(
-                            key: ValueKey('mcp-project-${project.id}'),
-                            label: Text(project.name),
-                            showCheckmark: true,
-                            selected: _scopeProjectIds.contains(project.id),
-                            onSelected: (selected) => setState(() {
-                              if (selected) {
-                                _scopeProjectIds.add(project.id);
-                              } else {
-                                _scopeProjectIds.remove(project.id);
-                              }
-                            }),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        if (widget.projects.isNotEmpty)
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: <Widget>[
+                              for (final Project project in widget.projects)
+                                FilterChip(
+                                  key: ValueKey<String>(
+                                    'mcp-project-${project.id}',
+                                  ),
+                                  label: Text(project.name),
+                                  showCheckmark: true,
+                                  selected: _scopeProjectIds.contains(
+                                    project.id,
+                                  ),
+                                  onSelected: (bool selected) => setState(() {
+                                    if (selected) {
+                                      _scopeProjectIds.add(project.id);
+                                    } else {
+                                      _scopeProjectIds.remove(project.id);
+                                    }
+                                  }),
+                                ),
+                            ],
                           ),
+                        if (widget.buddies.isNotEmpty) ...<Widget>[
+                          if (widget.projects.isNotEmpty)
+                            const SizedBox(height: 10),
+                          Text(
+                            'Buddies',
+                            style: Theme.of(context).textTheme.labelMedium
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: <Widget>[
+                              for (final Buddy buddy in widget.buddies)
+                                FilterChip(
+                                  key: ValueKey<String>(
+                                    'mcp-buddy-${buddy.id}',
+                                  ),
+                                  avatar: const Icon(
+                                    Icons.auto_awesome,
+                                    size: 15,
+                                  ),
+                                  label: Text(buddy.name),
+                                  showCheckmark: true,
+                                  selected: _scopeBuddyIds.contains(buddy.id),
+                                  onSelected: (bool selected) => setState(() {
+                                    if (selected) {
+                                      _scopeBuddyIds.add(buddy.id);
+                                    } else {
+                                      _scopeBuddyIds.remove(buddy.id);
+                                    }
+                                  }),
+                                ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
                   ),

@@ -1522,6 +1522,7 @@ class McpServerProfile {
     required this.updatedAt,
     String? projectId,
     List<String>? projectIds,
+    this.buddyIds = const <String>[],
     this.command,
     this.args = const <String>[],
     this.url,
@@ -1540,9 +1541,16 @@ class McpServerProfile {
   final String? _legacyProjectId;
   final List<String>? _projectIds;
 
-  /// Empty means all projects; otherwise only these projects receive tools.
+  /// Empty (together with [buddyIds]) means all projects and Buddies;
+  /// otherwise only the selected projects receive tools.
   List<String> get projectIds =>
       _projectIds ?? [if (_legacyProjectId != null) _legacyProjectId];
+
+  /// Selected Buddy IDs that receive this server's tools when not global.
+  final List<String> buddyIds;
+
+  /// True when available to every project and Buddy on the daemon.
+  bool get isGlobal => projectIds.isEmpty && buddyIds.isEmpty;
 
   /// Compatibility view for clients supporting only one project.
   String? get projectId => projectIds.firstOrNull;
@@ -1568,6 +1576,7 @@ class McpServerProfile {
         id: json['id']! as String,
         projectId: json['projectId'] as String?,
         projectIds: (json['projectIds'] as List?)?.cast<String>(),
+        buddyIds: (json['buddyIds'] as List?)?.cast<String>() ?? const <String>[],
         name: json['name']! as String,
         transport: McpTransport.parse(json['transport']! as String),
         enabled: json['enabled']! as bool,
@@ -1600,6 +1609,7 @@ class McpServerProfile {
     'id': id,
     'projectId': ?projectId,
     'projectIds': projectIds,
+    'buddyIds': buddyIds,
     'name': name,
     'transport': transport.wire,
     'enabled': enabled,

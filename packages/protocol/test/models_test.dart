@@ -925,22 +925,34 @@ void main() {
       expect(decoded.data, 'AAE=');
       expect(decoded.toJson(), model.toJson());
     });
-    test('MCP scope roundtrips multiple projects and reads legacy scopes', () {
+    test('MCP scope roundtrips multiple projects, buddies, and legacy scopes', () {
       final model = McpServerProfile(
         id: 'shared',
         name: 'Shared',
         projectIds: ['a', 'b'],
+        buddyIds: ['buddy-1'],
         transport: McpTransport.http,
         enabled: true,
         secretNames: [],
         createdAt: DateTime.utc(2026),
         updatedAt: DateTime.utc(2026),
       );
-      expect(McpServerProfile.fromJson(model.toJson()).projectIds, ['a', 'b']);
-      final legacy = model.toJson()..remove('projectIds');
+      final McpServerProfile decoded = McpServerProfile.fromJson(
+        model.toJson(),
+      );
+      expect(decoded.projectIds, ['a', 'b']);
+      expect(decoded.buddyIds, ['buddy-1']);
+      expect(decoded.isGlobal, isFalse);
+      final legacy = model.toJson()
+        ..remove('projectIds')
+        ..remove('buddyIds');
       expect(McpServerProfile.fromJson(legacy).projectIds, ['a']);
+      expect(McpServerProfile.fromJson(legacy).buddyIds, isEmpty);
       legacy.remove('projectId');
-      expect(McpServerProfile.fromJson(legacy).projectIds, isEmpty);
+      final McpServerProfile global = McpServerProfile.fromJson(legacy);
+      expect(global.projectIds, isEmpty);
+      expect(global.buddyIds, isEmpty);
+      expect(global.isGlobal, isTrue);
     });
 
     test('McpServerProfile redacted credential roundtrip', () {
