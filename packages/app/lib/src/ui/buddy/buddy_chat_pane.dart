@@ -194,9 +194,10 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 
         return Column(
           children: <Widget>[
-            // Compact Buddy header bar
+            // Slim single-line status strip (the app top bar already shows the
+            // Buddy's name, so avoid repeating a second full title header).
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
               decoration: BoxDecoration(
                 border: Border(bottom: BorderSide(color: colors.border)),
               ),
@@ -204,64 +205,102 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                 children: <Widget>[
                   BuddyStatusGlyph(
                     status: buddy.status,
-                    size: 18,
+                    size: 14,
                     dormant: dormant,
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 8),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          buddy.name,
-                          style: Theme.of(context).textTheme.titleSmall,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        Text(
-                          _subtitleFor(buddy, dormant: dormant),
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: scheme.onSurfaceVariant),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
+                    child: Text(
+                      _subtitleFor(buddy, dormant: dormant),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  FilterChip(
-                    key: const Key('buddy-toggle-quiet-checks'),
-                    label: const Text('Quiet checks'),
-                    selected: showQuiet,
-                    visualDensity: VisualDensity.compact,
-                    onSelected: dormant
-                        ? null
-                        : (_) => data.buddies.toggleShowQuietChecks(
-                            widget.daemonId,
-                            widget.buddyId,
-                          ),
-                  ),
-                  const SizedBox(width: 4),
-                  IconButton(
-                    key: const Key('buddy-nudge-button'),
-                    tooltip: 'Check in now (heartbeat)',
-                    icon: const Icon(Icons.bolt_outlined, size: 18),
-                    onPressed: dormant || buddy.paused ? null : _nudge,
-                  ),
-                  IconButton(
-                    key: const Key('buddy-pause-button'),
-                    tooltip: buddy.paused ? 'Resume Buddy' : 'Pause Buddy',
-                    icon: Icon(
-                      buddy.paused
-                          ? Icons.play_arrow_outlined
-                          : Icons.pause_outlined,
-                      size: 18,
+                  if (showQuiet)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: Tooltip(
+                        message: 'Showing silent heartbeats in timeline',
+                        child: Icon(
+                          Icons.visibility_outlined,
+                          size: 15,
+                          color: scheme.primary,
+                        ),
+                      ),
                     ),
-                    onPressed: dormant ? null : () => _togglePause(buddy),
-                  ),
                   IconButton(
                     key: const Key('buddy-config-button'),
                     tooltip: 'Configure Buddy',
+                    visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.tune, size: 18),
                     onPressed: () => _openConfig(buddy),
+                  ),
+                  PopupMenuButton<_BuddyMenuAction>(
+                    key: const Key('buddy-more-menu'),
+                    tooltip: 'More Buddy actions',
+                    icon: const Icon(Icons.more_horiz, size: 18),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 36,
+                      minHeight: 36,
+                    ),
+                    onSelected: (_BuddyMenuAction action) {
+                      switch (action) {
+                        case _BuddyMenuAction.nudge:
+                          if (!dormant && !buddy.paused) _nudge();
+                        case _BuddyMenuAction.togglePause:
+                          if (!dormant) _togglePause(buddy);
+                        case _BuddyMenuAction.toggleSilent:
+                          if (!dormant) {
+                            data.buddies.toggleShowQuietChecks(
+                              widget.daemonId,
+                              widget.buddyId,
+                            );
+                          }
+                      }
+                    },
+                    itemBuilder: (BuildContext context) =>
+                        <PopupMenuEntry<_BuddyMenuAction>>[
+                          PopupMenuItem<_BuddyMenuAction>(
+                            key: const Key('buddy-nudge-button'),
+                            value: _BuddyMenuAction.nudge,
+                            enabled: !dormant && !buddy.paused,
+                            child: const ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.bolt_outlined, size: 18),
+                              title: Text('Check in now'),
+                            ),
+                          ),
+                          PopupMenuItem<_BuddyMenuAction>(
+                            key: const Key('buddy-pause-button'),
+                            value: _BuddyMenuAction.togglePause,
+                            enabled: !dormant,
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(
+                                buddy.paused
+                                    ? Icons.play_arrow_outlined
+                                    : Icons.pause_outlined,
+                                size: 18,
+                              ),
+                              title: Text(
+                                buddy.paused ? 'Resume Buddy' : 'Pause Buddy',
+                              ),
+                            ),
+                          ),
+                          const PopupMenuDivider(),
+                          CheckedPopupMenuItem<_BuddyMenuAction>(
+                            key: const Key('buddy-toggle-quiet-checks'),
+                            value: _BuddyMenuAction.toggleSilent,
+                            enabled: !dormant,
+                            checked: showQuiet,
+                            child: const Text('Show silent heartbeats'),
+                          ),
+                        ],
                   ),
                 ],
               ),
@@ -416,11 +455,30 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                         icon: const Icon(Icons.stop, size: 18),
                       )
                     else
-                      IconButton.filled(
-                        key: const Key('buddy-send-button'),
-                        tooltip: 'Send message',
-                        onPressed: dormant || _sending ? null : _send,
-                        icon: const Icon(Icons.arrow_upward, size: 18),
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: _composerController,
+                        builder: (
+                          BuildContext context,
+                          TextEditingValue value,
+                          Widget? _,
+                        ) {
+                          final bool canSend =
+                              !dormant &&
+                              !_sending &&
+                              value.text.trim().isNotEmpty;
+                          return IconButton(
+                            key: const Key('buddy-send-button'),
+                            tooltip: 'Send message',
+                            onPressed: canSend ? _send : null,
+                            style: IconButton.styleFrom(
+                              backgroundColor: scheme.primary,
+                              foregroundColor: scheme.onPrimary,
+                              disabledBackgroundColor: Colors.transparent,
+                              disabledForegroundColor: scheme.onSurfaceVariant,
+                            ),
+                            icon: const Icon(Icons.send, size: 18),
+                          );
+                        },
                       ),
                   ],
                 ),
@@ -440,10 +498,20 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
       if (buddy.paused)
         'Paused'
       else if (buddy.heartbeatMinutes > 0)
-        'Heartbeat ${buddy.heartbeatMinutes}m'
+        'Every ${_formatCadence(buddy.heartbeatMinutes)}'
       else
-        'Heartbeat off',
+        'Manual only',
     ];
     return parts.join(' · ');
   }
+
+  static String _formatCadence(int minutes) {
+    if (minutes % 60 == 0) {
+      final int hours = minutes ~/ 60;
+      return '${hours}h';
+    }
+    return '${minutes}m';
+  }
 }
+
+enum _BuddyMenuAction { nudge, togglePause, toggleSilent }

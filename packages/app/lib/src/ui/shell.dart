@@ -630,7 +630,8 @@ class _RightPaneSlot extends StatelessWidget {
   }
 }
 
-/// The notes toggle's icon, badged with the number of open notes.
+/// The right-panel toggle icon: shows Buddy memos/watchers badge when a Buddy
+/// is selected, or the open session notes badge otherwise.
 class _NotesIcon extends StatelessWidget {
   const _NotesIcon();
 
@@ -642,8 +643,23 @@ class _NotesIcon extends StatelessWidget {
       notes.ensureLoaded(endpoint.id);
     }
     return ListenableBuilder(
-      listenable: notes,
+      listenable: Listenable.merge(<Listenable>[
+        data.selection,
+        data.buddies,
+        notes,
+      ]),
       builder: (BuildContext context, Widget? _) {
+        final String? daemonId = data.selection.selectedDaemonId;
+        final String? buddyId = data.selection.selectedBuddyId;
+        if (daemonId != null && buddyId != null) {
+          final Buddy? buddy = data.buddies.buddyById(daemonId, buddyId);
+          final int pending = buddy?.pendingWatcherApprovals ?? 0;
+          return Badge(
+            isLabelVisible: pending > 0,
+            label: Text('$pending'),
+            child: const Icon(Icons.layers_outlined),
+          );
+        }
         final int open = notes.openCount;
         return Badge(
           isLabelVisible: open > 0,

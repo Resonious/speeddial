@@ -75,6 +75,7 @@ void main() {
       find.byKey(const Key('buddy-composer-input')),
       'Check status',
     );
+    await tester.pump();
     await tester.tap(find.byKey(const Key('buddy-send-button')));
     await tester.pumpAndSettle();
     expect(find.textContaining('Got it ("Check status")'), findsOneWidget);
@@ -95,6 +96,50 @@ void main() {
       find.byKey(const Key('buddy-watcher-approve-w-disk')),
       findsNothing,
     );
+
+    // Silent heartbeats toggle lives cleanly in the overflow menu.
+    await tester.tap(find.byKey(const Key('buddy-more-menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('Show silent heartbeats'), findsOneWidget);
+    expect(find.text('Check in now'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('buddy-toggle-quiet-checks')));
+    await tester.pumpAndSettle();
+    expect(data.buddies.showQuietChecksFor('test', 'buddy-demo'), isTrue);
+  });
+
+  testWidgets('renders cleanly on narrow mobile screens without crowding', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final AppData data = await _createTestAppData();
+    addTearDown(data.dispose);
+    data.selection.selectBuddy(daemonId: 'test', buddyId: 'buddy-demo');
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(size: Size(390, 844)),
+        child: AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialLightTheme(),
+            darkTheme: buildSpeedDialTheme(),
+            themeMode: ThemeMode.dark,
+            home: const SpeedDialShell(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // No redundant "Quiet checks" chip cluttering the top strip.
+    expect(find.text('Quiet checks'), findsNothing);
+    // Clean single-line metadata strip + configure + overflow menu.
+    expect(find.textContaining('claude · claude-sonnet-4'), findsOneWidget);
+    expect(find.byKey(const Key('buddy-config-button')), findsOneWidget);
+    expect(find.byKey(const Key('buddy-more-menu')), findsOneWidget);
   });
 
   testWidgets('creates a new Buddy through BuddyConfigPage and validates heartbeat', (
