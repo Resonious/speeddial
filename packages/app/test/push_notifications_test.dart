@@ -8,7 +8,7 @@ import 'package:speeddial_app/src/push/push_platform.dart';
 import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/state/session_link_store.dart';
 import 'package:speeddial_app/src/theme.dart';
-import 'package:speeddial_app/src/ui/settings/daemon_settings_page.dart';
+import 'package:speeddial_app/src/ui/settings/push_settings_page.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 class _FakePushBridge implements PushPlatformBridge {
@@ -134,7 +134,7 @@ void main() {
     });
   });
 
-  group('DaemonSettingsPage mobile push UI', () {
+  group('PushSettingsPage mobile push UI', () {
     testWidgets('toggles per-daemon mobile push, allows permission, sends test, removes device', (
       WidgetTester tester,
     ) async {
@@ -155,7 +155,7 @@ void main() {
           data: data,
           child: MaterialApp(
             theme: buildSpeedDialTheme(),
-            home: const DaemonSettingsPage(
+            home: const PushSettingsPage(
               daemonId: 'd1',
               daemonName: 'Workstation',
             ),
@@ -228,7 +228,7 @@ void main() {
           data: data,
           child: MaterialApp(
             theme: buildSpeedDialTheme(),
-            home: const DaemonSettingsPage(
+            home: const PushSettingsPage(
               daemonId: 'd1',
               daemonName: 'Workstation',
             ),

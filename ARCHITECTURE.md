@@ -550,10 +550,11 @@ lib/src/ui/left/             tabbed rail: Sessions keeps the selected daemon's p
                              composer on the live session), pin/unpin/rename/archive/delete menus
 lib/src/ui/settings/         daemon-scoped MCP profile list/editor, installed
                              harness/version list with update actions, write-only
-                             daemon environment editor, idle session sleep and
-                             per-daemon mobile push notification settings with
-                             registered device management and test delivery
-                             (`daemon_settings_page.dart`), and the built-in daemon's
+                             daemon environment editor, per-daemon mobile push
+                             notification settings with registered device
+                             management and test delivery (`push_settings_page.dart`),
+                             idle session sleep settings (`daemon_settings_page.dart`),
+                             and the built-in daemon's
                              interface/port/token settings (apply restarts the
                              embedded daemon and repoints its endpoint); stored
                              secret values are never read back into Flutter.

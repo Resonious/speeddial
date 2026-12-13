@@ -20,6 +20,7 @@ import '../settings/daemon_settings_page.dart';
 import '../settings/embedded_daemon_page.dart';
 import '../settings/harnesses_page.dart';
 import '../settings/mcp_settings_page.dart';
+import '../settings/push_settings_page.dart';
 
 /// Sessions and Inbox tabs inside the wide-layout rail or narrow drawer.
 class LeftRail extends StatefulWidget {
@@ -274,6 +275,8 @@ class _SessionsTab extends StatelessWidget {
                                 _showHarnesses(context, endpoint),
                             onEnvironment: () =>
                                 _showEnvironment(context, endpoint),
+                            onNotifications: () =>
+                                _showNotifications(context, endpoint),
                             onSettings: () =>
                                 _showDaemonSettings(context, endpoint),
                             onArchive: () => _showArchive(context, endpoint),
@@ -400,6 +403,24 @@ class _SessionsTab extends StatelessWidget {
         builder: (BuildContext context) => AppScope(
           data: data,
           child: EnvironmentPage(
+            daemonId: endpoint.id,
+            daemonName: endpoint.name,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showNotifications(
+    BuildContext context,
+    DaemonEndpoint endpoint,
+  ) {
+    final AppData data = AppScope.of(context);
+    return Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) => AppScope(
+          data: data,
+          child: PushSettingsPage(
             daemonId: endpoint.id,
             daemonName: endpoint.name,
           ),
@@ -1059,6 +1080,7 @@ enum _EndpointAction {
   mcpServers,
   harnesses,
   environment,
+  notifications,
   settings,
   archive,
   edit,
@@ -1077,6 +1099,7 @@ class _EndpointTile extends StatelessWidget {
     required this.onMcpServers,
     required this.onHarnesses,
     required this.onEnvironment,
+    required this.onNotifications,
     required this.onSettings,
     required this.onArchive,
     required this.onEdit,
@@ -1099,6 +1122,7 @@ class _EndpointTile extends StatelessWidget {
   final VoidCallback onMcpServers;
   final VoidCallback onHarnesses;
   final VoidCallback onEnvironment;
+  final VoidCallback onNotifications;
   final VoidCallback onSettings;
   final VoidCallback onArchive;
   final VoidCallback onRemove;
@@ -1176,6 +1200,11 @@ class _EndpointTile extends StatelessWidget {
                     child: Text('Environment'),
                   ),
                   const PopupMenuItem<_EndpointAction>(
+                    key: Key('endpoint-action-notifications'),
+                    value: _EndpointAction.notifications,
+                    child: Text('Notifications'),
+                  ),
+                  const PopupMenuItem<_EndpointAction>(
                     key: Key('endpoint-action-settings'),
                     value: _EndpointAction.settings,
                     child: Text('Session sleep…'),
@@ -1209,6 +1238,7 @@ class _EndpointTile extends StatelessWidget {
             _EndpointAction.mcpServers => onMcpServers(),
             _EndpointAction.harnesses => onHarnesses(),
             _EndpointAction.environment => onEnvironment(),
+            _EndpointAction.notifications => onNotifications(),
             _EndpointAction.settings => onSettings(),
             _EndpointAction.archive => onArchive(),
             _EndpointAction.edit => onEdit(),

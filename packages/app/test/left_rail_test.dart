@@ -417,6 +417,7 @@ void main() {
     expect(find.text('MCP servers'), findsOneWidget);
     expect(find.text('Harnesses'), findsOneWidget);
     expect(find.text('Environment'), findsOneWidget);
+    expect(find.text('Notifications'), findsOneWidget);
     await tester.tap(find.byKey(const Key('endpoint-action-mcp-servers')));
     await tester.pumpAndSettle();
 
