@@ -17,3 +17,7 @@ agent.last_prompt.json
 agent.no_load_session
 agent.load_fails
 agent.turn.die
+
+# Local Firebase Android config (dropped in per deployment)
+packages/app/android/app/google-services.json
+.wrangler/

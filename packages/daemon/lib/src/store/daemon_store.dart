@@ -55,6 +55,14 @@ typedef StoredMcpServer = ({
   Map<String, String> secrets,
 });
 
+/// Daemon-internal push device record carrying the write-only transport token.
+class StoredPushDevice {
+  const StoredPushDevice({required this.device, required this.token});
+
+  final PushDevice device;
+  final String token;
+}
+
 /// Daemon-trusted configuration for one Buddy persisted in `speeddial.db`.
 ///
 /// Guardrails (`heartbeatMinutes`, `autoApproveWatchers`, `paused`, etc.) and
@@ -488,6 +496,16 @@ class DaemonStore {
       );
     ''');
     _db.execute('''
+      CREATE TABLE IF NOT EXISTS push_devices (
+        id TEXT PRIMARY KEY,
+        platform TEXT NOT NULL,
+        token TEXT NOT NULL,
+        name TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+    _db.execute('''
       CREATE TABLE IF NOT EXISTS buddies (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -713,6 +731,7 @@ class DaemonStore {
   // -------------------------------------------------------------------------
 
   static const String _kAutoSleepMinutesKey = 'auto_sleep_minutes';
+  static const String _kMobilePushEnabledKey = 'mobile_push_enabled';
 
   /// Stored `autoSleepMinutes` override, or null when the daemon should use
   /// `config.json` / the default.
@@ -737,6 +756,110 @@ class DaemonStore {
       <Object?>[_kAutoSleepMinutesKey, '$minutes'],
     );
   }
+
+  /// Whether mobile push notifications are enabled on this daemon (defaults to
+  /// true when not explicitly set).
+  bool getMobilePushEnabled() {
+    final ResultSet rows = _db.select(
+      'SELECT value FROM daemon_settings WHERE key = ?',
+      <Object?>[_kMobilePushEnabledKey],
+    );
+    if (rows.isEmpty) return kDefaultMobilePushEnabled;
+    final String raw = rows.first['value'] as String;
+    if (raw == '0' || raw == 'false') return false;
+    if (raw == '1' || raw == 'true') return true;
+    return kDefaultMobilePushEnabled;
+  }
+
+  /// Persists the runtime `mobilePushEnabled` setting across daemon restarts.
+  void setMobilePushEnabled(bool enabled) {
+    _db.execute(
+      'INSERT INTO daemon_settings (key, value) VALUES (?, ?) '
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      <Object?>[_kMobilePushEnabledKey, enabled ? '1' : '0'],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Mobile push devices
+  // -------------------------------------------------------------------------
+
+  PushDevice upsertPushDevice({
+    required String id,
+    required PushPlatform platform,
+    required String token,
+    String? name,
+    DateTime? now,
+  }) {
+    final DateTime stamp = (now ?? DateTime.now()).toUtc();
+    final int ms = stamp.millisecondsSinceEpoch;
+    final String? cleanName = name == null || name.trim().isEmpty
+        ? null
+        : name.trim();
+    _db.execute(
+      'INSERT INTO push_devices (id, platform, token, name, created_at, updated_at) '
+      'VALUES (?, ?, ?, ?, ?, ?) '
+      'ON CONFLICT(id) DO UPDATE SET '
+      'platform = excluded.platform, '
+      'token = excluded.token, '
+      'name = excluded.name, '
+      'updated_at = excluded.updated_at',
+      <Object?>[id, platform.wire, token, cleanName, ms, ms],
+    );
+    return PushDevice(
+      id: id,
+      platform: platform,
+      name: cleanName,
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true),
+    );
+  }
+
+  /// Removes the push device with [id]; returns true when a row was deleted.
+  bool removePushDevice(String id) {
+    _db.execute('DELETE FROM push_devices WHERE id = ?', <Object?>[id]);
+    return _db.updatedRows > 0;
+  }
+
+  /// Public device list (tokens are omitted).
+  List<PushDevice> listPushDevices() {
+    final ResultSet rows = _db.select(
+      'SELECT id, platform, name, updated_at FROM push_devices '
+      'ORDER BY updated_at DESC, id ASC',
+    );
+    return rows.map(_pushDeviceFromRow).toList(growable: false);
+  }
+
+  /// Daemon-internal device list including FCM tokens for push delivery.
+  List<StoredPushDevice> listStoredPushDevices({String? deviceId}) {
+    final ResultSet rows = deviceId == null
+        ? _db.select(
+            'SELECT id, platform, token, name, updated_at FROM push_devices '
+            'ORDER BY updated_at DESC, id ASC',
+          )
+        : _db.select(
+            'SELECT id, platform, token, name, updated_at FROM push_devices '
+            'WHERE id = ?',
+            <Object?>[deviceId],
+          );
+    return rows
+        .map(
+          (Row row) => StoredPushDevice(
+            device: _pushDeviceFromRow(row),
+            token: row['token'] as String,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  PushDevice _pushDeviceFromRow(Row row) => PushDevice(
+    id: row['id'] as String,
+    platform: PushPlatform.parse(row['platform'] as String),
+    name: row['name'] as String?,
+    updatedAt: DateTime.fromMillisecondsSinceEpoch(
+      row['updated_at'] as int,
+      isUtc: true,
+    ),
+  );
 
   // -------------------------------------------------------------------------
   // MCP servers

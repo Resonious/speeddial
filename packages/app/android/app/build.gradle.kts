@@ -4,6 +4,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Apply Google Services only when google-services.json is present so builds
+// without Firebase credentials still succeed.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "sh.speeddial.speeddial_app"
     compileSdk = flutter.compileSdkVersion
@@ -51,6 +57,8 @@ flutter {
 
 dependencies {
     implementation("com.google.android.gms:play-services-wearable:20.0.1")
+    implementation(platform("com.google.firebase:firebase-bom:33.13.0"))
+    implementation("com.google.firebase:firebase-messaging")
     // The phone owns Wear proxy WebSockets so they use the phone's active VPN
     // route (for example Tailscale) even when the Flutter activity is asleep.
     implementation("com.squareup.okhttp3:okhttp:5.3.0")

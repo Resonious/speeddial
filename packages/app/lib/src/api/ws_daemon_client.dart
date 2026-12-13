@@ -33,6 +33,8 @@ class _DaemonNotifications {
       StreamController<SessionQueue>.broadcast();
   final StreamController<DaemonSettings> daemonSettings =
       StreamController<DaemonSettings>.broadcast();
+  final StreamController<List<PushDevice>> pushDevices =
+      StreamController<List<PushDevice>>.broadcast();
   final StreamController<Buddy> buddies = StreamController<Buddy>.broadcast();
   final StreamController<String> buddyRemovals =
       StreamController<String>.broadcast();
@@ -51,6 +53,7 @@ class _DaemonNotifications {
     await buddyEvents.close();
     await buddyRemovals.close();
     await buddies.close();
+    await pushDevices.close();
     await daemonSettings.close();
     await notes.close();
     await noteRemovals.close();
@@ -810,6 +813,23 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
             // Malformed settings: drop.
           }
         }
+      case 'push.devicesUpdated':
+        final Object? devices = params['devices'];
+        if (devices is List) {
+          try {
+            _notifications.pushDevices.add(
+              devices
+                  .map(
+                    (Object? item) => PushDevice.fromJson(
+                      Map<String, Object?>.from(item! as Map),
+                    ),
+                  )
+                  .toList(growable: false),
+            );
+          } on Object {
+            // Malformed push device list: drop.
+          }
+        }
       case 'note.updated':
         final Object? note = params['note'];
         if (note is Map) {
@@ -957,6 +977,10 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       _notifications.daemonSettings.stream;
 
   @override
+  Stream<List<PushDevice>> get pushDevicesUpdates =>
+      _notifications.pushDevices.stream;
+
+  @override
   Stream<void> get resynced => _resyncController.stream;
 
   @override
@@ -984,14 +1008,62 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   }
 
   @override
-  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes}) async {
+  Future<DaemonSettings> updateDaemonSettings({
+    int? autoSleepMinutes,
+    bool? mobilePushEnabled,
+  }) async {
     final Object? result = await _requirePeer().call(
       'daemon.updateSettings',
-      <String, Object?>{'autoSleepMinutes': ?autoSleepMinutes},
+      <String, Object?>{
+        'autoSleepMinutes': ?autoSleepMinutes,
+        'mobilePushEnabled': ?mobilePushEnabled,
+      },
     );
     return DaemonSettings.fromJson(
       _resultMap(_resultField(result, 'settings')),
     );
+  }
+
+  @override
+  Future<PushDevice> registerPushDevice({
+    required String deviceId,
+    required PushPlatform platform,
+    required String token,
+    String? name,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'push.register',
+      <String, Object?>{
+        'deviceId': deviceId,
+        'platform': platform.wire,
+        'token': token,
+        'name': ?name,
+      },
+    );
+    return PushDevice.fromJson(_resultMap(_resultField(result, 'device')));
+  }
+
+  @override
+  Future<void> unregisterPushDevice(String deviceId) async {
+    await _requirePeer().call(
+      'push.unregister',
+      <String, Object?>{'deviceId': deviceId},
+    );
+  }
+
+  @override
+  Future<List<PushDevice>> listPushDevices() async {
+    final Object? result = await _requirePeer().call('push.list');
+    return _decodeList(_resultField(result, 'devices'), PushDevice.fromJson);
+  }
+
+  @override
+  Future<PushTestResult> sendTestPush({String? deviceId}) async {
+    final Object? result = await _requirePeer().call(
+      'push.test',
+      <String, Object?>{'deviceId': ?deviceId},
+    );
+    return PushTestResult.fromJson(_resultMap(result));
   }
 
   @override

@@ -25,6 +25,7 @@ import '../harnesses/harness_service.dart';
 import '../mcp/built_in_mcp_server.dart';
 import '../mcp/live_mcp_proxy.dart';
 import '../mcp/mcp_proxy.dart';
+import '../notifications/push_notifier.dart';
 import '../paths.dart';
 import '../git/summary_watcher.dart';
 import '../providers/provider_registry.dart';
@@ -47,6 +48,10 @@ const List<String> _kProtocolMethods = <String>[
   'daemon.info',
   'daemon.settings',
   'daemon.updateSettings',
+  'push.register',
+  'push.unregister',
+  'push.list',
+  'push.test',
   'providers.list',
   'harnesses.list',
   'harnesses.update',
@@ -181,6 +186,7 @@ class SpeedDialServer {
     String? authToken,
     McpUpstreamConnector? mcpConnector,
     HarnessService? harnesses,
+    PushNotifier? pushNotifier,
     this.gitPollInterval = const Duration(seconds: 15),
     this.gitFetchInterval = const Duration(minutes: 2),
     this.gitPullRequestInterval = const Duration(minutes: 1),
@@ -193,6 +199,7 @@ class SpeedDialServer {
        _harnesses =
            harnesses ??
            HarnessService(environmentProvider: store.daemonEnvironment),
+       _pushNotifier = pushNotifier ?? PushNotifier(store: store),
        _authToken = authToken, // ignore: prefer_initializing_formals
        _git = git ?? GitService(),
        _pr = pr ?? PrService(),
@@ -213,6 +220,7 @@ class SpeedDialServer {
     PrService? pr,
     McpUpstreamConnector? mcpConnector,
     HarnessService? harnesses,
+    PushNotifier? pushNotifier,
     Duration gitPollInterval = const Duration(seconds: 15),
     Duration gitFetchInterval = const Duration(minutes: 2),
     Duration gitPullRequestInterval = const Duration(minutes: 1),
@@ -227,6 +235,7 @@ class SpeedDialServer {
       pr: pr,
       mcpConnector: mcpConnector,
       harnesses: harnesses,
+      pushNotifier: pushNotifier,
       gitPollInterval: gitPollInterval,
       gitFetchInterval: gitFetchInterval,
       gitPullRequestInterval: gitPullRequestInterval,
@@ -241,6 +250,7 @@ class SpeedDialServer {
   final BuddyEngine _buddies;
   final bool _ownsBuddies;
   final HarnessService _harnesses;
+  final PushNotifier _pushNotifier;
   final String? _authToken;
   final GitService _git;
   final PrService _pr;
@@ -323,6 +333,7 @@ class SpeedDialServer {
   // Startup wiring
   // -------------------------------------------------------------------------
   void _init() {
+    _pushNotifier.onDevicesChanged = _broadcastPushDevicesUpdated;
     _summaryWatcher = SummaryWatcher(
       store: _store,
       git: _git,
@@ -680,6 +691,10 @@ class SpeedDialServer {
       'daemon.info' => _daemonInfo(),
       'daemon.settings' => _daemonSettings(),
       'daemon.updateSettings' => _daemonUpdateSettings(params),
+      'push.register' => _pushRegister(params),
+      'push.unregister' => _pushUnregister(params),
+      'push.list' => _pushList(),
+      'push.test' => _pushTest(params),
       'providers.list' => _providersList(),
       'harnesses.list' => _harnessesList(),
       'harnesses.update' => _harnessesUpdate(params),
@@ -1157,6 +1172,7 @@ class SpeedDialServer {
   Object? _daemonSettings() => <String, Object?>{
     'settings': DaemonSettings(
       autoSleepMinutes: _engine.autoSleepMinutes,
+      mobilePushEnabled: _store.getMobilePushEnabled(),
     ).toJson(),
   };
 
@@ -1174,13 +1190,108 @@ class SpeedDialServer {
       _store.setAutoSleepMinutes(rawMinutes);
       _engine.setAutoSleepMinutes(rawMinutes);
     }
+    if (params.containsKey('mobilePushEnabled')) {
+      final Object? rawPush = params['mobilePushEnabled'];
+      if (rawPush is! bool) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'mobilePushEnabled must be a boolean',
+        );
+      }
+      _store.setMobilePushEnabled(rawPush);
+    }
     final DaemonSettings settings = DaemonSettings(
       autoSleepMinutes: _engine.autoSleepMinutes,
+      mobilePushEnabled: _store.getMobilePushEnabled(),
     );
     _broadcast('daemon.settingsUpdated', <String, Object?>{
       'settings': settings.toJson(),
     });
     return <String, Object?>{'settings': settings.toJson()};
+  }
+
+  static final RegExp _pushDeviceIdRe = RegExp(r'^[A-Za-z0-9._-]{1,128}$');
+  static final RegExp _whitespaceRe = RegExp(r'\s');
+
+  void _broadcastPushDevicesUpdated(List<PushDevice> devices) {
+    _broadcast('push.devicesUpdated', <String, Object?>{
+      'devices': devices
+          .map((PushDevice device) => device.toJson())
+          .toList(growable: false),
+    });
+  }
+
+  Object? _pushRegister(Map<String, Object?> params) {
+    final String deviceId = _requiredString(params, 'deviceId').trim();
+    if (!_pushDeviceIdRe.hasMatch(deviceId)) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'deviceId must be 1–128 characters matching [A-Za-z0-9._-]',
+      );
+    }
+    final String rawPlatform = _requiredString(params, 'platform').trim();
+    final PushPlatform platform;
+    try {
+      platform = PushPlatform.parse(rawPlatform);
+    } on FormatException catch (error) {
+      throw DaemonError(_kErrInvalidParams, error.message);
+    }
+    final String token = _requiredString(params, 'token').trim();
+    if (token.isEmpty || token.length > 4096 || _whitespaceRe.hasMatch(token)) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'token must be 1–4096 non-whitespace characters',
+      );
+    }
+    final Object? rawName = params['name'];
+    if (rawName != null && rawName is! String) {
+      throw DaemonError(_kErrInvalidParams, 'name must be a string');
+    }
+    final String? trimmedName = (rawName as String?)?.trim();
+    if (trimmedName != null && trimmedName.length > 128) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'name must be at most 128 characters',
+      );
+    }
+    final PushDevice device = _store.upsertPushDevice(
+      id: deviceId,
+      platform: platform,
+      token: token,
+      name: trimmedName,
+    );
+    _broadcastPushDevicesUpdated(_store.listPushDevices());
+    return <String, Object?>{'device': device.toJson()};
+  }
+
+  Object? _pushUnregister(Map<String, Object?> params) {
+    final String deviceId = _requiredString(params, 'deviceId').trim();
+    if (deviceId.isEmpty) {
+      throw DaemonError(_kErrInvalidParams, 'deviceId must be non-empty');
+    }
+    if (_store.removePushDevice(deviceId)) {
+      _broadcastPushDevicesUpdated(_store.listPushDevices());
+    }
+    return <String, Object?>{'ok': true};
+  }
+
+  Object? _pushList() => <String, Object?>{
+    'devices': _store
+        .listPushDevices()
+        .map((PushDevice device) => device.toJson())
+        .toList(growable: false),
+  };
+
+  Future<Object?> _pushTest(Map<String, Object?> params) async {
+    final Object? rawDeviceId = params['deviceId'];
+    if (rawDeviceId != null && rawDeviceId is! String) {
+      throw DaemonError(_kErrInvalidParams, 'deviceId must be a string');
+    }
+    final String? deviceId = (rawDeviceId as String?)?.trim();
+    final PushTestResult result = await _pushNotifier.sendTest(
+      deviceId: deviceId == null || deviceId.isEmpty ? null : deviceId,
+    );
+    return result.toJson();
   }
 
   Future<Object?> _providersList() async => <String, Object?>{

@@ -38,3 +38,34 @@ class SessionLink {
 
   static final RegExp _id = RegExp(r'^[A-Za-z0-9_-]+$');
 }
+
+/// A notification link to a Buddy on an already configured daemon.
+/// Credentials and device-local daemon IDs never appear in the URL.
+class BuddyLink {
+  const BuddyLink({required this.buddyId});
+
+  final String buddyId;
+
+  Uri toUri({Uri? appUrl}) =>
+      (appUrl ?? Uri(scheme: 'speeddial', host: 'buddy')).replace(
+        queryParameters: <String, String>{
+          ...?appUrl?.queryParameters,
+          'buddyId': buddyId,
+        },
+      );
+
+  static BuddyLink? fromUri(Uri uri) {
+    final bool mobile =
+        uri.scheme == 'speeddial' &&
+        uri.host == 'buddy' &&
+        (uri.path.isEmpty || uri.path == '/');
+    final bool web = uri.scheme == 'http' || uri.scheme == 'https';
+    final bool route = !uri.hasScheme && !uri.hasAuthority;
+    if (!mobile && !web && !route) return null;
+    final String? buddyId = uri.queryParameters['buddyId'];
+    if (buddyId == null || SessionLink._id.stringMatch(buddyId) != buddyId) {
+      return null;
+    }
+    return BuddyLink(buddyId: buddyId);
+  }
+}

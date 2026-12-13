@@ -246,6 +246,9 @@ class SessionEngine {
     required ProviderRegistry providers,
     GitService? git,
     Future<void> Function(Session session, String finalText)? onTurnComplete,
+    Future<void> Function(Session session, PermissionRequest request)?
+    onPermissionRequest,
+    Future<void> Function(Session session, String message)? onTurnError,
     Duration autoArchiveAfter = const Duration(hours: 72),
     int autoArchiveKeep = 5,
     Duration autoArchiveCheckInterval = const Duration(minutes: 1),
@@ -255,6 +258,8 @@ class SessionEngine {
        _providers = providers, // ignore: prefer_initializing_formals
        _git = git, // ignore: prefer_initializing_formals
        _onTurnComplete = onTurnComplete, // ignore: prefer_initializing_formals
+       _onPermissionRequested = onPermissionRequest,
+       _onTurnError = onTurnError, // ignore: prefer_initializing_formals
        _autoArchiveAfter = autoArchiveAfter,
        _autoArchiveKeep = autoArchiveKeep,
        _autoArchiveCheckInterval = autoArchiveCheckInterval,
@@ -320,6 +325,9 @@ class SessionEngine {
   final ProviderRegistry _providers;
   final Future<void> Function(Session session, String finalText)?
   _onTurnComplete;
+  final Future<void> Function(Session session, PermissionRequest request)?
+  _onPermissionRequested;
+  final Future<void> Function(Session session, String message)? _onTurnError;
 
   /// Optional listener notified whenever a Buddy-owned session finishes a turn
   /// (`completed`, `cancelled`, or `error`).
@@ -3439,6 +3447,7 @@ class SessionEngine {
           ),
         );
         _setStatus(live, SessionStatus.error, activity: true);
+        _notifyTurnError(live.session, message);
         if (live.session.isBuddySession) {
           onSessionTurnFinished?.call(
             live.session,
@@ -3464,12 +3473,36 @@ class SessionEngine {
   void _notifyTurnComplete(Session session, String finalText) {
     final Future<void> Function(Session, String)? notify = _onTurnComplete;
     if (notify == null) return;
+    _trackNotification(
+      () => notify(session, finalText),
+      'Turn notification failed for session ${session.id}',
+    );
+  }
+
+  void _notifyPermissionRequest(Session session, PermissionRequest request) {
+    final Future<void> Function(Session, PermissionRequest)? notify =
+        _onPermissionRequested;
+    if (notify == null) return;
+    _trackNotification(
+      () => notify(session, request),
+      'Permission notification failed for session ${session.id}',
+    );
+  }
+
+  void _notifyTurnError(Session session, String message) {
+    final Future<void> Function(Session, String)? notify = _onTurnError;
+    if (notify == null) return;
+    _trackNotification(
+      () => notify(session, message),
+      'Error notification failed for session ${session.id}',
+    );
+  }
+
+  void _trackNotification(Future<void> Function() send, String failureLabel) {
     late final Future<void> delivery;
-    delivery = Future<void>.sync(() => notify(session, finalText))
+    delivery = Future<void>.sync(send)
         .catchError((Object error) {
-          stderr.writeln(
-            'Turn notification failed for session ${session.id}: $error',
-          );
+          stderr.writeln('$failureLabel: $error');
         })
         .whenComplete(() {
           _turnNotifications.remove(delivery);
@@ -4244,19 +4277,16 @@ class SessionEngine {
     final completer = Completer<String>();
     live.pendingPermissions[requestId] = completer;
     if (questions.isNotEmpty) live.pendingQuestions[requestId] = questions;
-    _emit(
-      live,
-      PermissionRequestEvent(
-        request: PermissionRequest(
-          requestId: requestId,
-          toolCallId: toolCallId,
-          title: title,
-          options: mapped,
-          questions: questions,
-        ),
-      ),
+    final PermissionRequest permissionRequest = PermissionRequest(
+      requestId: requestId,
+      toolCallId: toolCallId,
+      title: title,
+      options: mapped,
+      questions: questions,
     );
+    _emit(live, PermissionRequestEvent(request: permissionRequest));
     _setStatus(live, SessionStatus.waitingPermission);
+    _notifyPermissionRequest(live.session, permissionRequest);
     final String optionId;
     try {
       optionId = await (expired == null

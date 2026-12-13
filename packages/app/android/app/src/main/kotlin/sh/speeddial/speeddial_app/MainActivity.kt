@@ -24,10 +24,21 @@ import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
     private val downloadSaver = DownloadSaver(this)
+    private val pushBridge by lazy { PushBridge(this) }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (!downloadSaver.onActivityResult(requestCode, resultCode, data)) {
             super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (!pushBridge.onRequestPermissionsResult(requestCode, grantResults)) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         }
     }
 
@@ -39,16 +50,29 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         readShareIntent(intent)
+        pushBridge.readNotificationIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         readShareIntent(intent)
+        pushBridge.readNotificationIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        pushBridge.onForegroundChanged(true)
+    }
+
+    override fun onPause() {
+        pushBridge.onForegroundChanged(false)
+        super.onPause()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        pushBridge.attach(flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "sh.speeddial/clipboard")
             .setMethodCallHandler { call, result ->
                 if (call.method != "writeHtml") {
@@ -155,6 +179,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        pushBridge.detach()
         shareChannel?.setMethodCallHandler(null)
         shareChannel = null
         shareReady = false

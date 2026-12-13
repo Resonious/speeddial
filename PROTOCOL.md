@@ -43,6 +43,23 @@ DaemonInfo = {
 DaemonSettings = {
   autoSleepMinutes: int,      // idle minutes before stopping a resumable session's agent
                               // process; 0 disables automatic sleep (default 30)
+  mobilePushEnabled: boolean, // whether this daemon sends mobile push notifications to
+                              // registered devices (default true; absent on older daemons)
+}
+
+PushPlatform = "fcm"
+
+PushDevice = {
+  id: string,                 // client-generated stable per-install device ID
+  platform: PushPlatform,     // "fcm"
+  name: string | null,        // optional human-readable device name (e.g. "Google Pixel 9")
+  updatedAt: string,          // ISO-8601 UTC timestamp of last registration/refresh
+}
+
+PushTestResult = {
+  sent: int,                  // devices that accepted the test push
+  failed: int,                // devices whose delivery failed
+  removed: int,               // stale/unregistered devices automatically pruned
 }
 
 ProviderInfo = {
@@ -478,12 +495,27 @@ expires when the turn ends or is cancelled.
 ### Daemon
 - `daemon.info {}` → `DaemonInfo`
 - `daemon.settings {}` → `{settings: DaemonSettings}` — returns the daemon's current runtime
-  settings (including `autoSleepMinutes`, default 30; 0 disables automatic sleep)
-- `daemon.updateSettings {autoSleepMinutes?: int}` → `{settings: DaemonSettings}` — validates
+  settings (`autoSleepMinutes`, default 30; `mobilePushEnabled`, default true)
+- `daemon.updateSettings {autoSleepMinutes?: int, mobilePushEnabled?: boolean}` → `{settings: DaemonSettings}` — validates
   and persists runtime settings in daemon SQLite, applies them immediately (re-arming or
-  cancelling the idle-sleep check), and broadcasts `daemon.settingsUpdated`. Non-integer or
-  negative `autoSleepMinutes` returns `-32602`.
+  cancelling the idle-sleep check, enabling or disabling mobile push delivery), and broadcasts
+  `daemon.settingsUpdated`. Non-integer or negative `autoSleepMinutes`, or non-boolean
+  `mobilePushEnabled`, returns `-32602`.
 - `providers.list {}` → `{providers: ProviderInfo[]}`
+
+### Mobile push notifications
+- `push.register {deviceId: string, platform: PushPlatform, token: string, name?: string}` →
+  `{device: PushDevice}` — upserts a mobile push device registration in daemon SQLite and
+  broadcasts `push.devicesUpdated`. Tokens are write-only and never returned over RPC.
+  `deviceId` must match `[A-Za-z0-9._-]{1,128}`; `token` must be 1–4096 non-whitespace chars.
+- `push.unregister {deviceId: string}` → `{ok: true}` — removes a registered device if present
+  (idempotent) and broadcasts `push.devicesUpdated` when removed.
+- `push.list {}` → `{devices: PushDevice[]}` — lists registered devices newest-updated first
+  (without tokens).
+- `push.test {deviceId?: string}` → `PushTestResult` — sends a test notification through the
+  centralized push relay (`https://speeddial.sh/api/push/send` by default) to the specified
+  device or all registered devices, pruning stale unregistered tokens. Returns `-32002` when
+  a specific `deviceId` is not registered.
 
 ### Harnesses
 - `harnesses.list {}` → `{harnesses: HarnessInfo[]}` — returns only installed built-in
@@ -1266,6 +1298,7 @@ When a turn finishes (completes, cancels, or errors) on a Buddy-started session,
 - `session.event {sessionId: string, seq: int, event: SessionEvent}`
 - `git.changed {projectId: string}` — a daemon-side watcher noticed the project's session git summaries move (a session gained/lost commits or dirty state, a merge/rebase advanced the local base branch under its siblings, a periodic fetch advanced `origin/<baseBranch>`, or a session's pull request changed); clients refresh their badges with `git.sessionSummaries`. Sent at most once per watcher pass per project and only for actual changes; a watcher pass recomputes from local state every ~15s while any client is connected.
 - `daemon.settingsUpdated {settings: DaemonSettings}` — daemon runtime settings changed
+- `push.devicesUpdated {devices: PushDevice[]}` — registered mobile push devices changed (registered, unregistered, or pruned after FCM reported `UNREGISTERED`)
 - `projects.changed {}` — clients refetch `projects.list`
 - `note.updated {note: SessionNote}` — a note was created or changed
 - `note.removed {noteId: string, sessionId: string}` — a note was deleted via `notes.delete`
@@ -1309,12 +1342,11 @@ postpone archival. A restart error advances activity so an interrupted turn stay
 
 ## Session links
 
-Completion push notifications configured through `serve --ntfy-topic` use
-`speeddial://session?sessionId=<id>&projectId=<id>` to open the mobile app.
+Completion push notifications configured through `serve --ntfy-topic` and mobile FCM
+notifications use `speeddial://session?sessionId=<id>&projectId=<id>` (and
+`speeddial://buddy?buddyId=<id>` for proactive Buddy replies) to open the mobile app.
 With `--ntfy-app-url`, the same query parameters are added to the configured
 HTTP(S) frontend URL, retaining its path, existing query parameters, and fragment.
-The shared `SessionLink` helper builds and parses these URLs; they contain no
+The shared `SessionLink` and `BuddyLink` helpers build and parse these URLs; they contain no
 daemon credentials or device-local endpoint IDs. Clients resolve the IDs against
-already configured daemons and report missing or ambiguous matches. This is a
-frontend navigation convention; ntfy publishing adds no JSON-RPC methods,
-session fields, or WebSocket notifications.
+already configured daemons and report missing or ambiguous matches.

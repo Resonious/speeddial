@@ -1,11 +1,34 @@
-# SpeedDial landing page
+# SpeedDial landing page & push relay
 
-Static site in `public/`, deployed as an assets-only Cloudflare Worker
-(`wrangler.jsonc`, no script).
+Static site in `public/` plus the centralized FCM push relay Worker in `src/`
+(`wrangler.jsonc`). Static routes are served directly from Cloudflare's asset
+cache; only `/api/*` invokes the Worker.
+
+## Push notification setup (FCM)
+
+1. In Firebase Console, create/open your project and add an Android app with
+   package name `sh.speeddial.speeddial`.
+2. Download `google-services.json` and place it at
+   `packages/app/android/app/google-services.json` (gitignored; Gradle applies
+   the Google Services plugin automatically when present and skips it when
+   absent), then rebuild the Android APK.
+3. Generate a Firebase Admin SDK service account JSON key (Firebase Console →
+   Project Settings → Service accounts → Generate new private key) and upload
+   it once as a Wrangler secret:
 
 ```bash
 cd site
+wrangler secret put FCM_SERVICE_ACCOUNT < path/to/service-account.json
 wrangler deploy            # https://speeddial.sh (account pinned in wrangler.jsonc)
+```
+
+Verify with `curl https://speeddial.sh/api/push/health` (expects
+`{"ok":true,"configured":true}`).
+
+Run relay unit tests locally:
+
+```bash
+node --test site/test/push.test.mjs
 ```
 
 ## Screenshots

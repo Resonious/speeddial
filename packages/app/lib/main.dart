@@ -89,6 +89,9 @@ Future<void> main(List<String> args) async {
   await data.settings.init();
   await data.drafts.init();
   await data.shares.init();
+  if (!demoMode) {
+    unawaited(data.push.init());
+  }
   if (!demoMode &&
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.android ||
@@ -163,6 +166,7 @@ class _SpeedDialAppState extends State<SpeedDialApp>
     with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navigator = GlobalKey<NavigatorState>();
   late final SessionLinkStore _sessionLinks;
+  StreamSubscription<String>? _pushLinkSub;
   int _prRevealRevision = 0;
 
   @override
@@ -172,6 +176,17 @@ class _SpeedDialAppState extends State<SpeedDialApp>
     _prRevealRevision = widget.data.shares.pullRequests.revealRevision;
     widget.data.shares.pullRequests.addListener(_revealPullRequest);
     WidgetsBinding.instance.addObserver(this);
+    _pushLinkSub = widget.data.push.notificationLinks.listen((String raw) {
+      final Uri? uri = Uri.tryParse(raw);
+      if (uri != null) unawaited(_handleSessionUri(uri));
+    });
+    unawaited(
+      widget.data.push.takeInitialNotificationLink().then((String? raw) {
+        if (!mounted || raw == null) return;
+        final Uri? uri = Uri.tryParse(raw);
+        if (uri != null) unawaited(_handleSessionUri(uri));
+      }),
+    );
     final Uri? initialUri = kIsWeb
         ? Uri.base
         : Uri.tryParse(
@@ -180,9 +195,16 @@ class _SpeedDialAppState extends State<SpeedDialApp>
     final SessionLink? link = initialUri == null
         ? null
         : SessionLink.fromUri(initialUri);
+    final BuddyLink? buddyLink = initialUri == null
+        ? null
+        : BuddyLink.fromUri(initialUri);
     if (link != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_openSessionLink(link));
+      });
+    } else if (buddyLink != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_openBuddyLink(buddyLink));
       });
     }
   }
@@ -208,9 +230,39 @@ class _SpeedDialAppState extends State<SpeedDialApp>
 
   Future<bool> _handleSessionUri(Uri uri) async {
     final SessionLink? link = SessionLink.fromUri(uri);
-    if (link == null) return false;
-    unawaited(_openSessionLink(link));
-    return true;
+    if (link != null) {
+      unawaited(_openSessionLink(link));
+      return true;
+    }
+    final BuddyLink? buddyLink = BuddyLink.fromUri(uri);
+    if (buddyLink != null) {
+      unawaited(_openBuddyLink(buddyLink));
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _openBuddyLink(BuddyLink link) async {
+    try {
+      if (await _sessionLinks.openBuddy(link) && mounted) {
+        _navigator.currentState?.popUntil(
+          (Route<Object?> route) =>
+              route.isFirst && !route.willHandlePopInternally,
+        );
+      }
+    } on Object catch (error) {
+      debugPrint('Buddy link failed: $error');
+      if (!mounted) return;
+      final OverlayState? overlay = _navigator.currentState?.overlay;
+      if (overlay == null) return;
+      showToastOn(
+        overlay,
+        error is SessionLinkException
+            ? error.message
+            : 'Could not open the Buddy. Check your daemon connections.',
+        tone: ToastTone.error,
+      );
+    }
   }
 
   Future<void> _openSessionLink(SessionLink link) async {
@@ -239,6 +291,7 @@ class _SpeedDialAppState extends State<SpeedDialApp>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_pushLinkSub?.cancel());
     widget.data.shares.pullRequests.removeListener(_revealPullRequest);
     _sessionLinks.dispose();
     // Tear down the store graph and stop the embedded daemon (best-effort):
@@ -258,6 +311,7 @@ class _SpeedDialAppState extends State<SpeedDialApp>
     if (state == AppLifecycleState.resumed) {
       widget.data.reconnectAll();
       unawaited(widget.data.shares.resumeIOS());
+      unawaited(widget.data.push.refreshPlatformStatus());
     } else if (state == AppLifecycleState.detached) {
       unawaited(_flushDrafts());
       unawaited(widget.data.stopLocalDaemon());

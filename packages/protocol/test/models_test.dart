@@ -374,11 +374,20 @@ void main() {
     });
 
     test('DaemonSettings roundtrip and defaults', () {
-      expect(DaemonSettings.fromJson(const <String, Object?>{}).autoSleepMinutes, kDefaultAutoSleepMinutes);
-      const settings = DaemonSettings(autoSleepMinutes: 60);
+      final defaults = DaemonSettings.fromJson(const <String, Object?>{});
+      expect(defaults.autoSleepMinutes, kDefaultAutoSleepMinutes);
+      expect(defaults.mobilePushEnabled, kDefaultMobilePushEnabled);
+      const settings = DaemonSettings(
+        autoSleepMinutes: 60,
+        mobilePushEnabled: false,
+      );
       final decoded = DaemonSettings.fromJson(settings.toJson());
       expect(decoded.autoSleepMinutes, 60);
-      expect(decoded.toJson(), <String, Object?>{'autoSleepMinutes': 60});
+      expect(decoded.mobilePushEnabled, isFalse);
+      expect(decoded.toJson(), <String, Object?>{
+        'autoSleepMinutes': 60,
+        'mobilePushEnabled': false,
+      });
     });
 
     test('Session defaults to no thinking levels on older daemons', () {

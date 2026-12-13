@@ -144,6 +144,29 @@ class DaemonConfigStore extends StoreBase {
     }
   }
 
+  Future<DaemonSettings> setMobilePushEnabled(
+    String daemonId,
+    bool enabled,
+  ) async {
+    _ensureSettingsSubscription(daemonId);
+    _savingSettings.add(daemonId);
+    notifyListeners();
+    try {
+      final DaemonSettings updated = await _clientFor(
+        daemonId,
+      ).updateDaemonSettings(mobilePushEnabled: enabled);
+      _settingsByDaemon[daemonId] = updated;
+      _lastError = null;
+      return updated;
+    } catch (error) {
+      _lastError = error;
+      rethrow;
+    } finally {
+      _savingSettings.remove(daemonId);
+      notifyListeners();
+    }
+  }
+
   @override
   void dispose() {
     for (final StreamSubscription<DaemonSettings> sub in _settingsSubs.values) {

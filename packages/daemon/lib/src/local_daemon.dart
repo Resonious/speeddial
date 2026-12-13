@@ -12,6 +12,7 @@
 /// the same database (or give it a different [start] `dbPath`).
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -22,6 +23,7 @@ import 'daemon_config.dart';
 import 'engine/session_engine.dart';
 import 'git/git_service.dart';
 import 'git/pr_service.dart';
+import 'notifications/push_notifier.dart';
 import 'paths.dart';
 import 'providers/provider_registry.dart';
 import 'server/ws_server.dart';
@@ -34,6 +36,7 @@ class LocalDaemon {
     this._server,
     this._engine,
     this._buddies,
+    this._pushNotifier,
     this._store,
     this._bindHost,
   );
@@ -41,6 +44,7 @@ class LocalDaemon {
   final SpeedDialServer _server;
   final SessionEngine _engine;
   final BuddyEngine _buddies;
+  final PushNotifier _pushNotifier;
   final DaemonStore _store;
   final String _bindHost;
 
@@ -112,6 +116,10 @@ class LocalDaemon {
     Directory(p.dirname(resolvedDb)).createSync(recursive: true);
 
     final store = DaemonStore.forDaemon(resolvedDb);
+    final pushNotifier = PushNotifier(
+      store: store,
+      relayUrl: config.resolvedPushRelayUrl,
+    );
     final providers = ProviderRegistry(
       environmentProvider: store.daemonEnvironment,
     );
@@ -124,11 +132,20 @@ class LocalDaemon {
       store: store,
       providers: providers,
       git: git,
+      onTurnComplete: pushNotifier.publishTurnComplete,
+      onPermissionRequest: pushNotifier.publishPermissionRequest,
+      onTurnError: pushNotifier.publishTurnError,
       autoArchiveAfter: config.autoArchiveAfter,
       autoArchiveKeep: config.autoArchiveKeep,
       autoSleepAfter: Duration(minutes: effectiveAutoSleepMinutes),
     );
-    final buddies = BuddyEngine(store: store, providers: providers);
+    final buddies = BuddyEngine(
+      store: store,
+      providers: providers,
+      onProactiveReply: (buddy, text) {
+        unawaited(pushNotifier.publishBuddyReply(buddy, text));
+      },
+    );
     final pr = PrService();
 
     final SpeedDialServer server;
@@ -145,15 +162,17 @@ class LocalDaemon {
         authToken: token.isEmpty ? null : token,
         git: git,
         pr: pr,
+        pushNotifier: pushNotifier,
       );
     } on Object {
       await buddies.dispose();
       await engine.dispose();
+      await pushNotifier.drain();
       store.dispose();
       rethrow;
     }
 
-    return LocalDaemon._(server, engine, buddies, store, host);
+    return LocalDaemon._(server, engine, buddies, pushNotifier, store, host);
   }
 
   /// Shuts the daemon down: disposes the engine (kills agent processes),
@@ -161,6 +180,7 @@ class LocalDaemon {
   Future<void> stop() async {
     await _buddies.dispose();
     await _engine.dispose();
+    await _pushNotifier.drain();
     await _server.close();
     _store.dispose();
   }

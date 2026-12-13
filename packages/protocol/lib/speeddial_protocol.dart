@@ -7,6 +7,7 @@ export 'src/archive.dart';
 export 'src/buddy.dart';
 export 'src/models.dart';
 export 'src/notes.dart';
+export 'src/push.dart';
 export 'src/queue.dart';
 export 'src/oauth_callback_page.dart';
 export 'src/events.dart';

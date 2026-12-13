@@ -45,7 +45,28 @@ abstract class DaemonClient {
   Future<DaemonSettings> daemonSettings();
 
   /// Updates persisted runtime daemon settings and returns the new state.
-  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes});
+  Future<DaemonSettings> updateDaemonSettings({
+    int? autoSleepMinutes,
+    bool? mobilePushEnabled,
+  });
+
+  /// Registers or updates a mobile push notification target on this daemon.
+  Future<PushDevice> registerPushDevice({
+    required String deviceId,
+    required PushPlatform platform,
+    required String token,
+    String? name,
+  });
+
+  /// Removes a mobile push device registration from this daemon (idempotent).
+  Future<void> unregisterPushDevice(String deviceId);
+
+  /// Lists registered mobile push devices (tokens are omitted).
+  Future<List<PushDevice>> listPushDevices();
+
+  /// Sends a test mobile push notification to [deviceId] or all registered
+  /// devices.
+  Future<PushTestResult> sendTestPush({String? deviceId});
 
   /// Installed built-in harness CLIs and their current versions.
   Future<List<HarnessInfo>> listHarnesses();
@@ -524,6 +545,9 @@ abstract class DaemonClient {
 
   /// Emits whenever the daemon announces `daemon.settingsUpdated`.
   Stream<DaemonSettings> get daemonSettingsUpdates;
+
+  /// Emits whenever the daemon announces `push.devicesUpdated`.
+  Stream<List<PushDevice>> get pushDevicesUpdates;
 
   /// `buddy.created` and `buddy.updated` notifications.
   Stream<Buddy> get buddyUpdates;

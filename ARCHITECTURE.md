@@ -332,15 +332,20 @@ lib/src/engine/     SessionEngine owns live AgentClient processes per session, m
                     context resolver and saves other binary files as tool-readable paths. Tool progress persists lifecycle metadata rather than
                     repeated accumulated output; terminal tool content/raw payloads are
                     bounded before they enter history.
-lib/src/notifications/  Opt-in ntfy.sh completed-turn publishing. The engine
-                    collects the latest logical message only while a turn is
-                    active and a completion callback is configured; title and
-                    final text are captured at terminal idle. Delivery runs
-                    independently of the turn and failures are logged without
-                    changing its outcome. Shutdown drains pending deliveries.
-                    NtfyNotifier uses dart:io with a 10-second exchange deadline,
-                    bounded Unicode-safe title/message previews, Markdown,
-                    a completion tag, and a session click/action link.
+lib/src/notifications/  Opt-in ntfy.sh completed-turn publishing plus centralized
+                    mobile FCM push delivery (`PushNotifier`). The engine
+                    collects the latest logical message while a turn is active,
+                    and notifies on completed turns, parked permission/question
+                    requests, turn errors, and proactive Buddy replies. Delivery
+                    runs independently of turns and failures are logged without
+                    changing outcomes; shutdown drains pending deliveries.
+                    `NtfyNotifier` posts directly to ntfy.sh; `PushNotifier`
+                    posts to the centralized `speeddial.sh/api/push/send` relay
+                    (overridable via `pushRelayUrl` / `--push-relay-url`) so
+                    daemons never hold Firebase credentials, respects the
+                    per-daemon `mobilePushEnabled` setting, and automatically
+                    prunes stale devices when the relay returns HTTP 410
+                    (`UNREGISTERED` / `INVALID_TOKEN`).
 lib/src/store/      Bundled SQLite (package:sqlite3 build hooks; no system SQLite runtime
                     dependency) at ~/.speeddial/speeddial.db (override with --db or
                     SPEEDIAL_DB). Tables: projects, sessions, session_events,
@@ -545,7 +550,9 @@ lib/src/ui/left/             tabbed rail: Sessions keeps the selected daemon's p
                              composer on the live session), pin/unpin/rename/archive/delete menus
 lib/src/ui/settings/         daemon-scoped MCP profile list/editor, installed
                              harness/version list with update actions, write-only
-                             daemon environment editor, idle session sleep settings
+                             daemon environment editor, idle session sleep and
+                             per-daemon mobile push notification settings with
+                             registered device management and test delivery
                              (`daemon_settings_page.dart`), and the built-in daemon's
                              interface/port/token settings (apply restarts the
                              embedded daemon and repoints its endpoint); stored

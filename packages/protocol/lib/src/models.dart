@@ -1905,22 +1905,35 @@ class DaemonInfo {
 /// session's agent process to sleep.
 const int kDefaultAutoSleepMinutes = 30;
 
+/// Default per-daemon mobile push setting when not explicitly persisted.
+const bool kDefaultMobilePushEnabled = true;
+
 /// Runtime daemon settings configurable through `daemon.settings` /
 /// `daemon.updateSettings`.
 class DaemonSettings {
-  const DaemonSettings({this.autoSleepMinutes = kDefaultAutoSleepMinutes});
+  const DaemonSettings({
+    this.autoSleepMinutes = kDefaultAutoSleepMinutes,
+    this.mobilePushEnabled = kDefaultMobilePushEnabled,
+  });
 
   /// Inactivity timeout in whole minutes before stopping an idle resumable
   /// session's agent process; zero disables automatic sleep.
   final int autoSleepMinutes;
 
+  /// Whether this daemon delivers mobile push notifications to registered
+  /// devices.
+  final bool mobilePushEnabled;
+
   factory DaemonSettings.fromJson(Map<String, Object?> json) => DaemonSettings(
     autoSleepMinutes:
         json['autoSleepMinutes'] as int? ?? kDefaultAutoSleepMinutes,
+    mobilePushEnabled:
+        json['mobilePushEnabled'] as bool? ?? kDefaultMobilePushEnabled,
   );
 
   Map<String, Object?> toJson() => <String, Object?>{
     'autoSleepMinutes': autoSleepMinutes,
+    'mobilePushEnabled': mobilePushEnabled,
   };
 }
 

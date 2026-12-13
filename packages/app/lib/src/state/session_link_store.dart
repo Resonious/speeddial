@@ -95,4 +95,63 @@ class SessionLinkStore extends StoreBase {
       rethrow;
     }
   }
+
+  Future<bool> openBuddy(BuddyLink link) async {
+    final int request = ++_request;
+    _lastError = null;
+    notifyListeners();
+    try {
+      final List<({String daemonId, Buddy? buddy, Object? error})> results =
+          await Future.wait(
+            _data.connections.activeEndpoints.map((
+              DaemonEndpoint endpoint,
+            ) async {
+              try {
+                final DaemonClient client = _data.clientFor(endpoint.id);
+                if (client is WsDaemonClient) await client.connect();
+                if (isDisposed || _data.isDisposed || request != _request) {
+                  return (daemonId: endpoint.id, buddy: null, error: null);
+                }
+                final List<Buddy> listed = await client.listBuddies();
+                Buddy? match;
+                for (final Buddy candidate in listed) {
+                  if (candidate.id == link.buddyId) {
+                    match = candidate;
+                    break;
+                  }
+                }
+                return (daemonId: endpoint.id, buddy: match, error: null);
+              } on Object catch (error) {
+                return (daemonId: endpoint.id, buddy: null, error: error);
+              }
+            }),
+          );
+      if (isDisposed || _data.isDisposed || request != _request) return false;
+      final matches = results.where((r) => r.buddy != null).toList();
+      if (matches.length > 1) {
+        throw const SessionLinkException(
+          'This Buddy exists on multiple daemons. Choose it in the Buddy list.',
+        );
+      }
+      if (matches.isEmpty) {
+        for (final result in results) {
+          if (result.error != null) throw result.error!;
+        }
+        throw const SessionLinkException(
+          'This Buddy is not available on your configured daemons.',
+        );
+      }
+      final match = matches.single;
+      _data.selection.selectBuddy(
+        daemonId: match.daemonId,
+        buddyId: link.buddyId,
+      );
+      return true;
+    } on Object catch (error) {
+      if (isDisposed || _data.isDisposed || request != _request) return false;
+      _lastError = error;
+      notifyListeners();
+      rethrow;
+    }
+  }
 }

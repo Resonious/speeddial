@@ -15,6 +15,7 @@ import 'package:speeddial_daemon/src/engine/session_engine.dart';
 import 'package:speeddial_daemon/src/git/git_service.dart';
 import 'package:speeddial_daemon/src/git/pr_service.dart';
 import 'package:speeddial_daemon/src/notifications/ntfy_notifier.dart';
+import 'package:speeddial_daemon/src/notifications/push_notifier.dart';
 import 'package:speeddial_daemon/src/providers/provider_registry.dart';
 import 'package:speeddial_daemon/src/server/ws_server.dart';
 import 'package:speeddial_daemon/src/store/daemon_store.dart';
@@ -78,6 +79,12 @@ class ServeCommand extends Command<int> {
         help:
             'Hosted SpeedDial web app URL for notification links '
             '(requires --ntfy-topic). Defaults to opening the mobile app.',
+      )
+      ..addOption(
+        'push-relay-url',
+        help:
+            'Override the mobile push notification relay URL '
+            '(default: config.json pushRelayUrl, or https://speeddial.sh/api/push/send).',
       );
   }
 
@@ -114,12 +121,21 @@ class ServeCommand extends Command<int> {
       }
       configOverrides[key] = value!;
     }
+    final String? pushRelayUrlRaw = argResults!['push-relay-url'] as String?;
+    if (pushRelayUrlRaw != null) {
+      try {
+        DaemonConfig.parsePushRelayUrl(pushRelayUrlRaw);
+      } on FormatException catch (error) {
+        throw UsageException('Invalid --push-relay-url: ${error.message}', usage);
+      }
+    }
     final DaemonConfig config;
     try {
       config = DaemonConfig.load(
         autoArchiveHours: configOverrides['autoArchiveHours'],
         autoArchiveKeep: configOverrides['autoArchiveKeep'],
         autoSleepMinutes: configOverrides['autoSleepMinutes'],
+        pushRelayUrl: pushRelayUrlRaw,
       );
     } on FormatException catch (error) {
       throw UsageException('Invalid config.json: ${error.message}', usage);
@@ -169,6 +185,10 @@ class ServeCommand extends Command<int> {
       await updater.initialize();
     }
     final store = DaemonStore.forDaemon(dbPath);
+    final pushNotifier = PushNotifier(
+      store: store,
+      relayUrl: config.resolvedPushRelayUrl,
+    );
     final providers = ProviderRegistry(
       environmentProvider: store.daemonEnvironment,
     );
@@ -181,7 +201,17 @@ class ServeCommand extends Command<int> {
       store: store,
       providers: providers,
       git: git,
-      onTurnComplete: notifier?.publish,
+      onTurnComplete: (session, finalText) async {
+        await Future.wait<void>(<Future<void>>[
+          if (notifier != null)
+            notifier.publish(session, finalText).catchError((Object err) {
+              stderr.writeln('Turn ntfy notification failed: $err');
+            }),
+          pushNotifier.publishTurnComplete(session, finalText),
+        ]);
+      },
+      onPermissionRequest: pushNotifier.publishPermissionRequest,
+      onTurnError: pushNotifier.publishTurnError,
       autoArchiveAfter: config.autoArchiveAfter,
       autoArchiveKeep: config.autoArchiveKeep,
       autoSleepAfter: Duration(minutes: effectiveAutoSleepMinutes),
@@ -189,15 +219,16 @@ class ServeCommand extends Command<int> {
     buddies = BuddyEngine(
       store: store,
       providers: providers,
-      onProactiveReply: notifier == null
-          ? null
-          : (buddy, text) {
-              unawaited(
-                notifier.publishBuddy(buddy, text).catchError((Object err) {
-                  stderr.writeln('Buddy ntfy notification failed: $err');
-                }),
-              );
-            },
+      onProactiveReply: (buddy, text) {
+        if (notifier != null) {
+          unawaited(
+            notifier.publishBuddy(buddy, text).catchError((Object err) {
+              stderr.writeln('Buddy ntfy notification failed: $err');
+            }),
+          );
+        }
+        unawaited(pushNotifier.publishBuddyReply(buddy, text));
+      },
     );
     final pr = PrService();
 
@@ -232,11 +263,13 @@ class ServeCommand extends Command<int> {
         authToken: authToken,
         git: git,
         pr: pr,
+        pushNotifier: pushNotifier,
       );
     } on Object {
       // Do not leak the engine/store when binding fails.
       await buddies.dispose();
       await engine.dispose();
+      await pushNotifier.drain();
       store.dispose();
       rethrow;
     }
@@ -261,6 +294,7 @@ class ServeCommand extends Command<int> {
       await server.close();
       await buddies.dispose();
       await engine.dispose();
+      await pushNotifier.drain();
       store.dispose();
       _deleteDiscoveryFile();
       stdout.writeln('speeddial daemon stopped');

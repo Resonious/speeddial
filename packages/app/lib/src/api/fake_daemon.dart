@@ -75,6 +75,9 @@ class FakeDaemonClient implements DaemonClient {
   };
   final Map<String, String> _environment = <String, String>{};
   DaemonSettings _daemonSettings = const DaemonSettings();
+  final Map<String, PushDevice> _pushDevices = <String, PushDevice>{};
+  final Map<String, String> _pushTokens = <String, String>{};
+  int testPushCalls = 0;
 
   /// Harness ids updated through [updateHarness], for demo/widget assertions.
   final List<String> harnessUpdateCalls = <String>[];
@@ -137,6 +140,7 @@ class FakeDaemonClient implements DaemonClient {
   late final StreamController<SessionQueue> _queueController;
   late final StreamController<void> _projectsChangedController;
   late final StreamController<DaemonSettings> _daemonSettingsController;
+  late final StreamController<List<PushDevice>> _pushDevicesController;
   late final StreamController<SessionNote> _noteUpdatesController;
   late final StreamController<String> _noteRemovalsController;
 
@@ -319,6 +323,7 @@ class FakeDaemonClient implements DaemonClient {
     _queueController = StreamController<SessionQueue>.broadcast();
     _projectsChangedController = StreamController<void>.broadcast();
     _daemonSettingsController = StreamController<DaemonSettings>.broadcast();
+    _pushDevicesController = StreamController<List<PushDevice>>.broadcast();
     gitChangedController = StreamController<String>.broadcast();
     _noteUpdatesController = StreamController<SessionNote>.broadcast();
     _noteRemovalsController = StreamController<String>.broadcast();
@@ -593,19 +598,90 @@ class FakeDaemonClient implements DaemonClient {
   }
 
   @override
-  Future<DaemonSettings> updateDaemonSettings({int? autoSleepMinutes}) async {
+  Future<DaemonSettings> updateDaemonSettings({
+    int? autoSleepMinutes,
+    bool? mobilePushEnabled,
+  }) async {
     _ensureSeeded();
-    if (autoSleepMinutes != null) {
-      if (autoSleepMinutes < 0) {
-        throw DaemonError(
-          -32602,
-          'autoSleepMinutes must be a non-negative whole number of minutes',
-        );
-      }
-      _daemonSettings = DaemonSettings(autoSleepMinutes: autoSleepMinutes);
+    if (autoSleepMinutes != null && autoSleepMinutes < 0) {
+      throw DaemonError(
+        -32602,
+        'autoSleepMinutes must be a non-negative whole number of minutes',
+      );
+    }
+    if (autoSleepMinutes != null || mobilePushEnabled != null) {
+      _daemonSettings = DaemonSettings(
+        autoSleepMinutes: autoSleepMinutes ?? _daemonSettings.autoSleepMinutes,
+        mobilePushEnabled:
+            mobilePushEnabled ?? _daemonSettings.mobilePushEnabled,
+      );
       if (!_disposed) _daemonSettingsController.add(_daemonSettings);
     }
     return _daemonSettings;
+  }
+
+  List<PushDevice> _sortedPushDevices() {
+    final List<PushDevice> devices = _pushDevices.values.toList()
+      ..sort((PushDevice a, PushDevice b) {
+        final int byTime = b.updatedAt.compareTo(a.updatedAt);
+        return byTime != 0 ? byTime : a.id.compareTo(b.id);
+      });
+    return List<PushDevice>.unmodifiable(devices);
+  }
+
+  /// Test helper: inspect the last token registered for [deviceId].
+  String? registeredPushToken(String deviceId) => _pushTokens[deviceId];
+
+  @override
+  Future<PushDevice> registerPushDevice({
+    required String deviceId,
+    required PushPlatform platform,
+    required String token,
+    String? name,
+  }) async {
+    _ensureSeeded();
+    final PushDevice device = PushDevice(
+      id: deviceId,
+      platform: platform,
+      name: name == null || name.trim().isEmpty ? null : name.trim(),
+      updatedAt: DateTime.now().toUtc(),
+    );
+    _pushDevices[deviceId] = device;
+    _pushTokens[deviceId] = token;
+    if (!_disposed) _pushDevicesController.add(_sortedPushDevices());
+    return device;
+  }
+
+  @override
+  Future<void> unregisterPushDevice(String deviceId) async {
+    _ensureSeeded();
+    final bool removed = _pushDevices.remove(deviceId) != null;
+    _pushTokens.remove(deviceId);
+    if (removed && !_disposed) {
+      _pushDevicesController.add(_sortedPushDevices());
+    }
+  }
+
+  @override
+  Future<List<PushDevice>> listPushDevices() async {
+    _ensureSeeded();
+    return _sortedPushDevices();
+  }
+
+  @override
+  Future<PushTestResult> sendTestPush({String? deviceId}) async {
+    _ensureSeeded();
+    testPushCalls += 1;
+    if (deviceId != null) {
+      if (!_pushDevices.containsKey(deviceId)) {
+        throw const DaemonError(
+          kErrNotFound,
+          'Push device is not registered on this daemon',
+        );
+      }
+      return const PushTestResult(sent: 1, failed: 0, removed: 0);
+    }
+    return PushTestResult(sent: _pushDevices.length, failed: 0, removed: 0);
   }
 
   @override
@@ -2749,6 +2825,12 @@ class FakeDaemonClient implements DaemonClient {
   }
 
   @override
+  Stream<List<PushDevice>> get pushDevicesUpdates {
+    _ensureSeeded();
+    return _pushDevicesController.stream;
+  }
+
+  @override
   Stream<SessionNote> get noteUpdates {
     _ensureSeeded();
     return _noteUpdatesController.stream;
@@ -2795,6 +2877,7 @@ class FakeDaemonClient implements DaemonClient {
       await _queueController.close();
       await _projectsChangedController.close();
       await _daemonSettingsController.close();
+      await _pushDevicesController.close();
       await gitChangedController.close();
       await _noteUpdatesController.close();
       await _noteRemovalsController.close();

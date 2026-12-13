@@ -10,6 +10,7 @@ import 'api/fake_daemon.dart';
 import 'api/local_history.dart';
 import 'api/ws_daemon_client.dart';
 import 'local_daemon/local_daemon.dart';
+import 'push/push_platform.dart';
 import 'state/buddies_store.dart';
 import 'state/chat_store.dart';
 import 'state/daemon_config_store.dart';
@@ -20,6 +21,7 @@ import 'state/git_store.dart';
 import 'state/notes_store.dart';
 import 'state/mcp_store.dart';
 import 'state/projects_store.dart';
+import 'state/push_store.dart';
 import 'state/replies_store.dart';
 import 'state/sessions_store.dart';
 import 'state/settings_store.dart';
@@ -436,6 +438,7 @@ class AppData {
     this.daemonHistoryDetail = SessionHistoryDetail.full,
     int chatHistoryPageSize = 500,
     int chatRetainedSessionLimit = 0,
+    PushPlatformBridge? pushBridge,
   }) : connections = connections ?? ConnectionsStore(),
        selection = selection ?? SelectionStore(),
        settings = settings ?? SettingsStore(),
@@ -466,12 +469,19 @@ class AppData {
     );
     mcp = McpStore(clientFor: this.clientFor);
     daemonConfig = DaemonConfigStore(clientFor: this.clientFor);
+    push = PushStore(
+      clientFor: this.clientFor,
+      connectedDaemonIds: _pushSyncDaemonIds,
+      bridge: pushBridge,
+    );
     shares = ShareStore(this);
     fileTransfers = FileTransferStore(shares);
     // Endpoints added after construction connect on arrival; status-only
     // changes are filtered out by [_connectedEndpointIds] to avoid churn.
     this.connections.addListener(_onConnectionsChanged);
     this.connections.addListener(_onNotesConnectionsChanged);
+    this.connections.addListener(_onPushConnectionsChanged);
+    this.selection.addListener(_onPushSelectionChanged);
   }
 
   final ConnectionsStore connections;
@@ -490,6 +500,7 @@ class AppData {
   late final NotesStore notes;
   late final McpStore mcp;
   late final DaemonConfigStore daemonConfig;
+  late final PushStore push;
   late final ShareStore shares;
 
   /// Replies to selected timeline text, staged for each session's next send.
@@ -579,6 +590,38 @@ class AppData {
       pending.add(_connectQuietly(endpoint.id));
     }
     await Future.wait<void>(pending);
+  }
+
+  Iterable<String> _pushSyncDaemonIds() sync* {
+    final Set<String> seen = <String>{};
+    for (final DaemonEndpoint endpoint in connections.activeEndpoints) {
+      if (connections.statusOf(endpoint.id) == ConnectionStatus.connected ||
+          _clients.containsKey(endpoint.id)) {
+        if (seen.add(endpoint.id)) yield endpoint.id;
+      }
+    }
+    for (final String id in _clients.keys) {
+      if (!connections.isDisabled(id) && seen.add(id)) yield id;
+    }
+  }
+
+  void _onPushConnectionsChanged() {
+    for (final DaemonEndpoint endpoint in connections.endpoints) {
+      if (connections.isDisabled(endpoint.id) ||
+          connections.statusOf(endpoint.id) != ConnectionStatus.connected) {
+        if (!_clients.containsKey(endpoint.id)) {
+          push.forgetDaemonRegistration(endpoint.id);
+        }
+      }
+    }
+    unawaited(push.syncConnectedDaemons());
+  }
+
+  void _onPushSelectionChanged() {
+    push.updateActiveTarget(
+      sessionId: selection.selectedSessionId,
+      buddyId: selection.selectedBuddyId,
+    );
   }
 
   void _onNotesConnectionsChanged() {
@@ -819,6 +862,8 @@ class AppData {
     _disposed = true;
     connections.removeListener(_onConnectionsChanged);
     connections.removeListener(_onNotesConnectionsChanged);
+    connections.removeListener(_onPushConnectionsChanged);
+    selection.removeListener(_onPushSelectionChanged);
     for (final MapEntry<String, VoidCallback> entry
         in _statusListeners.entries) {
       _websocketClients[entry.key]?.connState.removeListener(entry.value);
@@ -842,6 +887,7 @@ class AppData {
     notes.dispose();
     mcp.dispose();
     daemonConfig.dispose();
+    push.dispose();
     drafts.dispose();
     settings.dispose();
     embeddedDaemon.dispose();
