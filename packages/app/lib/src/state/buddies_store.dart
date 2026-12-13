@@ -1,0 +1,717 @@
+import 'dart:async';
+import 'dart:collection';
+
+import 'package:flutter/foundation.dart';
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+import '../api/daemon_client.dart';
+
+typedef _BuddyKey = ({String daemonId, String buddyId});
+
+class _DaemonSubs {
+  _DaemonSubs({
+    required this.updates,
+    required this.removals,
+    required this.memos,
+    required this.watchers,
+    required this.resynced,
+  });
+
+  final StreamSubscription<Buddy> updates;
+  final StreamSubscription<String> removals;
+  final StreamSubscription<({String buddyId, List<BuddyMemo> memos})> memos;
+  final StreamSubscription<({String buddyId, List<BuddyWatcher> watchers})>
+  watchers;
+  final StreamSubscription<void> resynced;
+
+  void cancel() {
+    unawaited(updates.cancel());
+    unawaited(removals.cancel());
+    unawaited(memos.cancel());
+    unawaited(watchers.cancel());
+    unawaited(resynced.cancel());
+  }
+}
+
+/// Manages Buddy state across configured daemons: Buddy lists, chat histories,
+/// live event streams, memos, watchers, and turn audit logs.
+class BuddiesStore extends ChangeNotifier {
+  BuddiesStore({required DaemonClient Function(String daemonId) clientFor})
+    : _clientFor = clientFor; // ignore: prefer_initializing_formals
+
+  final DaemonClient Function(String daemonId) _clientFor;
+
+  final Map<String, List<Buddy>> _buddiesByDaemon = <String, List<Buddy>>{};
+  final Map<String, bool> _loadingByDaemon = <String, bool>{};
+  final Map<String, Object?> _errorByDaemon = <String, Object?>{};
+  final Map<String, _DaemonSubs> _daemonSubs = <String, _DaemonSubs>{};
+
+  final Map<_BuddyKey, List<SessionEvent>> _events =
+      <_BuddyKey, List<SessionEvent>>{};
+  final Map<_BuddyKey, bool> _hasMoreHistory = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, bool> _loadingHistory = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, bool> _showQuietChecks = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, List<BuddyMemo>> _memos = <_BuddyKey, List<BuddyMemo>>{};
+  final Map<_BuddyKey, List<BuddyWatcher>> _watchers =
+      <_BuddyKey, List<BuddyWatcher>>{};
+  final Map<_BuddyKey, List<BuddyTurn>> _turns = <_BuddyKey, List<BuddyTurn>>{};
+  final Map<_BuddyKey, StreamSubscription<({int seq, bool visible, SessionEvent event})>>
+  _eventSubs =
+      <_BuddyKey, StreamSubscription<({int seq, bool visible, SessionEvent event})>>{};
+
+  Object? _lastError;
+  bool _disposed = false;
+
+  Object? get lastError => _lastError;
+
+  Object? errorFor(String daemonId) => _errorByDaemon[daemonId];
+
+  bool isLoading(String daemonId) => _loadingByDaemon[daemonId] ?? false;
+
+  List<Buddy> buddiesFor(String daemonId) =>
+      UnmodifiableListView<Buddy>(_buddiesByDaemon[daemonId] ?? const <Buddy>[]);
+
+  Buddy? buddyById(String daemonId, String buddyId) {
+    final List<Buddy>? list = _buddiesByDaemon[daemonId];
+    if (list == null) return null;
+    for (final Buddy b in list) {
+      if (b.id == buddyId) return b;
+    }
+    return null;
+  }
+
+  List<SessionEvent> eventsFor(String daemonId, String buddyId) =>
+      UnmodifiableListView<SessionEvent>(
+        _events[(daemonId: daemonId, buddyId: buddyId)] ??
+            const <SessionEvent>[],
+      );
+
+  bool hasMoreHistoryFor(String daemonId, String buddyId) =>
+      _hasMoreHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+
+  bool isLoadingHistoryFor(String daemonId, String buddyId) =>
+      _loadingHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+
+  bool showQuietChecksFor(String daemonId, String buddyId) =>
+      _showQuietChecks[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+
+  List<BuddyMemo> memosFor(String daemonId, String buddyId) =>
+      UnmodifiableListView<BuddyMemo>(
+        _memos[(daemonId: daemonId, buddyId: buddyId)] ?? const <BuddyMemo>[],
+      );
+
+  List<BuddyWatcher> watchersFor(String daemonId, String buddyId) =>
+      UnmodifiableListView<BuddyWatcher>(
+        _watchers[(daemonId: daemonId, buddyId: buddyId)] ??
+            const <BuddyWatcher>[],
+      );
+
+  List<BuddyTurn> turnsFor(String daemonId, String buddyId) =>
+      UnmodifiableListView<BuddyTurn>(
+        _turns[(daemonId: daemonId, buddyId: buddyId)] ?? const <BuddyTurn>[],
+      );
+
+  void _ensureDaemonSubscribed(String daemonId) {
+    if (_daemonSubs.containsKey(daemonId)) return;
+    final DaemonClient client = _clientFor(daemonId);
+    _daemonSubs[daemonId] = _DaemonSubs(
+      updates: client.buddyUpdates.listen((Buddy buddy) {
+        if (_disposed) return;
+        _upsertBuddyLocal(daemonId, buddy);
+        // Refresh turns when a turn completes.
+        if (buddy.status == BuddyStatus.idle ||
+            buddy.status == BuddyStatus.error) {
+          final _BuddyKey key = (daemonId: daemonId, buddyId: buddy.id);
+          if (_turns.containsKey(key)) {
+            unawaited(_refreshTurnsQuietly(daemonId, buddy.id));
+          }
+        }
+        notifyListeners();
+      }),
+      removals: client.buddyRemovals.listen((String buddyId) {
+        if (_disposed) return;
+        _removeBuddyLocal(daemonId, buddyId);
+        notifyListeners();
+      }),
+      memos: client.buddyMemosUpdates.listen((entry) {
+        if (_disposed) return;
+        _memos[(daemonId: daemonId, buddyId: entry.buddyId)] =
+            List<BuddyMemo>.of(entry.memos);
+        notifyListeners();
+      }),
+      watchers: client.buddyWatchersUpdates.listen((entry) {
+        if (_disposed) return;
+        _watchers[(daemonId: daemonId, buddyId: entry.buddyId)] =
+            List<BuddyWatcher>.of(entry.watchers);
+        notifyListeners();
+      }),
+      resynced: client.resynced.listen((_) {
+        if (_disposed) return;
+        unawaited(refresh(daemonId).catchError((Object _) {}));
+        for (final _BuddyKey key in _eventSubs.keys.toList()) {
+          if (key.daemonId == daemonId) {
+            unawaited(
+              loadBuddyDetails(
+                daemonId,
+                key.buddyId,
+              ).catchError((Object _) {}),
+            );
+          }
+        }
+      }),
+    );
+  }
+
+  void _ensureEventSubscribed(String daemonId, String buddyId) {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    if (_eventSubs.containsKey(key)) return;
+    final DaemonClient client = _clientFor(daemonId);
+    _eventSubs[key] = client.buddyEvents(buddyId).listen((entry) {
+      if (_disposed) return;
+      final bool includeSilent = _showQuietChecks[key] ?? false;
+      if (!entry.visible && !includeSilent) return;
+      final List<SessionEvent> list = _events[key] ??= <SessionEvent>[];
+      // Avoid duplicates if a buffered proactive event is flushed or replayed.
+      if (entry.seq > 0 && list.any((SessionEvent e) => e.seq == entry.seq)) {
+        return;
+      }
+      _appendOrMerge(list, entry.event);
+      notifyListeners();
+    });
+  }
+
+  static void _appendOrMerge(List<SessionEvent> list, SessionEvent event) {
+    if (list.isNotEmpty) {
+      final SessionEvent last = list.last;
+      if (last is AgentMessageChunkEvent &&
+          event is AgentMessageChunkEvent &&
+          last.messageId != null &&
+          last.messageId == event.messageId) {
+        list[list.length - 1] = AgentMessageChunkEvent(
+          text: '${last.text}${event.text}',
+          messageId: last.messageId,
+          seq: event.seq ?? last.seq,
+          timestamp: event.timestamp ?? last.timestamp,
+        );
+        return;
+      }
+      if (last is AgentThoughtChunkEvent &&
+          event is AgentThoughtChunkEvent &&
+          last.messageId != null &&
+          last.messageId == event.messageId) {
+        list[list.length - 1] = AgentThoughtChunkEvent(
+          text: '${last.text}${event.text}',
+          messageId: last.messageId,
+          seq: event.seq ?? last.seq,
+          timestamp: event.timestamp ?? last.timestamp,
+        );
+        return;
+      }
+    }
+    list.add(event);
+  }
+
+  Future<void> refresh(String daemonId) async {
+    _loadingByDaemon[daemonId] = true;
+    _errorByDaemon[daemonId] = null;
+    notifyListeners();
+    try {
+      _ensureDaemonSubscribed(daemonId);
+      final List<Buddy> list = await _clientFor(daemonId).listBuddies();
+      if (_disposed) return;
+      _buddiesByDaemon[daemonId] = List<Buddy>.of(list);
+      _errorByDaemon[daemonId] = null;
+    } on Object catch (error) {
+      if (_disposed) return;
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      rethrow;
+    } finally {
+      if (!_disposed) {
+        _loadingByDaemon[daemonId] = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Loads timeline history, memos, watchers, and recent turns for one Buddy.
+  Future<void> loadBuddyDetails(String daemonId, String buddyId) async {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    _ensureDaemonSubscribed(daemonId);
+    _ensureEventSubscribed(daemonId, buddyId);
+    _loadingHistory[key] = true;
+    notifyListeners();
+    try {
+      final DaemonClient client = _clientFor(daemonId);
+      final bool includeSilent = _showQuietChecks[key] ?? false;
+      final List<Object> results = await Future.wait<Object>(<Future<Object>>[
+        client.buddyHistory(buddyId, includeSilent: includeSilent),
+        client.listBuddyMemos(buddyId),
+        client.listBuddyWatchers(buddyId),
+        client.listBuddyTurns(buddyId),
+      ]);
+      if (_disposed) return;
+      final BuddyHistoryPage page = results[0] as BuddyHistoryPage;
+      final List<SessionEvent> merged = <SessionEvent>[];
+      for (final SessionEvent event in page.events) {
+        _appendOrMerge(merged, event);
+      }
+      _events[key] = merged;
+      _hasMoreHistory[key] = page.hasMore;
+      _memos[key] = List<BuddyMemo>.of(results[1] as List<BuddyMemo>);
+      _watchers[key] = List<BuddyWatcher>.of(results[2] as List<BuddyWatcher>);
+      _turns[key] = List<BuddyTurn>.of(results[3] as List<BuddyTurn>);
+
+      final Buddy? current = buddyById(daemonId, buddyId);
+      if (current != null && current.unreadCount > 0) {
+        unawaited(
+          markRead(daemonId, buddyId).then<void>((_) {}, onError: (Object _) {}),
+        );
+      }
+    } on Object catch (error) {
+      if (_disposed) return;
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      rethrow;
+    } finally {
+      if (!_disposed) {
+        _loadingHistory[key] = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> loadMoreHistory(String daemonId, String buddyId) async {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    final List<SessionEvent> existing = _events[key] ?? const <SessionEvent>[];
+    final int? oldestSeq = existing.isEmpty ? null : existing.first.seq;
+    if (oldestSeq == null || !(_hasMoreHistory[key] ?? false)) return;
+    _loadingHistory[key] = true;
+    notifyListeners();
+    try {
+      final BuddyHistoryPage page = await _clientFor(daemonId).buddyHistory(
+        buddyId,
+        beforeSeq: oldestSeq,
+        includeSilent: _showQuietChecks[key] ?? false,
+      );
+      if (_disposed) return;
+      final List<SessionEvent> older = <SessionEvent>[];
+      for (final SessionEvent event in page.events) {
+        _appendOrMerge(older, event);
+      }
+      _events[key] = <SessionEvent>[...older, ...existing];
+      _hasMoreHistory[key] = page.hasMore;
+    } on Object catch (error) {
+      if (_disposed) return;
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      rethrow;
+    } finally {
+      if (!_disposed) {
+        _loadingHistory[key] = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> toggleShowQuietChecks(String daemonId, String buddyId) async {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    _showQuietChecks[key] = !(_showQuietChecks[key] ?? false);
+    notifyListeners();
+    await loadBuddyDetails(daemonId, buddyId);
+  }
+
+  Future<Buddy> createBuddy(
+    String daemonId, {
+    required String name,
+    required String providerId,
+    String persona = '',
+    String? model,
+    String? thinkingLevel,
+    int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
+    int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
+    int maxContextTokens = kDefaultBuddyMaxContextTokens,
+    int maxSessionTurns = kDefaultBuddyMaxSessionTurns,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool autoApproveWatchers = false,
+  }) async {
+    try {
+      _ensureDaemonSubscribed(daemonId);
+      final Buddy created = await _clientFor(daemonId).createBuddy(
+        name: name,
+        providerId: providerId,
+        persona: persona,
+        model: model,
+        thinkingLevel: thinkingLevel,
+        heartbeatMinutes: heartbeatMinutes,
+        sessionIdleMinutes: sessionIdleMinutes,
+        maxContextTokens: maxContextTokens,
+        maxSessionTurns: maxSessionTurns,
+        quietHoursStart: quietHoursStart,
+        quietHoursEnd: quietHoursEnd,
+        autoApproveWatchers: autoApproveWatchers,
+      );
+      if (!_disposed) {
+        _upsertBuddyLocal(daemonId, created);
+        notifyListeners();
+      }
+      return created;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<Buddy> updateBuddy(
+    String daemonId,
+    String buddyId, {
+    String? name,
+    String? persona,
+    String? providerId,
+    bool clearModel = false,
+    String? model,
+    bool clearThinkingLevel = false,
+    String? thinkingLevel,
+    int? heartbeatMinutes,
+    int? sessionIdleMinutes,
+    int? maxContextTokens,
+    int? maxSessionTurns,
+    bool clearQuietHours = false,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool? autoApproveWatchers,
+    bool? paused,
+  }) async {
+    try {
+      final Buddy updated = await _clientFor(daemonId).updateBuddy(
+        buddyId,
+        name: name,
+        persona: persona,
+        providerId: providerId,
+        clearModel: clearModel,
+        model: model,
+        clearThinkingLevel: clearThinkingLevel,
+        thinkingLevel: thinkingLevel,
+        heartbeatMinutes: heartbeatMinutes,
+        sessionIdleMinutes: sessionIdleMinutes,
+        maxContextTokens: maxContextTokens,
+        maxSessionTurns: maxSessionTurns,
+        clearQuietHours: clearQuietHours,
+        quietHoursStart: quietHoursStart,
+        quietHoursEnd: quietHoursEnd,
+        autoApproveWatchers: autoApproveWatchers,
+        paused: paused,
+      );
+      if (!_disposed) {
+        _upsertBuddyLocal(daemonId, updated);
+        notifyListeners();
+      }
+      return updated;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> deleteBuddy(String daemonId, String buddyId) async {
+    try {
+      await _clientFor(daemonId).deleteBuddy(buddyId);
+      if (!_disposed) {
+        _removeBuddyLocal(daemonId, buddyId);
+        notifyListeners();
+      }
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> sendMessage(
+    String daemonId,
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) async {
+    try {
+      _ensureDaemonSubscribed(daemonId);
+      _ensureEventSubscribed(daemonId, buddyId);
+      await _clientFor(daemonId).sendBuddyMessage(
+        buddyId,
+        text,
+        attachments: attachments,
+      );
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> cancel(String daemonId, String buddyId) async {
+    try {
+      await _clientFor(daemonId).cancelBuddy(buddyId);
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<Buddy> markRead(String daemonId, String buddyId) async {
+    try {
+      final Buddy updated = await _clientFor(daemonId).markBuddyRead(buddyId);
+      if (!_disposed) {
+        _upsertBuddyLocal(daemonId, updated);
+        notifyListeners();
+      }
+      return updated;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> nudge(String daemonId, String buddyId) async {
+    try {
+      _ensureEventSubscribed(daemonId, buddyId);
+      await _clientFor(daemonId).nudgeBuddy(buddyId);
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<Buddy> probeModels(String daemonId, String buddyId) async {
+    try {
+      final Buddy updated = await _clientFor(daemonId).probeBuddyModels(buddyId);
+      if (!_disposed) {
+        _upsertBuddyLocal(daemonId, updated);
+        notifyListeners();
+      }
+      return updated;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<BuddyMemo> upsertMemo(
+    String daemonId,
+    String buddyId, {
+    int? id,
+    String? key,
+    required String content,
+    DateTime? expiresAt,
+  }) async {
+    try {
+      final BuddyMemo memo = await _clientFor(daemonId).upsertBuddyMemo(
+        buddyId,
+        id: id,
+        key: key,
+        content: content,
+        expiresAt: expiresAt,
+      );
+      if (!_disposed) {
+        final List<BuddyMemo> memos = await _clientFor(daemonId).listBuddyMemos(
+          buddyId,
+        );
+        _memos[(daemonId: daemonId, buddyId: buddyId)] = List<BuddyMemo>.of(
+          memos,
+        );
+        notifyListeners();
+      }
+      return memo;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> deleteMemo(String daemonId, String buddyId, int memoId) async {
+    try {
+      await _clientFor(daemonId).deleteBuddyMemo(buddyId, memoId);
+      if (!_disposed) {
+        _memos[(daemonId: daemonId, buddyId: buddyId)]?.removeWhere(
+          (BuddyMemo m) => m.id == memoId,
+        );
+        notifyListeners();
+      }
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<BuddyWatcher> approveWatcher(
+    String daemonId,
+    String buddyId,
+    String watcherId,
+  ) async {
+    try {
+      final BuddyWatcher approved = await _clientFor(daemonId)
+          .approveBuddyWatcher(buddyId, watcherId);
+      if (!_disposed) {
+        _replaceWatcherLocal(daemonId, buddyId, approved);
+        notifyListeners();
+      }
+      return approved;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<BuddyWatcher> setWatcherEnabled(
+    String daemonId,
+    String buddyId,
+    String watcherId,
+    bool enabled,
+  ) async {
+    try {
+      final BuddyWatcher updated = await _clientFor(daemonId)
+          .setBuddyWatcherEnabled(buddyId, watcherId, enabled);
+      if (!_disposed) {
+        _replaceWatcherLocal(daemonId, buddyId, updated);
+        notifyListeners();
+      }
+      return updated;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> deleteWatcher(
+    String daemonId,
+    String buddyId,
+    String watcherId,
+  ) async {
+    try {
+      await _clientFor(daemonId).deleteBuddyWatcher(buddyId, watcherId);
+      if (!_disposed) {
+        _watchers[(daemonId: daemonId, buddyId: buddyId)]?.removeWhere(
+          (BuddyWatcher w) => w.id == watcherId,
+        );
+        notifyListeners();
+      }
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<({BuddyWatcher watcher, bool matched})> runWatcherNow(
+    String daemonId,
+    String buddyId,
+    String watcherId,
+  ) async {
+    try {
+      final ({BuddyWatcher watcher, bool matched}) res = await _clientFor(
+        daemonId,
+      ).runBuddyWatcherNow(buddyId, watcherId);
+      if (!_disposed) {
+        _replaceWatcherLocal(daemonId, buddyId, res.watcher);
+        notifyListeners();
+      }
+      return res;
+    } on Object catch (error) {
+      _lastError = error;
+      _errorByDaemon[daemonId] = error;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> _refreshTurnsQuietly(String daemonId, String buddyId) async {
+    try {
+      final List<BuddyTurn> turns = await _clientFor(daemonId).listBuddyTurns(
+        buddyId,
+      );
+      if (_disposed) return;
+      _turns[(daemonId: daemonId, buddyId: buddyId)] = List<BuddyTurn>.of(
+        turns,
+      );
+      notifyListeners();
+    } on Object {
+      // Background refresh on turn completion; ignore transient errors.
+    }
+  }
+
+  void _upsertBuddyLocal(String daemonId, Buddy buddy) {
+    final List<Buddy> list = _buddiesByDaemon[daemonId] ??= <Buddy>[];
+    final int idx = list.indexWhere((Buddy b) => b.id == buddy.id);
+    if (idx >= 0) {
+      list[idx] = buddy;
+    } else {
+      list.add(buddy);
+    }
+  }
+
+  void _removeBuddyLocal(String daemonId, String buddyId) {
+    _buddiesByDaemon[daemonId]?.removeWhere((Buddy b) => b.id == buddyId);
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    unawaited(_eventSubs.remove(key)?.cancel());
+    _events.remove(key);
+    _hasMoreHistory.remove(key);
+    _loadingHistory.remove(key);
+    _showQuietChecks.remove(key);
+    _memos.remove(key);
+    _watchers.remove(key);
+    _turns.remove(key);
+  }
+
+  void _replaceWatcherLocal(
+    String daemonId,
+    String buddyId,
+    BuddyWatcher watcher,
+  ) {
+    final List<BuddyWatcher> list =
+        _watchers[(daemonId: daemonId, buddyId: buddyId)] ??= <BuddyWatcher>[];
+    final int idx = list.indexWhere((BuddyWatcher w) => w.id == watcher.id);
+    if (idx >= 0) {
+      list[idx] = watcher;
+    } else {
+      list.add(watcher);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    for (final _DaemonSubs subs in _daemonSubs.values) {
+      subs.cancel();
+    }
+    _daemonSubs.clear();
+    for (final StreamSubscription<({int seq, bool visible, SessionEvent event})>
+        sub in _eventSubs.values) {
+      unawaited(sub.cancel());
+    }
+    _eventSubs.clear();
+    super.dispose();
+  }
+}

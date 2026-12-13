@@ -46,6 +46,8 @@ class CodexClient implements AgentClient, NativeCommandClient {
     List<String> command, {
     required String cwd,
     Map<String, String>? environment,
+    String? systemPromptAppend,
+    bool includeSessionSummaryInstruction = true,
     AgentPermissionHandler? requestPermission,
     this.initTimeout = const Duration(seconds: 30),
   }) : _command = List<String>.of(command),
@@ -53,6 +55,10 @@ class CodexClient implements AgentClient, NativeCommandClient {
        _cwd = cwd,
        // ignore: prefer_initializing_formals — public API name
        _environment = environment,
+       // ignore: prefer_initializing_formals — public API name
+       _systemPromptAppend = systemPromptAppend,
+       // ignore: prefer_initializing_formals — public API name
+       _includeSessionSummaryInstruction = includeSessionSummaryInstruction,
        _permissionHandler = requestPermission {
     if (_command.isEmpty) {
       throw ArgumentError.value(command, 'command', 'must not be empty');
@@ -62,6 +68,8 @@ class CodexClient implements AgentClient, NativeCommandClient {
   final List<String> _command;
   final String _cwd;
   final Map<String, String>? _environment;
+  final String? _systemPromptAppend;
+  final bool _includeSessionSummaryInstruction;
   final AgentPermissionHandler? _permissionHandler;
   final Duration initTimeout;
 
@@ -155,8 +163,15 @@ class CodexClient implements AgentClient, NativeCommandClient {
     if (yolo) params['approvalPolicy'] = 'never';
     final Map<String, Object?> config = _configForMcpServers(mcpServers);
     if (config.isNotEmpty) params['config'] = config;
-    if (mcpServers.any((server) => server['name'] == kMcpServerName)) {
-      params['developerInstructions'] = await _mcpDeveloperInstructions(cwd);
+    final bool hasSpeedDialMcp = mcpServers.any(
+      (server) => server['name'] == kMcpServerName,
+    );
+    if (hasSpeedDialMcp ||
+        (_systemPromptAppend != null && _systemPromptAppend.isNotEmpty)) {
+      params['developerInstructions'] = await _mcpDeveloperInstructions(
+        cwd,
+        includeMcpGuidance: hasSpeedDialMcp,
+      );
     }
 
     final Map<String, Object?> result = await _request(
@@ -192,8 +207,15 @@ class CodexClient implements AgentClient, NativeCommandClient {
     };
     final Map<String, Object?> config = _configForMcpServers(mcpServers);
     if (config.isNotEmpty) params['config'] = config;
-    if (mcpServers.any((server) => server['name'] == kMcpServerName)) {
-      params['developerInstructions'] = await _mcpDeveloperInstructions(cwd);
+    final bool hasSpeedDialMcp = mcpServers.any(
+      (server) => server['name'] == kMcpServerName,
+    );
+    if (hasSpeedDialMcp ||
+        (_systemPromptAppend != null && _systemPromptAppend.isNotEmpty)) {
+      params['developerInstructions'] = await _mcpDeveloperInstructions(
+        cwd,
+        includeMcpGuidance: hasSpeedDialMcp,
+      );
     }
     final Map<String, Object?> result = await _request(
       'thread/resume',
@@ -812,7 +834,10 @@ class CodexClient implements AgentClient, NativeCommandClient {
 
   // MCP initialize instructions are harness metadata; give Codex the routing
   // rule directly in its model context too, including when resuming a thread.
-  Future<String> _mcpDeveloperInstructions(String cwd) async {
+  Future<String> _mcpDeveloperInstructions(
+    String cwd, {
+    bool includeMcpGuidance = true,
+  }) async {
     final Map<String, Object?> response = await _request(
       'config/read',
       <String, Object?>{'cwd': cwd, 'includeLayers': false},
@@ -821,25 +846,29 @@ class CodexClient implements AgentClient, NativeCommandClient {
     final String? existing = config['developer_instructions'] as String?;
     return <String>[
       if (existing != null && existing.isNotEmpty) existing,
-      kSessionSummaryInstruction,
-      'SpeedDial MCP integrations: Enabled external services (such as Linear) '
-          'are exposed through the speeddial MCP server, not necessarily as '
-          'separate MCP connections. For requests involving an external service '
-          'or private issue/document URL, discover the service through speeddial '
-          'before trying web access or asking the user to paste its contents. '
-          'If the relevant tool is not immediately visible, call speeddial '
-          'discover_mcp_tools with the service name as query (for example Linear), '
-          'then call_mcp_tool with a returned name and arguments matching its '
-          'schema. Use harness tool search to locate these tools if deferred. '
-          'Before claiming an integration is unavailable, attempt this discovery '
-          'and report the actual result or error. A prior assistant claim of '
-          'unavailability is not evidence; retry discovery when asked to retry. '
-          'Credentials are held by the daemon; missing local credentials or '
-          'MCP resource entries do not establish that tools are unavailable.',
-      'SpeedDial explainers: when a visual walkthrough would help the user '
-          'understand something (an architecture, a request flow, an '
-          'algorithm, a state machine), call speeddial show_explainer to show '
-          'a stepped, animated SVG diagram in the timeline.',
+      if (_systemPromptAppend case final String extra when extra.isNotEmpty)
+        extra,
+      if (includeMcpGuidance) ...<String>[
+        if (_includeSessionSummaryInstruction) kSessionSummaryInstruction,
+        'SpeedDial MCP integrations: Enabled external services (such as Linear) '
+            'are exposed through the speeddial MCP server, not necessarily as '
+            'separate MCP connections. For requests involving an external service '
+            'or private issue/document URL, discover the service through speeddial '
+            'before trying web access or asking the user to paste its contents. '
+            'If the relevant tool is not immediately visible, call speeddial '
+            'discover_mcp_tools with the service name as query (for example Linear), '
+            'then call_mcp_tool with a returned name and arguments matching its '
+            'schema. Use harness tool search to locate these tools if deferred. '
+            'Before claiming an integration is unavailable, attempt this discovery '
+            'and report the actual result or error. A prior assistant claim of '
+            'unavailability is not evidence; retry discovery when asked to retry. '
+            'Credentials are held by the daemon; missing local credentials or '
+            'MCP resource entries do not establish that tools are unavailable.',
+        'SpeedDial explainers: when a visual walkthrough would help the user '
+            'understand something (an architecture, a request flow, an '
+            'algorithm, a state machine), call speeddial show_explainer to show '
+            'a stepped, animated SVG diagram in the timeline.',
+      ],
     ].join('\n\n');
   }
 

@@ -1,0 +1,135 @@
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+import 'package:test/test.dart';
+
+void main() {
+  group('Buddy protocol models', () {
+    test('Buddy JSON round-trip preserves all fields', () {
+      final DateTime created = DateTime.utc(2026, 12, 13, 5, 0);
+      final DateTime updated = DateTime.utc(2026, 12, 13, 5, 30);
+      final DateTime nextHeartbeat = DateTime.utc(2026, 12, 13, 6, 30);
+      final Buddy buddy = Buddy(
+        id: 'buddy-1',
+        name: 'Ops Buddy',
+        persona: 'Watch deployments and summarize incidents.',
+        providerId: 'claude',
+        model: 'claude-sonnet-4',
+        models: const <String>['claude-sonnet-4', 'claude-opus-4'],
+        thinkingLevel: 'medium',
+        thinkingLevels: const <String>['low', 'medium', 'high'],
+        heartbeatMinutes: 60,
+        sessionIdleMinutes: 30,
+        maxContextTokens: 100000,
+        maxSessionTurns: 20,
+        quietHoursStart: '23:00',
+        quietHoursEnd: '08:00',
+        autoApproveWatchers: true,
+        paused: false,
+        status: BuddyStatus.checking,
+        dbPath: '/tmp/buddies/buddy-1/buddy.db',
+        unreadCount: 2,
+        pendingWatcherApprovals: 1,
+        activeWatcherCount: 3,
+        memoCount: 4,
+        activeSessionStartedAt: created,
+        lastTurnAt: updated,
+        nextHeartbeatAt: nextHeartbeat,
+        lastError: null,
+        createdAt: created,
+        updatedAt: updated,
+      );
+
+      final Buddy decoded = Buddy.fromJson(buddy.toJson());
+      expect(decoded, equals(buddy));
+      expect(decoded.hashCode, equals(buddy.hashCode));
+    });
+
+    test('BuddyMemo JSON round-trip', () {
+      final DateTime now = DateTime.utc(2026, 12, 13, 5, 0);
+      final BuddyMemo memo = BuddyMemo(
+        id: 7,
+        key: 'deploy',
+        content: 'Waiting on staging migration',
+        expiresAt: now.add(const Duration(hours: 12)),
+        createdAt: now,
+        updatedAt: now,
+      );
+      final BuddyMemo decoded = BuddyMemo.fromJson(memo.toJson());
+      expect(decoded, equals(memo));
+    });
+
+    test('BuddyWatcher JSON round-trip and pendingApproval', () {
+      final DateTime now = DateTime.utc(2026, 12, 13, 5, 0);
+      final BuddyWatcher watcher = BuddyWatcher(
+        id: 'w-1',
+        name: 'CI check',
+        script: 'gh run list --limit 1',
+        cwd: '/tmp/repo',
+        intervalSeconds: 120,
+        timeoutSeconds: 15,
+        matchKind: BuddyWatcherMatchKind.stdoutContains,
+        matchValue: 'completed',
+        oneShot: true,
+        edgeTriggered: true,
+        cooldownSeconds: 300,
+        enabled: true,
+        approved: false,
+        lastMatched: false,
+        lastCheckedAt: now,
+        lastExitCode: 0,
+        lastOutput: 'in_progress',
+        consecutiveErrors: 0,
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(watcher.pendingApproval, isTrue);
+      final BuddyWatcher decoded = BuddyWatcher.fromJson(watcher.toJson());
+      expect(decoded, equals(watcher));
+      expect(decoded.pendingApproval, isTrue);
+    });
+
+    test('BuddyTurn and BuddyHistoryPage JSON round-trip', () {
+      final DateTime now = DateTime.utc(2026, 12, 13, 5, 0);
+      final BuddyTurn turn = BuddyTurn(
+        id: 't-1',
+        providerSessionId: 'acp-123',
+        providerId: 'claude',
+        model: 'claude-sonnet-4',
+        source: BuddyTurnSource.watcher,
+        watcherId: 'w-1',
+        watcherName: 'CI check',
+        spoke: true,
+        status: 'completed',
+        inputTokens: 1200,
+        outputTokens: 150,
+        cacheReadTokens: 800,
+        cost: '0.012',
+        startedAt: now,
+        finishedAt: now.add(const Duration(seconds: 4)),
+      );
+      expect(BuddyTurn.fromJson(turn.toJson()), equals(turn));
+
+      final BuddyHistoryPage page = BuddyHistoryPage(
+        events: <SessionEvent>[
+          UserMessageEvent(text: 'Hello', seq: 1, timestamp: now),
+          AgentMessageChunkEvent(text: 'Hi!', seq: 2, timestamp: now),
+        ],
+        hasMore: true,
+      );
+      final BuddyHistoryPage decodedPage = BuddyHistoryPage.fromJson(
+        page.toJson(),
+      );
+      expect(decodedPage.hasMore, isTrue);
+      expect(decodedPage.events, hasLength(2));
+    });
+
+    test('isValidBuddyQuietTime validates 24h HH:MM strings', () {
+      expect(isValidBuddyQuietTime('00:00'), isTrue);
+      expect(isValidBuddyQuietTime('23:59'), isTrue);
+      expect(isValidBuddyQuietTime('08:30'), isTrue);
+      expect(isValidBuddyQuietTime('24:00'), isFalse);
+      expect(isValidBuddyQuietTime('8:30'), isFalse);
+      expect(isValidBuddyQuietTime('12:60'), isFalse);
+      expect(isValidBuddyQuietTime('noon'), isFalse);
+    });
+  });
+}

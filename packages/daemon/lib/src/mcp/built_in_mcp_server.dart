@@ -104,12 +104,27 @@ class BuiltInMcpServer {
     }
   }
 
+  bool get _isBuddySession => _sessionId.startsWith('buddy:');
+
+  List<Map<String, Object?>> get _builtInTools => _isBuddySession
+      ? _tools
+            .where(
+              (Map<String, Object?> t) =>
+                  t['name'] != 'set_session_summary' &&
+                  t['name'] != 'new_worktree',
+            )
+            .toList(growable: false)
+      : _tools;
+
   Map<String, Object?> _initialize(Map<String, Object?> params) {
     final Object? requested = params['protocolVersion'];
     final String version =
         requested is String && _kSupportedMcpVersions.contains(requested)
         ? requested
         : _kLatestMcpVersion;
+    final String summaryPrefix = _isBuddySession
+        ? ''
+        : '$kSessionSummaryInstruction\n\n';
     return <String, Object?>{
       'protocolVersion': version,
       'capabilities': <String, Object?>{
@@ -121,8 +136,7 @@ class BuiltInMcpServer {
         'version': '0.1.0',
       },
       'instructions':
-          '$kSessionSummaryInstruction\n\n'
-          'SpeedDial exposes tools from enabled MCP servers through this single '
+          '${summaryPrefix}SpeedDial exposes tools from enabled MCP servers through this single '
           'speeddial server, alongside project/session search, transcript browsing, '
           'session archiving, image display, and interactive explainers. When '
           'a visual walkthrough would help the user understand something (an '
@@ -160,7 +174,7 @@ class BuiltInMcpServer {
         throw const FormatException('managed MCP tool list has no tools array');
       }
       final List<Map<String, Object?>> tools = <Map<String, Object?>>[
-        ..._tools,
+        ..._builtInTools,
       ];
       for (final Object? rawTool in rawTools) {
         if (rawTool is! Map) {
@@ -186,7 +200,7 @@ class BuiltInMcpServer {
       final String warning = 'managed MCP tools unavailable: $error';
       onWarning?.call('SpeedDial MCP proxy: $warning');
       return <String, Object?>{
-        'tools': _tools,
+        'tools': _builtInTools,
         '_meta': <String, Object?>{
           'speeddial/warnings': <String>[warning],
         },

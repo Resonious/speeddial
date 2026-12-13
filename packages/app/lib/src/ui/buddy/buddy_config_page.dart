@@ -1,0 +1,690 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+import '../../scope.dart';
+import '../toast.dart';
+
+/// Create or configure a Buddy on a specific daemon.
+///
+/// Mirrors the daemon settings pages: pick harness, model (with on-demand
+/// probing for ACP providers), thinking level, persona, heartbeat cadence
+/// (`0` or `>= 60` min), idle/context rotation thresholds, quiet hours, and
+/// watcher script approval policy.
+class BuddyConfigPage extends StatefulWidget {
+  const BuddyConfigPage({
+    super.key,
+    required this.daemonId,
+    this.existing,
+  });
+
+  final String daemonId;
+  final Buddy? existing;
+
+  @override
+  State<BuddyConfigPage> createState() => _BuddyConfigPageState();
+}
+
+class _BuddyConfigPageState extends State<BuddyConfigPage> {
+  final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
+
+  late final TextEditingController _nameController;
+  late final TextEditingController _personaController;
+  late final TextEditingController _customModelController;
+  late final TextEditingController _heartbeatController;
+  late final TextEditingController _idleController;
+  late final TextEditingController _maxTokensController;
+  late final TextEditingController _maxTurnsController;
+  late final TextEditingController _quietStartController;
+  late final TextEditingController _quietEndController;
+
+  List<ProviderInfo> _providers = const <ProviderInfo>[];
+  bool _loadingProviders = true;
+  bool _saving = false;
+  bool _probing = false;
+  bool _deleting = false;
+  String? _loadError;
+
+  String? _providerId;
+  String? _model;
+  List<String> _advertisedModels = const <String>[];
+  String? _thinkingLevel;
+  List<String> _advertisedThinkingLevels = const <String>[];
+  bool _heartbeatEnabled = true;
+  bool _quietHoursEnabled = false;
+  bool _autoApproveWatchers = false;
+  bool _paused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final Buddy? b = widget.existing;
+    _nameController = TextEditingController(text: b?.name ?? '');
+    _personaController = TextEditingController(text: b?.persona ?? '');
+    _providerId = b?.providerId;
+    _model = b?.model;
+    _advertisedModels = b?.models ?? const <String>[];
+    _customModelController = TextEditingController(text: b?.model ?? '');
+    _thinkingLevel = b?.thinkingLevel;
+    _advertisedThinkingLevels = b?.thinkingLevels ?? const <String>[];
+    final int hb = b?.heartbeatMinutes ?? kDefaultBuddyHeartbeatMinutes;
+    _heartbeatEnabled = hb > 0;
+    _heartbeatController = TextEditingController(
+      text: (hb > 0 ? hb : kDefaultBuddyHeartbeatMinutes).toString(),
+    );
+    _idleController = TextEditingController(
+      text: (b?.sessionIdleMinutes ?? kDefaultBuddySessionIdleMinutes)
+          .toString(),
+    );
+    _maxTokensController = TextEditingController(
+      text: (b?.maxContextTokens ?? kDefaultBuddyMaxContextTokens).toString(),
+    );
+    _maxTurnsController = TextEditingController(
+      text: (b?.maxSessionTurns ?? kDefaultBuddyMaxSessionTurns).toString(),
+    );
+    _quietHoursEnabled =
+        b?.quietHoursStart != null && b?.quietHoursEnd != null;
+    _quietStartController = TextEditingController(
+      text: b?.quietHoursStart ?? '23:00',
+    );
+    _quietEndController = TextEditingController(
+      text: b?.quietHoursEnd ?? '08:00',
+    );
+    _autoApproveWatchers = b?.autoApproveWatchers ?? false;
+    _paused = b?.paused ?? false;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_loadingProviders && _providers.isEmpty && _loadError == null) {
+      _loadProviders();
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _personaController.dispose();
+    _customModelController.dispose();
+    _heartbeatController.dispose();
+    _idleController.dispose();
+    _maxTokensController.dispose();
+    _maxTurnsController.dispose();
+    _quietStartController.dispose();
+    _quietEndController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadProviders() async {
+    try {
+      final AppData data = AppScope.of(context);
+      final DaemonInfo info = await data.clientFor(widget.daemonId).info();
+      if (!mounted) return;
+      setState(() {
+        _providers = info.providers;
+        _loadingProviders = false;
+        if (_providerId == null && info.providers.isNotEmpty) {
+          final ProviderInfo preferred = info.providers.firstWhere(
+            (ProviderInfo p) => p.available,
+            orElse: () => info.providers.first,
+          );
+          _providerId = preferred.id;
+          _advertisedModels = preferred.models;
+        } else if (_providerId != null && _advertisedModels.isEmpty) {
+          final ProviderInfo? match = info.providers
+              .where((ProviderInfo p) => p.id == _providerId)
+              .firstOrNull;
+          if (match != null && match.models.isNotEmpty) {
+            _advertisedModels = match.models;
+          }
+        }
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadingProviders = false;
+        _loadError = error.toString();
+      });
+    }
+  }
+
+  List<String> get _selectableModels {
+    final Set<String> out = <String>{..._advertisedModels};
+    final ProviderInfo? provider = _providers
+        .where((ProviderInfo p) => p.id == _providerId)
+        .firstOrNull;
+    if (provider != null) out.addAll(provider.models);
+    if (_model != null && _model!.isNotEmpty) out.add(_model!);
+    return out.toList(growable: false);
+  }
+
+  Future<void> _probeModels() async {
+    final Buddy? existing = widget.existing;
+    if (existing == null || _probing) return;
+    setState(() => _probing = true);
+    try {
+      final Buddy refreshed = await AppScope.of(
+        context,
+      ).buddies.probeModels(widget.daemonId, existing.id);
+      if (!mounted) return;
+      setState(() {
+        _advertisedModels = refreshed.models;
+        _advertisedThinkingLevels = refreshed.thinkingLevels;
+        _model ??= refreshed.model;
+        if (_model != null) _customModelController.text = _model!;
+        _thinkingLevel ??= refreshed.thinkingLevel;
+      });
+      showToast(context, 'Loaded provider options', tone: ToastTone.success);
+    } on Object catch (error) {
+      if (!mounted) return;
+      showToast(context, 'Probe failed: $error', tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _probing = false);
+    }
+  }
+
+  Future<void> _save() async {
+    if (!_formKey.currentState!.validate()) return;
+    final String? providerId = _providerId;
+    if (providerId == null || providerId.isEmpty) {
+      showToast(context, 'Pick a harness first', tone: ToastTone.error);
+      return;
+    }
+
+    final int heartbeatMinutes = _heartbeatEnabled
+        ? int.parse(_heartbeatController.text.trim())
+        : 0;
+    final int idleMinutes = int.parse(_idleController.text.trim());
+    final int maxTokens = int.parse(_maxTokensController.text.trim());
+    final int maxTurns = int.parse(_maxTurnsController.text.trim());
+    final String? effectiveModel = _selectableModels.isNotEmpty
+        ? _model
+        : (_customModelController.text.trim().isEmpty
+              ? null
+              : _customModelController.text.trim());
+    final String? quietStart = _quietHoursEnabled
+        ? _quietStartController.text.trim()
+        : null;
+    final String? quietEnd = _quietHoursEnabled
+        ? _quietEndController.text.trim()
+        : null;
+
+    setState(() => _saving = true);
+    try {
+      final AppData data = AppScope.of(context);
+      final Buddy result;
+      if (widget.existing == null) {
+        result = await data.buddies.createBuddy(
+          widget.daemonId,
+          name: _nameController.text.trim(),
+          persona: _personaController.text.trim(),
+          providerId: providerId,
+          model: effectiveModel,
+          thinkingLevel: _thinkingLevel,
+          heartbeatMinutes: heartbeatMinutes,
+          sessionIdleMinutes: idleMinutes,
+          maxContextTokens: maxTokens,
+          maxSessionTurns: maxTurns,
+          quietHoursStart: quietStart,
+          quietHoursEnd: quietEnd,
+          autoApproveWatchers: _autoApproveWatchers,
+        );
+      } else {
+        result = await data.buddies.updateBuddy(
+          widget.daemonId,
+          widget.existing!.id,
+          name: _nameController.text.trim(),
+          persona: _personaController.text.trim(),
+          providerId: providerId,
+          clearModel: effectiveModel == null,
+          model: effectiveModel,
+          clearThinkingLevel: _thinkingLevel == null,
+          thinkingLevel: _thinkingLevel,
+          heartbeatMinutes: heartbeatMinutes,
+          sessionIdleMinutes: idleMinutes,
+          maxContextTokens: maxTokens,
+          maxSessionTurns: maxTurns,
+          clearQuietHours: !_quietHoursEnabled,
+          quietHoursStart: quietStart,
+          quietHoursEnd: quietEnd,
+          autoApproveWatchers: _autoApproveWatchers,
+          paused: _paused,
+        );
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop<Buddy>(result);
+    } on Object catch (error) {
+      if (!mounted) return;
+      showToast(context, 'Could not save Buddy: $error', tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _delete() async {
+    final Buddy? existing = widget.existing;
+    if (existing == null || _deleting) return;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: Text('Delete ${existing.name}?'),
+        content: Text(
+          'This stops any running process and permanently deletes '
+          '${existing.name}\'s SQLite database, chat history, memos, and watchers.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _deleting = true);
+    try {
+      final AppData data = AppScope.of(context);
+      await data.buddies.deleteBuddy(widget.daemonId, existing.id);
+      if (data.selection.selectedBuddyId == existing.id) {
+        data.selection.selectDaemon(widget.daemonId);
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop<Buddy?>(null);
+    } on Object catch (error) {
+      if (!mounted) return;
+      showToast(context, 'Could not delete Buddy: $error', tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isEdit = widget.existing != null;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final List<String> models = _selectableModels;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(isEdit ? 'Configure ${widget.existing!.name}' : 'New Buddy'),
+        actions: <Widget>[
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: FilledButton(
+              key: const Key('buddy-config-save'),
+              onPressed: _saving ? null : _save,
+              child: Text(_saving ? 'Saving…' : (isEdit ? 'Save' : 'Create')),
+            ),
+          ),
+        ],
+      ),
+      body: Form(
+        key: _formKey,
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: <Widget>[
+            if (_loadError != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  'Could not load providers: $_loadError',
+                  style: TextStyle(color: scheme.error),
+                ),
+              ),
+            TextFormField(
+              key: const Key('buddy-config-name'),
+              controller: _nameController,
+              decoration: const InputDecoration(
+                labelText: 'Name',
+                hintText: 'e.g. Ops Buddy, Research Companion',
+                border: OutlineInputBorder(),
+              ),
+              validator: (String? value) {
+                final String trimmed = (value ?? '').trim();
+                if (trimmed.isEmpty) return 'Name is required';
+                if (trimmed.length > kMaxBuddyNameLength) {
+                  return 'At most $kMaxBuddyNameLength characters';
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 16),
+            TextFormField(
+              key: const Key('buddy-config-persona'),
+              controller: _personaController,
+              minLines: 2,
+              maxLines: 5,
+              decoration: const InputDecoration(
+                labelText: 'Persona & Instructions (optional)',
+                hintText:
+                    'What should this Buddy care about, watch, and how should it communicate?',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Text('Harness & Model', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 8),
+            if (_loadingProviders)
+              const LinearProgressIndicator()
+            else
+              DropdownButtonFormField<String>(
+                key: const Key('buddy-config-provider'),
+                initialValue: _providers.any((ProviderInfo p) => p.id == _providerId)
+                    ? _providerId
+                    : null,
+                decoration: const InputDecoration(
+                  labelText: 'Harness',
+                  border: OutlineInputBorder(),
+                ),
+                items: <DropdownMenuItem<String>>[
+                  for (final ProviderInfo p in _providers)
+                    DropdownMenuItem<String>(
+                      value: p.id,
+                      child: Text(
+                        p.available ? p.name : '${p.name} (unavailable)',
+                      ),
+                    ),
+                ],
+                onChanged: (String? value) {
+                  if (value == null) return;
+                  final ProviderInfo? match = _providers
+                      .where((ProviderInfo p) => p.id == value)
+                      .firstOrNull;
+                  setState(() {
+                    _providerId = value;
+                    _model = null;
+                    _customModelController.clear();
+                    _advertisedModels = match?.models ?? const <String>[];
+                    _thinkingLevel = null;
+                    _advertisedThinkingLevels = const <String>[];
+                  });
+                },
+              ),
+            const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Expanded(
+                  child: models.isNotEmpty
+                      ? DropdownButtonFormField<String?>(
+                          key: const Key('buddy-config-model'),
+                          initialValue: models.contains(_model) ? _model : null,
+                          decoration: const InputDecoration(
+                            labelText: 'Model',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: <DropdownMenuItem<String?>>[
+                            const DropdownMenuItem<String?>(
+                              value: null,
+                              child: Text('Harness default'),
+                            ),
+                            for (final String m in models)
+                              DropdownMenuItem<String?>(
+                                value: m,
+                                child: Text(m, overflow: TextOverflow.ellipsis),
+                              ),
+                          ],
+                          onChanged: (String? value) =>
+                              setState(() => _model = value),
+                        )
+                      : TextFormField(
+                          key: const Key('buddy-config-model-text'),
+                          controller: _customModelController,
+                          decoration: const InputDecoration(
+                            labelText: 'Model (optional)',
+                            hintText: 'Leave blank for harness default',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                ),
+                if (isEdit) ...<Widget>[
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: _probing ? null : _probeModels,
+                    icon: const Icon(Icons.refresh, size: 16),
+                    label: Text(_probing ? 'Probing…' : 'Probe'),
+                  ),
+                ],
+              ],
+            ),
+            if (_advertisedThinkingLevels.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String?>(
+                initialValue: _advertisedThinkingLevels.contains(_thinkingLevel)
+                    ? _thinkingLevel
+                    : null,
+                decoration: const InputDecoration(
+                  labelText: 'Thinking level',
+                  border: OutlineInputBorder(),
+                ),
+                items: <DropdownMenuItem<String?>>[
+                  const DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text('Harness default'),
+                  ),
+                  for (final String level in _advertisedThinkingLevels)
+                    DropdownMenuItem<String?>(
+                      value: level,
+                      child: Text(level),
+                    ),
+                ],
+                onChanged: (String? value) =>
+                    setState(() => _thinkingLevel = value),
+              ),
+            ],
+            const SizedBox(height: 20),
+            Text(
+              'Proactivity & Session Rotation',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Periodic heartbeat'),
+              subtitle: const Text(
+                'Wake Buddy on a schedule to check memos and context (60 min minimum).',
+              ),
+              value: _heartbeatEnabled,
+              onChanged: (bool v) => setState(() => _heartbeatEnabled = v),
+            ),
+            if (_heartbeatEnabled) ...<Widget>[
+              TextFormField(
+                key: const Key('buddy-config-heartbeat'),
+                controller: _heartbeatController,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Heartbeat interval (minutes, >= 60)',
+                  border: OutlineInputBorder(),
+                ),
+                validator: (String? value) {
+                  final int? n = int.tryParse((value ?? '').trim());
+                  if (n == null || n < kMinBuddyHeartbeatMinutes) {
+                    return 'Must be at least $kMinBuddyHeartbeatMinutes minutes';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+            ],
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: TextFormField(
+                    controller: _idleController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Session idle rotation (min)',
+                      border: OutlineInputBorder(),
+                    ),
+                    validator: (String? value) {
+                      final int? n = int.tryParse((value ?? '').trim());
+                      if (n == null || n < 1) return 'Must be >= 1';
+                      return null;
+                    },
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: TextFormField(
+                    controller: _maxTurnsController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Max turns / session (0 = off)',
+                      border: OutlineInputBorder(),
+                    ),
+                    validator: (String? value) {
+                      final int? n = int.tryParse((value ?? '').trim());
+                      if (n == null || n < 0) return 'Must be >= 0';
+                      return null;
+                    },
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _maxTokensController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Max context tokens before rotating (0 = off)',
+                border: OutlineInputBorder(),
+              ),
+              validator: (String? value) {
+                final int? n = int.tryParse((value ?? '').trim());
+                if (n == null || n < 0) return 'Must be >= 0';
+                return null;
+              },
+            ),
+            const SizedBox(height: 12),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Quiet hours'),
+              subtitle: const Text(
+                'Suppress periodic heartbeats during local quiet hours.',
+              ),
+              value: _quietHoursEnabled,
+              onChanged: (bool v) => setState(() => _quietHoursEnabled = v),
+            ),
+            if (_quietHoursEnabled)
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: TextFormField(
+                      controller: _quietStartController,
+                      decoration: const InputDecoration(
+                        labelText: 'Start (HH:MM)',
+                        border: OutlineInputBorder(),
+                      ),
+                      validator: (String? v) =>
+                          isValidBuddyQuietTime((v ?? '').trim())
+                          ? null
+                          : 'Use 24h HH:MM',
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: TextFormField(
+                      controller: _quietEndController,
+                      decoration: const InputDecoration(
+                        labelText: 'End (HH:MM)',
+                        border: OutlineInputBorder(),
+                      ),
+                      validator: (String? v) =>
+                          isValidBuddyQuietTime((v ?? '').trim())
+                          ? null
+                          : 'Use 24h HH:MM',
+                    ),
+                  ),
+                ],
+              ),
+            const SizedBox(height: 16),
+            SwitchListTile(
+              key: const Key('buddy-config-auto-approve-watchers'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Auto-approve watcher scripts'),
+              subtitle: const Text(
+                'When off (default), watcher scripts created or edited by Buddy '
+                'require 1-click approval before running.',
+              ),
+              value: _autoApproveWatchers,
+              onChanged: (bool v) => setState(() => _autoApproveWatchers = v),
+            ),
+            if (isEdit) ...<Widget>[
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Paused'),
+                subtitle: const Text(
+                  'Pause all heartbeats and watcher polling without deleting state.',
+                ),
+                value: _paused,
+                onChanged: (bool v) => setState(() => _paused = v),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'SQLite state file',
+                            style: Theme.of(context).textTheme.labelMedium,
+                          ),
+                          const SizedBox(height: 2),
+                          SelectableText(
+                            widget.existing!.dbPath,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(fontFamily: 'monospace'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Copy DB path',
+                      icon: const Icon(Icons.copy, size: 16),
+                      onPressed: () {
+                        Clipboard.setData(
+                          ClipboardData(text: widget.existing!.dbPath),
+                        );
+                        showToast(
+                          context,
+                          'Copied database path',
+                          tone: ToastTone.success,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const Key('buddy-config-delete'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: scheme.error,
+                    side: BorderSide(color: scheme.error),
+                  ),
+                  onPressed: _deleting ? null : _delete,
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: Text(_deleting ? 'Deleting…' : 'Delete Buddy'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

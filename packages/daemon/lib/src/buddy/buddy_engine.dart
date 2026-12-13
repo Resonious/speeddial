@@ -1,0 +1,2120 @@
+/// Multi-Buddy proactive orchestration engine.
+///
+/// Manages N independent Buddies per daemon, each backed by its own isolated
+/// `<buddiesPath>/<id>/buddy.db` SQLite file while keeping daemon-enforced
+/// configuration and watcher-script approval hashes in `speeddial.db`.
+library;
+
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:path/path.dart' as p;
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+import 'package:uuid/uuid.dart';
+
+import '../acp/acp_client.dart';
+import '../acp/acp_types.dart';
+import '../agents/agent_client.dart';
+import '../ante/ante_client.dart';
+import '../codex/codex_client.dart';
+import '../engine/event_mapper.dart';
+import '../freehand/freehand_client.dart';
+import '../providers/provider_registry.dart';
+import '../store/daemon_store.dart';
+import 'buddy_prompt.dart';
+import 'buddy_store.dart';
+import 'watcher_runner.dart';
+
+const int _kErrInvalidParams = -32602;
+const int _kMaxHeartbeatBackoffHours = 4;
+
+/// Prefix used to identify Buddy sessions on the internal MCP bridge.
+const String kBuddyMcpSessionPrefix = 'buddy:';
+
+/// Custom agent spawner signature (injectable in tests).
+typedef BuddyAgentSpawner = AgentClient Function({
+  required ProviderSpec spec,
+  required String cwd,
+  required Map<String, String>? environment,
+  required String? systemPromptAppend,
+  required AgentPermissionHandler requestPermission,
+  required AgentQuestionHandler requestQuestions,
+  required AcpReadTextFileHandler readTextFile,
+  required AcpWriteTextFileHandler writeTextFile,
+});
+
+/// Callback returning MCP server descriptors (typically the built-in
+/// `speeddial` stdio bridge) for a Buddy's provider session.
+typedef BuddyMcpServersProvider = List<Map<String, Object?>> Function(
+  Buddy buddy,
+);
+
+/// Queued user turn waiting for the active Buddy turn to finish.
+class _PendingUserTurn {
+  _PendingUserTurn({
+    required this.text,
+    required this.messageId,
+    required this.attachments,
+    required this.attachmentBlobs,
+  });
+
+  final String text;
+  final int messageId;
+  final List<Attachment> attachments;
+  final List<BuddyAttachmentBlob> attachmentBlobs;
+}
+
+class _BuddyRuntime {
+  _BuddyRuntime({required this.id, required this.store});
+
+  final String id;
+  final BuddyStore store;
+
+  AgentClient? client;
+  String? providerSessionId;
+  StreamSubscription<AcpSessionUpdate>? updatesSub;
+  DateTime? activeSessionStartedAt;
+  DateTime? lastTurnAt;
+  String? sessionConfigFingerprint;
+  int sessionTurnCount = 0;
+  int sessionContextTokens = 0;
+  int? sessionContextLimit;
+  bool nativeSystemPromptUsed = false;
+
+  BuddyStatus status = BuddyStatus.idle;
+  String? lastError;
+  int consecutiveHeartbeatErrors = 0;
+  DateTime? nextHeartbeatAt;
+  Timer? heartbeatTimer;
+  Timer? idleDisposeTimer;
+
+  bool running = false;
+  bool cancelling = false;
+  String? activeTurnId;
+  BuddyTurnSource? activeTurnSource;
+  bool activeTurnSpoke = false;
+  int lastObservedDataVersion = 0;
+
+  final Queue<_PendingUserTurn> pendingUserTurns = Queue<_PendingUserTurn>();
+  final List<FiredWatcherEvent> pendingWatchers = <FiredWatcherEvent>[];
+  bool pendingHeartbeat = false;
+
+  /// Active tool-call snapshots for merging `tool_call_update` deltas.
+  final Map<String, ToolCall> toolCalls = <String, ToolCall>{};
+}
+
+/// Orchestrates all Buddies belonging to one SpeedDial daemon.
+class BuddyEngine {
+  BuddyEngine({
+    required DaemonStore store,
+    required ProviderRegistry providers,
+    DateTime Function()? now,
+    WatcherScriptExecutor? watcherExecutor,
+    BuddyAgentSpawner? agentSpawner,
+    Duration watcherPollInterval = const Duration(seconds: 15),
+    this.mcpServersForBuddy,
+    this.onBuddyCreated,
+    this.onBuddyUpdated,
+    this.onBuddyRemoved,
+    this.onBuddyEvent,
+    this.onBuddyMemosUpdated,
+    this.onBuddyWatchersUpdated,
+    this.onProactiveReply,
+    this.onIdleChanged,
+  }) : _store = store, // ignore: prefer_initializing_formals — public API name
+       _providers = providers, // ignore: prefer_initializing_formals — public API name
+       _now = now ?? DateTime.now,
+       _watcherExecutor = watcherExecutor ?? runWatcherScript,
+       _agentSpawner = agentSpawner, // ignore: prefer_initializing_formals — public API name
+       _watcherPollInterval = watcherPollInterval; // ignore: prefer_initializing_formals — public API name
+
+  final DaemonStore _store;
+  final ProviderRegistry _providers;
+  final DateTime Function() _now;
+  final WatcherScriptExecutor _watcherExecutor;
+  final BuddyAgentSpawner? _agentSpawner;
+  final Duration _watcherPollInterval;
+
+  BuddyMcpServersProvider? mcpServersForBuddy;
+  void Function(Buddy buddy)? onBuddyCreated;
+  void Function(Buddy buddy)? onBuddyUpdated;
+  void Function(String buddyId)? onBuddyRemoved;
+  void Function(String buddyId, int seq, bool visible, SessionEvent event)?
+  onBuddyEvent;
+  void Function(String buddyId, List<BuddyMemo> memos)? onBuddyMemosUpdated;
+  void Function(String buddyId, List<BuddyWatcher> watchers)?
+  onBuddyWatchersUpdated;
+  void Function(Buddy buddy, String text)? onProactiveReply;
+  void Function()? onIdleChanged;
+
+  final Uuid _uuid = const Uuid();
+  final Map<String, _BuddyRuntime> _runtimes = <String, _BuddyRuntime>{};
+  final Set<String> _pollingWatchers = <String>{};
+  Timer? _watcherTimer;
+  bool _disposed = false;
+
+  /// True when any Buddy is actively running a turn.
+  bool get isBusy => _runtimes.values.any((_BuddyRuntime r) => r.running);
+
+  /// Restores persisted Buddies on daemon startup and arms heartbeat & watcher
+  /// timers without firing backlogged missed heartbeats.
+  Future<void> restore() async {
+    if (_disposed) return;
+    final List<StoredBuddyConfig> configs = _store.listBuddyConfigs();
+    for (final StoredBuddyConfig config in configs) {
+      final _BuddyRuntime runtime = _openRuntime(config);
+      runtime.lastTurnAt = runtime.store.lastTurnStartedAt();
+      runtime.status = config.paused ? BuddyStatus.paused : BuddyStatus.idle;
+      _syncSnapshot(runtime, config);
+      _scheduleHeartbeat(runtime, config);
+    }
+    _startWatcherPolling();
+  }
+
+  /// Lists all Buddies with live runtime metadata.
+  List<Buddy> listBuddies() {
+    final List<StoredBuddyConfig> configs = _store.listBuddyConfigs();
+    return <Buddy>[
+      for (final StoredBuddyConfig config in configs) _decorate(config),
+    ];
+  }
+
+  /// Returns one Buddy by id, or null if unknown.
+  Buddy? getBuddy(String buddyId) {
+    final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
+    if (config == null) return null;
+    return _decorate(config);
+  }
+
+  /// Returns the workspace directory for [buddyId] (used by internal MCP).
+  String workspaceDirectory(String buddyId) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    return runtime.store.workspaceDir;
+  }
+
+  /// Creates a new Buddy with its own isolated `buddy.db`.
+  Future<Buddy> createBuddy({
+    required String name,
+    required String providerId,
+    String persona = '',
+    String? model,
+    String? thinkingLevel,
+    int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
+    int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
+    int maxContextTokens = kDefaultBuddyMaxContextTokens,
+    int maxSessionTurns = kDefaultBuddyMaxSessionTurns,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool autoApproveWatchers = false,
+  }) async {
+    final String trimmedName = _validateName(name);
+    final String trimmedPersona = _validatePersona(persona);
+    _requireProvider(providerId);
+    _validateTimingAndLimits(
+      heartbeatMinutes: heartbeatMinutes,
+      sessionIdleMinutes: sessionIdleMinutes,
+      maxContextTokens: maxContextTokens,
+      maxSessionTurns: maxSessionTurns,
+      quietHoursStart: quietHoursStart,
+      quietHoursEnd: quietHoursEnd,
+    );
+
+    final List<String> initialModels = await _providerModels(providerId);
+    final DateTime nowUtc = _now().toUtc();
+    final String id = _uuid.v4().replaceAll('-', '').substring(0, 16);
+    final StoredBuddyConfig config = StoredBuddyConfig(
+      id: id,
+      name: trimmedName,
+      persona: trimmedPersona,
+      providerId: providerId,
+      model: _normalizeNullable(model),
+      models: initialModels,
+      thinkingLevel: _normalizeNullable(thinkingLevel),
+      thinkingLevels: const <String>[],
+      heartbeatMinutes: heartbeatMinutes,
+      sessionIdleMinutes: sessionIdleMinutes,
+      maxContextTokens: maxContextTokens,
+      maxSessionTurns: maxSessionTurns,
+      quietHoursStart: _normalizeNullable(quietHoursStart),
+      quietHoursEnd: _normalizeNullable(quietHoursEnd),
+      autoApproveWatchers: autoApproveWatchers,
+      paused: false,
+      unreadCount: 0,
+      createdAt: nowUtc,
+      updatedAt: nowUtc,
+    );
+    _store.insertBuddyConfig(config);
+    final _BuddyRuntime runtime = _openRuntime(config);
+    _syncSnapshot(runtime, config);
+    _scheduleHeartbeat(runtime, config);
+    final Buddy buddy = _decorate(config);
+    onBuddyCreated?.call(buddy);
+    return buddy;
+  }
+
+  /// Updates an existing Buddy's configuration. Changes to harness, model,
+  /// thinking level, or persona rotate the underlying session on the next turn.
+  Future<Buddy> updateBuddy(
+    String buddyId, {
+    String? name,
+    String? persona,
+    String? providerId,
+    bool clearModel = false,
+    String? model,
+    bool clearThinkingLevel = false,
+    String? thinkingLevel,
+    int? heartbeatMinutes,
+    int? sessionIdleMinutes,
+    int? maxContextTokens,
+    int? maxSessionTurns,
+    bool clearQuietHours = false,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool? autoApproveWatchers,
+    bool? paused,
+  }) async {
+    final StoredBuddyConfig existing = _requireConfig(buddyId);
+    final String nextName = name == null ? existing.name : _validateName(name);
+    final String nextPersona = persona == null
+        ? existing.persona
+        : _validatePersona(persona);
+    final String nextProviderId = providerId ?? existing.providerId;
+    if (providerId != null) _requireProvider(providerId);
+    final bool providerChanged = nextProviderId != existing.providerId;
+
+    final int nextHeartbeat = heartbeatMinutes ?? existing.heartbeatMinutes;
+    final int nextIdle = sessionIdleMinutes ?? existing.sessionIdleMinutes;
+    final int nextMaxTokens = maxContextTokens ?? existing.maxContextTokens;
+    final int nextMaxTurns = maxSessionTurns ?? existing.maxSessionTurns;
+    final String? nextQuietStart = clearQuietHours
+        ? null
+        : (quietHoursStart ?? existing.quietHoursStart);
+    final String? nextQuietEnd = clearQuietHours
+        ? null
+        : (quietHoursEnd ?? existing.quietHoursEnd);
+
+    _validateTimingAndLimits(
+      heartbeatMinutes: nextHeartbeat,
+      sessionIdleMinutes: nextIdle,
+      maxContextTokens: nextMaxTokens,
+      maxSessionTurns: nextMaxTurns,
+      quietHoursStart: nextQuietStart,
+      quietHoursEnd: nextQuietEnd,
+    );
+
+    final List<String> nextModels = providerChanged
+        ? await _providerModels(nextProviderId)
+        : existing.models;
+    final List<String> nextThinkingLevels = providerChanged
+        ? const <String>[]
+        : existing.thinkingLevels;
+
+    final StoredBuddyConfig updated = StoredBuddyConfig(
+      id: existing.id,
+      name: nextName,
+      persona: nextPersona,
+      providerId: nextProviderId,
+      model: clearModel
+          ? null
+          : (model != null
+                ? _normalizeNullable(model)
+                : (providerChanged ? null : existing.model)),
+      models: nextModels,
+      thinkingLevel: clearThinkingLevel
+          ? null
+          : (thinkingLevel != null
+                ? _normalizeNullable(thinkingLevel)
+                : (providerChanged ? null : existing.thinkingLevel)),
+      thinkingLevels: nextThinkingLevels,
+      heartbeatMinutes: nextHeartbeat,
+      sessionIdleMinutes: nextIdle,
+      maxContextTokens: nextMaxTokens,
+      maxSessionTurns: nextMaxTurns,
+      quietHoursStart: _normalizeNullable(nextQuietStart),
+      quietHoursEnd: _normalizeNullable(nextQuietEnd),
+      autoApproveWatchers: autoApproveWatchers ?? existing.autoApproveWatchers,
+      paused: paused ?? existing.paused,
+      unreadCount: existing.unreadCount,
+      createdAt: existing.createdAt,
+      updatedAt: _now().toUtc(),
+    );
+    _store.updateBuddyConfig(updated);
+
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    _syncSnapshot(runtime, updated);
+    if (!runtime.running) {
+      runtime.status = updated.paused ? BuddyStatus.paused : BuddyStatus.idle;
+    }
+    if (runtime.sessionConfigFingerprint != null &&
+        runtime.sessionConfigFingerprint != _configFingerprint(updated) &&
+        !runtime.running) {
+      await _disposeLiveClient(runtime);
+    }
+    _scheduleHeartbeat(runtime, updated);
+    final Buddy buddy = _decorate(updated);
+    onBuddyUpdated?.call(buddy);
+    if (autoApproveWatchers != null &&
+        autoApproveWatchers != existing.autoApproveWatchers) {
+      onBuddyWatchersUpdated?.call(buddyId, listWatchers(buddyId));
+    }
+    return buddy;
+  }
+
+  /// Deletes a Buddy, terminating its process/timers and deleting its DB folder.
+  Future<void> deleteBuddy(String buddyId) async {
+    final _BuddyRuntime? runtime = _runtimes.remove(buddyId);
+    if (runtime != null) {
+      runtime.heartbeatTimer?.cancel();
+      runtime.idleDisposeTimer?.cancel();
+      await _disposeLiveClient(runtime);
+      final String workspace = runtime.store.workspaceDir;
+      runtime.store.dispose();
+      try {
+        final Directory dir = Directory(workspace);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      } on Object {
+        // Best-effort filesystem cleanup.
+      }
+    }
+    if (!_store.deleteBuddyConfig(buddyId)) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    onBuddyRemoved?.call(buddyId);
+    onIdleChanged?.call();
+  }
+
+  /// Probes the Buddy's provider to populate advertised models/thinking levels.
+  Future<Buddy> probeModels(String buddyId) async {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final ProviderSpec spec = _requireProvider(config.providerId);
+    if (spec.protocol == ProviderProtocol.ante) {
+      final List<String> catalogModels = await _providerModels(spec.id);
+      final StoredBuddyConfig updated = _withAdvertisedOptions(
+        config,
+        models: catalogModels,
+        thinkingLevels: config.thinkingLevels,
+      );
+      _store.updateBuddyConfig(updated);
+      final Buddy buddy = _decorate(updated);
+      onBuddyUpdated?.call(buddy);
+      return buddy;
+    }
+    if (!runtime.running && runtime.client == null) {
+      await _ensureFreshSession(runtime, config, probeOnly: true);
+    }
+    final StoredBuddyConfig refreshed = _requireConfig(buddyId);
+    final Buddy buddy = _decorate(refreshed);
+    onBuddyUpdated?.call(buddy);
+    return buddy;
+  }
+
+  /// Paginated timeline history for [buddyId].
+  BuddyHistoryPage history(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    return runtime.store.listHistory(
+      beforeSeq: beforeSeq,
+      limit: limit,
+      includeSilent: includeSilent,
+    );
+  }
+
+  /// Recent turns (including silent heartbeats) for [buddyId].
+  List<BuddyTurn> listTurns(String buddyId, {int limit = 50}) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    return runtime.store.listTurns(limit: limit);
+  }
+
+  /// Clears unread proactive count for [buddyId].
+  Buddy markRead(String buddyId) {
+    _requireConfig(buddyId);
+    _store.clearBuddyUnread(buddyId);
+    final Buddy buddy = _decorate(_requireConfig(buddyId));
+    onBuddyUpdated?.call(buddy);
+    return buddy;
+  }
+
+  /// Sends a user message to [buddyId]. Persists immediately and runs or queues
+  /// behind any active turn.
+  Future<int> sendMessage(
+    String buddyId, {
+    required String text,
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) async {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty && attachments.isEmpty) {
+      throw DaemonError(_kErrInvalidParams, 'Message text cannot be empty');
+    }
+
+    final List<Attachment> savedAttachments = <Attachment>[];
+    final List<BuddyAttachmentBlob> blobs = <BuddyAttachmentBlob>[];
+    for (final OutgoingAttachment outgoing in attachments) {
+      if (outgoing.data == null) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'Buddy attachments must provide inline base64 data',
+        );
+      }
+      final Uint8List bytes;
+      try {
+        bytes = base64Decode(outgoing.data!);
+      } on FormatException {
+        throw DaemonError(_kErrInvalidParams, 'Invalid base64 attachment data');
+      }
+      final String attId = _uuid.v4().replaceAll('-', '').substring(0, 16);
+      final Attachment saved = runtime.store.saveAttachment(
+        id: attId,
+        name: outgoing.name,
+        mimeType: outgoing.mimeType,
+        bytes: bytes,
+      );
+      savedAttachments.add(saved);
+      blobs.add(
+        BuddyAttachmentBlob(
+          id: attId,
+          name: outgoing.name,
+          mimeType: outgoing.mimeType,
+          size: bytes.length,
+          data: bytes,
+        ),
+      );
+    }
+
+    final DateTime nowUtc = _now().toUtc();
+    final String preTurnTag = 'user-${_uuid.v4().substring(0, 8)}';
+    final BuddyMessageRecord msg = runtime.store.insertMessage(
+      role: 'user',
+      content: text,
+      source: 'user',
+      turnId: preTurnTag,
+      attachments: savedAttachments,
+      createdAt: nowUtc,
+    );
+    final ({int seq, DateTime timestamp, SessionEvent event}) persisted =
+        runtime.store.appendEvent(
+          preTurnTag,
+          UserMessageEvent(text: text, attachments: savedAttachments),
+          visible: true,
+          timestamp: nowUtc,
+        );
+    onBuddyEvent?.call(buddyId, persisted.seq, true, persisted.event);
+
+    if (config.unreadCount > 0) {
+      _store.clearBuddyUnread(buddyId);
+      onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+    }
+
+    runtime.pendingUserTurns.add(
+      _PendingUserTurn(
+        text: text,
+        messageId: msg.id,
+        attachments: savedAttachments,
+        attachmentBlobs: blobs,
+      ),
+    );
+    unawaited(_drainQueue(buddyId));
+    return persisted.seq;
+  }
+
+  /// Cancels any currently running turn for [buddyId].
+  Future<void> cancel(String buddyId) async {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    if (!runtime.running) return;
+    runtime.cancelling = true;
+    final AgentClient? client = runtime.client;
+    final String? sessionId = runtime.providerSessionId;
+    if (client != null && !client.isClosed && sessionId != null) {
+      try {
+        await client.cancel(sessionId);
+      } on Object {
+        // Best-effort cancel.
+      }
+    }
+  }
+
+  /// Immediately enqueues a manual heartbeat check for [buddyId].
+  Future<void> nudge(String buddyId) async {
+    _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    runtime.pendingHeartbeat = true;
+    unawaited(_drainQueue(buddyId));
+  }
+
+  // -------------------------------------------------------------------------
+  // Memos & Watchers API
+  // -------------------------------------------------------------------------
+
+  List<BuddyMemo> listMemos(String buddyId) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    return runtime.store.listActiveMemos(now: _now());
+  }
+
+  BuddyMemo upsertMemo(
+    String buddyId, {
+    int? id,
+    String? key,
+    required String content,
+    DateTime? expiresAt,
+  }) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final String trimmed = content.trim();
+    if (trimmed.isEmpty || trimmed.length > kMaxBuddyMemoLength) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'Memo content must be 1–$kMaxBuddyMemoLength characters',
+      );
+    }
+    final BuddyMemo memo = runtime.store.upsertMemo(
+      id: id,
+      key: key,
+      content: trimmed,
+      expiresAt: expiresAt,
+      now: _now(),
+    );
+    final List<BuddyMemo> all = runtime.store.listActiveMemos(now: _now());
+    onBuddyMemosUpdated?.call(buddyId, all);
+    onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+    return memo;
+  }
+
+  void deleteMemo(String buddyId, int memoId) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    if (!runtime.store.deleteMemo(memoId)) {
+      throw DaemonError(kErrNotFound, 'Unknown memo: $memoId');
+    }
+    final List<BuddyMemo> all = runtime.store.listActiveMemos(now: _now());
+    onBuddyMemosUpdated?.call(buddyId, all);
+    onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+  }
+
+  List<BuddyWatcher> listWatchers(String buddyId) {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final Map<String, String> approvals = _store.listBuddyWatcherApprovals(
+      buddyId,
+    );
+    final List<RawBuddyWatcher> raw = runtime.store.listWatchers();
+    return <BuddyWatcher>[
+      for (final RawBuddyWatcher w in raw)
+        w.withApproval(
+          approved:
+              config.autoApproveWatchers ||
+              approvals[w.id] == computeWatcherScriptHash(w.script, w.cwd),
+        ),
+    ];
+  }
+
+  BuddyWatcher approveWatcher(String buddyId, String watcherId) {
+    _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final RawBuddyWatcher? raw = runtime.store.getWatcher(watcherId);
+    if (raw == null) {
+      throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    }
+    final String hash = computeWatcherScriptHash(raw.script, raw.cwd);
+    _store.setBuddyWatcherApprovalHash(buddyId, watcherId, hash);
+    final List<BuddyWatcher> all = listWatchers(buddyId);
+    final BuddyWatcher approved = all.firstWhere(
+      (BuddyWatcher w) => w.id == watcherId,
+    );
+    onBuddyWatchersUpdated?.call(buddyId, all);
+    onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+    return approved;
+  }
+
+  BuddyWatcher setWatcherEnabled(
+    String buddyId,
+    String watcherId,
+    bool enabled,
+  ) {
+    _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    if (!runtime.store.setWatcherEnabled(watcherId, enabled)) {
+      throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    }
+    final List<BuddyWatcher> all = listWatchers(buddyId);
+    final BuddyWatcher updated = all.firstWhere(
+      (BuddyWatcher w) => w.id == watcherId,
+    );
+    onBuddyWatchersUpdated?.call(buddyId, all);
+    onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+    return updated;
+  }
+
+  void deleteWatcher(String buddyId, String watcherId) {
+    _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    if (!runtime.store.deleteWatcher(watcherId)) {
+      throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    }
+    _store.deleteBuddyWatcherApproval(buddyId, watcherId);
+    final List<BuddyWatcher> all = listWatchers(buddyId);
+    onBuddyWatchersUpdated?.call(buddyId, all);
+    onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+  }
+
+  /// Runs an approved watcher immediately and triggers Buddy if matched.
+  Future<({BuddyWatcher watcher, bool matched})> runWatcherNow(
+    String buddyId,
+    String watcherId,
+  ) async {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final BuddyWatcher? watcher = listWatchers(buddyId)
+        .where((BuddyWatcher w) => w.id == watcherId)
+        .firstOrNull;
+    if (watcher == null) {
+      throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    }
+    if (!watcher.approved) {
+      throw DaemonError(
+        kErrConflict,
+        'Watcher "${watcher.name}" requires approval before running',
+      );
+    }
+    final bool matched = await _executeWatcher(runtime, config, watcher, force: true);
+    final List<BuddyWatcher> all = listWatchers(buddyId);
+    final BuddyWatcher updated = all.firstWhere(
+      (BuddyWatcher w) => w.id == watcherId,
+    );
+    onBuddyWatchersUpdated?.call(buddyId, all);
+    onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+    return (watcher: updated, matched: matched);
+  }
+
+  // -------------------------------------------------------------------------
+  // MCP image / explainer display & attachment read
+  // -------------------------------------------------------------------------
+
+  Future<void> displayImage(
+    String buddyId, {
+    required String name,
+    required String mimeType,
+    required String data,
+  }) async {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final Uint8List bytes;
+    try {
+      bytes = base64Decode(data);
+    } on FormatException {
+      throw DaemonError(_kErrInvalidParams, 'Invalid base64 image data');
+    }
+    final String attId = _uuid.v4().replaceAll('-', '').substring(0, 16);
+    final Attachment attachment = runtime.store.saveAttachment(
+      id: attId,
+      name: name,
+      mimeType: mimeType,
+      bytes: bytes,
+    );
+    final String turnId = runtime.activeTurnId ?? 'mcp-$attId';
+    runtime.activeTurnSpoke = true;
+    final ({int seq, DateTime timestamp, SessionEvent event}) persisted =
+        runtime.store.appendEvent(
+          turnId,
+          ImageEvent(attachment: attachment),
+          visible: true,
+          timestamp: _now(),
+        );
+    onBuddyEvent?.call(buddyId, persisted.seq, true, persisted.event);
+  }
+
+  Future<void> showExplainer(String buddyId, ExplainerSpec explainer) async {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final String turnId =
+        runtime.activeTurnId ?? 'mcp-${_uuid.v4().substring(0, 8)}';
+    runtime.activeTurnSpoke = true;
+    final ({int seq, DateTime timestamp, SessionEvent event}) persisted =
+        runtime.store.appendEvent(
+          turnId,
+          ExplainerEvent(explainer: explainer),
+          visible: true,
+          timestamp: _now(),
+        );
+    onBuddyEvent?.call(buddyId, persisted.seq, true, persisted.event);
+  }
+
+  AttachmentData? readAttachment(String buddyId, String attachmentId) {
+    final _BuddyRuntime? runtime = _runtimes[buddyId];
+    if (runtime == null) return null;
+    final BuddyAttachmentBlob? blob = runtime.store.getAttachment(attachmentId);
+    if (blob == null) return null;
+    return AttachmentData(
+      id: blob.id,
+      name: blob.name,
+      mimeType: blob.mimeType,
+      size: blob.size,
+      data: base64Encode(blob.data),
+    );
+  }
+
+  /// Disposes all live agent processes, timers, and per-Buddy SQLite handles.
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _watcherTimer?.cancel();
+    _watcherTimer = null;
+    for (final _BuddyRuntime runtime in _runtimes.values.toList()) {
+      runtime.heartbeatTimer?.cancel();
+      runtime.idleDisposeTimer?.cancel();
+      await _disposeLiveClient(runtime);
+      runtime.store.dispose();
+    }
+    _runtimes.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // Turn queue & execution
+  // -------------------------------------------------------------------------
+
+  Future<void> _drainQueue(String buddyId) async {
+    if (_disposed) return;
+    final _BuddyRuntime? runtime = _runtimes[buddyId];
+    if (runtime == null || runtime.running) return;
+    final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
+    if (config == null) return;
+
+    if (runtime.pendingUserTurns.isNotEmpty) {
+      final _PendingUserTurn next = runtime.pendingUserTurns.removeFirst();
+      await _runTurn(
+        runtime,
+        config,
+        source: BuddyTurnSource.user,
+        userTurn: next,
+      );
+      if (!_disposed && _runtimes.containsKey(buddyId)) {
+        unawaited(_drainQueue(buddyId));
+      }
+      return;
+    }
+
+    if (runtime.pendingWatchers.isNotEmpty) {
+      if (config.paused) {
+        runtime.pendingWatchers.clear();
+        return;
+      }
+      final List<FiredWatcherEvent> batch = List<FiredWatcherEvent>.of(
+        runtime.pendingWatchers,
+      );
+      runtime.pendingWatchers.clear();
+      await _runTurn(
+        runtime,
+        config,
+        source: BuddyTurnSource.watcher,
+        firedWatchers: batch,
+      );
+      if (!_disposed && _runtimes.containsKey(buddyId)) {
+        unawaited(_drainQueue(buddyId));
+      }
+      return;
+    }
+
+    if (runtime.pendingHeartbeat) {
+      runtime.pendingHeartbeat = false;
+      if (config.paused) return;
+      await _runTurn(runtime, config, source: BuddyTurnSource.heartbeat);
+      if (!_disposed && _runtimes.containsKey(buddyId)) {
+        unawaited(_drainQueue(buddyId));
+      }
+    }
+  }
+
+  Future<void> _runTurn(
+    _BuddyRuntime runtime,
+    StoredBuddyConfig config, {
+    required BuddyTurnSource source,
+    _PendingUserTurn? userTurn,
+    List<FiredWatcherEvent> firedWatchers = const <FiredWatcherEvent>[],
+  }) async {
+    final DateTime startedAt = _now().toUtc();
+    final String turnId = _uuid.v4().replaceAll('-', '').substring(0, 16);
+    final bool isProactive = source != BuddyTurnSource.user;
+    final int preTurnMaxMessageId = runtime.store.maxMessageId();
+    final int preTurnDataVersion = runtime.store.dataVersion();
+
+    runtime.running = true;
+    runtime.cancelling = false;
+    runtime.activeTurnId = turnId;
+    runtime.activeTurnSource = source;
+    runtime.activeTurnSpoke = false;
+    runtime.toolCalls.clear();
+    runtime.idleDisposeTimer?.cancel();
+    runtime.lastError = null;
+    runtime.status = isProactive ? BuddyStatus.checking : BuddyStatus.running;
+    onBuddyUpdated?.call(_decorate(config));
+    onIdleChanged?.call();
+
+    final String? primaryWatcherId = firedWatchers.isEmpty
+        ? null
+        : firedWatchers.first.watcherId;
+    final String? primaryWatcherName = firedWatchers.isEmpty
+        ? null
+        : firedWatchers.map((FiredWatcherEvent e) => e.watcherName).join(', ');
+
+    runtime.store.insertTurn(
+      BuddyTurn(
+        id: turnId,
+        providerSessionId: runtime.providerSessionId,
+        providerId: config.providerId,
+        model: config.model,
+        source: source,
+        watcherId: primaryWatcherId,
+        watcherName: primaryWatcherName,
+        spoke: false,
+        status: 'running',
+        startedAt: startedAt,
+      ),
+    );
+
+    // For proactive turns, record an activity header (initially hidden until
+    // Buddy decides to speak, or shown when user enables quiet-checks view).
+    final String originActivityId = 'buddy-origin-$turnId';
+    if (isProactive) {
+      final String originTitle = source == BuddyTurnSource.heartbeat
+          ? 'Heartbeat check-in'
+          : 'Watcher · ${primaryWatcherName ?? 'trigger'}';
+      final ({int seq, DateTime timestamp, SessionEvent event}) originEvt =
+          runtime.store.appendEvent(
+            turnId,
+            AgentActivityEvent(
+              activity: AgentActivity(
+                id: originActivityId,
+                kind: source == BuddyTurnSource.heartbeat
+                    ? 'buddy_heartbeat'
+                    : 'buddy_watcher',
+                title: originTitle,
+                status: AgentActivityStatus.running,
+              ),
+            ),
+            visible: false,
+            timestamp: startedAt,
+          );
+      onBuddyEvent?.call(runtime.id, originEvt.seq, false, originEvt.event);
+    }
+
+    final List<({int seq, SessionEvent event})> bufferedProactiveEvents =
+        <({int seq, SessionEvent event})>[];
+    bool flushedProactive = !isProactive;
+    final StringBuffer assistantText = StringBuffer();
+    final String turnMessageId = 'msg-$turnId';
+    final String turnThoughtId = 'thought-$turnId';
+    UsageInfo? lastUsage;
+    String finalStatus = 'completed';
+
+    void flushProactiveNow() {
+      if (flushedProactive) return;
+      flushedProactive = true;
+      runtime.activeTurnSpoke = true;
+      runtime.store.markTurnEventsVisible(turnId, true);
+      if (runtime.status != BuddyStatus.running) {
+        runtime.status = BuddyStatus.running;
+        onBuddyUpdated?.call(_decorate(_requireConfig(runtime.id)));
+      }
+      for (final ({int seq, SessionEvent event}) buffered
+          in bufferedProactiveEvents) {
+        onBuddyEvent?.call(runtime.id, buffered.seq, true, buffered.event);
+      }
+      bufferedProactiveEvents.clear();
+    }
+
+    void recordAndEmit(SessionEvent event, {bool forceBuffer = false}) {
+      final bool visibleNow = flushedProactive && !forceBuffer;
+      final ({int seq, DateTime timestamp, SessionEvent event}) persisted =
+          runtime.store.appendEvent(
+            turnId,
+            event,
+            visible: visibleNow,
+            timestamp: _now(),
+          );
+      if (visibleNow) {
+        onBuddyEvent?.call(runtime.id, persisted.seq, true, persisted.event);
+      } else {
+        bufferedProactiveEvents.add((seq: persisted.seq, event: persisted.event));
+        // Still notify listeners with visible=false so "show quiet checks"
+        // views can update live.
+        onBuddyEvent?.call(runtime.id, persisted.seq, false, persisted.event);
+      }
+    }
+
+    StreamSubscription<AcpSessionUpdate>? turnSub;
+    try {
+      final bool rotated = _needsRotation(runtime, config, startedAt);
+      String? preamble;
+      if (rotated) {
+        preamble = await _ensureFreshSession(runtime, config, probeOnly: false);
+      }
+      final StoredBuddyConfig liveConfig = _requireConfig(runtime.id);
+      final AgentClient client = runtime.client!;
+      final String providerSessionId = runtime.providerSessionId!;
+
+      final String bodyText = switch (source) {
+        BuddyTurnSource.user => userTurn!.text,
+        BuddyTurnSource.heartbeat => buildHeartbeatPrompt(
+          now: startedAt,
+          lastVisibleAt: runtime.store.latestVisibleMessage()?.createdAt,
+        ),
+        BuddyTurnSource.watcher => buildWatcherPrompt(
+          fired: firedWatchers,
+          now: startedAt,
+        ),
+      };
+
+      final String promptText;
+      if (rotated) {
+        final BuddyMessageRecord? lastBuddy = runtime.store
+            .latestBuddyMessage();
+        final List<BuddyMessageRecord> priorUnseen = runtime.store
+            .unseenUserMessagesSince(
+              lastBuddy?.id,
+              excludeMessageId: userTurn?.messageId,
+            );
+        final String contextPrefix = buildFreshSessionContextPrefix(
+          lastBuddyMessage: lastBuddy,
+          priorUnseenUserMessages: priorUnseen,
+          now: startedAt,
+        );
+        promptText = <String>[
+          if (preamble != null && preamble.isNotEmpty) preamble,
+          contextPrefix,
+          bodyText,
+        ].join('\n\n');
+      } else {
+        promptText = bodyText;
+      }
+
+      final List<Map<String, Object?>> promptBlocks = <Map<String, Object?>>[
+        <String, Object?>{'type': 'text', 'text': promptText},
+        if (userTurn != null)
+          for (final BuddyAttachmentBlob blob in userTurn.attachmentBlobs)
+            if (isImageMimeType(blob.mimeType))
+              <String, Object?>{
+                'type': 'image',
+                'mimeType': blob.mimeType,
+                'data': base64Encode(blob.data),
+              }
+            else
+              <String, Object?>{
+                'type': 'text',
+                'text':
+                    '[Attached file: ${blob.name} (${blob.mimeType}, ${blob.size} bytes)]',
+              },
+      ];
+
+      turnSub = client.sessionUpdates(providerSessionId).listen((
+        AcpSessionUpdate update,
+      ) {
+        switch (update) {
+          case AcpAgentMessageChunk(:final text, :final messageId):
+            assistantText.write(text);
+            if (!flushedProactive) {
+              final String candidate = assistantText.toString().trimLeft();
+              if (candidate.isNotEmpty &&
+                  !_couldBeNoReplyPrefix(candidate)) {
+                flushProactiveNow();
+                recordAndEmit(
+                  AgentMessageChunkEvent(
+                    text: assistantText.toString(),
+                    messageId: messageId ?? turnMessageId,
+                  ),
+                );
+              }
+            } else {
+              recordAndEmit(
+                AgentMessageChunkEvent(
+                  text: text,
+                  messageId: messageId ?? turnMessageId,
+                ),
+              );
+            }
+          case AcpAgentThoughtChunk(:final text, :final messageId):
+            recordAndEmit(
+              AgentThoughtChunkEvent(
+                text: text,
+                messageId: messageId ?? turnThoughtId,
+              ),
+              forceBuffer: !flushedProactive,
+            );
+          case AcpToolCall(:final toolCall):
+            final ToolCall mapped = toolCallFromAcp(
+              toolCall,
+              cwd: runtime.store.workspaceDir,
+            );
+            runtime.toolCalls[mapped.id] = mapped;
+            recordAndEmit(
+              ToolCallEvent(toolCall: boundInitialToolCallForEmit(mapped)),
+              forceBuffer: !flushedProactive,
+            );
+          case AcpToolCallUpdate():
+            final ToolCall? prior = runtime.toolCalls[update.toolCallId];
+            final ToolCall merged = prior != null
+                ? mergeToolCallUpdate(
+                    prior,
+                    update,
+                    cwd: runtime.store.workspaceDir,
+                  )
+                : toolCallFromAcpUpdate(
+                    update.toolCallId,
+                    update.fields,
+                    cwd: runtime.store.workspaceDir,
+                  );
+            runtime.toolCalls[merged.id] = merged;
+            recordAndEmit(
+              ToolCallEvent(toolCall: trimToolCallUpdateForEmit(merged)),
+              forceBuffer: !flushedProactive,
+            );
+          case AcpPlan():
+            recordAndEmit(
+              planEventFromAcp(update),
+              forceBuffer: !flushedProactive,
+            );
+          case AcpUsageUpdate():
+            final UsageEvent usageEvt = usageEventFromAcp(update);
+            final UsageInfo mapped = usageEvt.usage;
+            lastUsage = mapped;
+            if (mapped.contextUsedTokens != null) {
+              runtime.sessionContextTokens = mapped.contextUsedTokens!;
+            } else {
+              runtime.sessionContextTokens +=
+                  mapped.inputTokens + mapped.outputTokens;
+            }
+            if (mapped.contextLimitTokens != null) {
+              runtime.sessionContextLimit = mapped.contextLimitTokens;
+            }
+            recordAndEmit(
+              usageEvt,
+              forceBuffer: !flushedProactive,
+            );
+          case AcpAgentActivityUpdate(
+            :final id,
+            :final kind,
+            :final title,
+            :final status,
+            :final details,
+          ):
+            final AgentActivityStatus mappedStatus = switch (status) {
+              'completed' => AgentActivityStatus.completed,
+              'failed' => AgentActivityStatus.failed,
+              _ => AgentActivityStatus.running,
+            };
+            recordAndEmit(
+              AgentActivityEvent(
+                activity: AgentActivity(
+                  id: id,
+                  kind: kind,
+                  title: title,
+                  status: mappedStatus,
+                  details: details,
+                ),
+              ),
+              forceBuffer: !flushedProactive,
+            );
+          default:
+            break;
+        }
+      });
+
+      final PromptResult result = await client.prompt(
+        providerSessionId,
+        promptBlocks,
+      );
+
+      final String trimmedReply = assistantText.toString().trim();
+      final bool nativeSpoke =
+          trimmedReply.isNotEmpty &&
+          (!isProactive || trimmedReply != kBuddyNoReplySentinel);
+
+      // If proactive text started with a prefix of NO_REPLY (e.g. "Note: ..."),
+      // flush it now that we know the complete text is not NO_REPLY.
+      if (nativeSpoke && !flushedProactive) {
+        flushProactiveNow();
+        recordAndEmit(
+          AgentMessageChunkEvent(
+            text: assistantText.toString(),
+            messageId: turnMessageId,
+          ),
+        );
+      }
+
+      if (nativeSpoke) {
+        runtime.activeTurnSpoke = true;
+        runtime.store.insertMessage(
+          role: 'buddy',
+          content: trimmedReply,
+          source: source.wire,
+          watcherId: primaryWatcherId,
+          turnId: turnId,
+          createdAt: _now(),
+        );
+      }
+
+      // Detect any rows Buddy inserted directly via SQL into `messages`.
+      final List<BuddyMessageRecord> directMessages = runtime.store
+          .directBuddyMessagesAfter(preTurnMaxMessageId, daemonTurnId: turnId);
+      final List<String> spokenTexts = <String>[
+        if (nativeSpoke) trimmedReply,
+      ];
+      for (final BuddyMessageRecord direct in directMessages) {
+        runtime.store.claimDirectMessage(direct.id, turnId);
+        runtime.activeTurnSpoke = true;
+        spokenTexts.add(direct.content);
+        final ({int seq, DateTime timestamp, SessionEvent event}) directEvt =
+            runtime.store.appendEvent(
+              turnId,
+              AgentMessageChunkEvent(
+                text: direct.content,
+                messageId: 'direct-${direct.id}',
+              ),
+              visible: true,
+              timestamp: _now(),
+            );
+        onBuddyEvent?.call(runtime.id, directEvt.seq, true, directEvt.event);
+      }
+
+      final bool spoke = runtime.activeTurnSpoke;
+      if (isProactive) {
+        final String doneTitle = source == BuddyTurnSource.heartbeat
+            ? (spoke ? 'Heartbeat' : 'Heartbeat · nothing new')
+            : 'Watcher · ${primaryWatcherName ?? 'trigger'}';
+        final ({int seq, DateTime timestamp, SessionEvent event}) doneOrigin =
+            runtime.store.appendEvent(
+              turnId,
+              AgentActivityEvent(
+                activity: AgentActivity(
+                  id: originActivityId,
+                  kind: source == BuddyTurnSource.heartbeat
+                      ? 'buddy_heartbeat'
+                      : 'buddy_watcher',
+                  title: doneTitle,
+                  status: AgentActivityStatus.completed,
+                ),
+              ),
+              visible: spoke,
+              timestamp: _now(),
+            );
+        onBuddyEvent?.call(runtime.id, doneOrigin.seq, spoke, doneOrigin.event);
+      }
+
+      final ({int seq, DateTime timestamp, SessionEvent event}) completeEvt =
+          runtime.store.appendEvent(
+            turnId,
+            TurnCompleteEvent(stopReason: result.stopReason),
+            visible: spoke || !isProactive,
+            timestamp: _now(),
+          );
+      onBuddyEvent?.call(
+        runtime.id,
+        completeEvt.seq,
+        spoke || !isProactive,
+        completeEvt.event,
+      );
+
+      if (isProactive && spoke) {
+        _store.incrementBuddyUnread(runtime.id);
+        final String pushBody = spokenTexts.join('\n\n').trim();
+        if (pushBody.isNotEmpty) {
+          onProactiveReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
+        }
+      }
+
+      runtime.sessionTurnCount += 1;
+      runtime.lastTurnAt = _now().toUtc();
+      if (source == BuddyTurnSource.heartbeat) {
+        runtime.consecutiveHeartbeatErrors = 0;
+      }
+      finalStatus = result.stopReason == 'cancelled' ? 'cancelled' : 'completed';
+
+      // Refresh advertised model info if it changed during turn.
+      runtime.store.finishTurn(
+        id: turnId,
+        providerSessionId: providerSessionId,
+        model: liveConfig.model,
+        spoke: spoke,
+        status: finalStatus,
+        inputTokens: lastUsage?.inputTokens,
+        outputTokens: lastUsage?.outputTokens,
+        cacheReadTokens: lastUsage?.cacheReadTokens,
+        cost: lastUsage?.cost,
+        finishedAt: _now(),
+      );
+    } on Object catch (error) {
+      finalStatus = runtime.cancelling ? 'cancelled' : 'error';
+      final String message = error.toString();
+      if (!runtime.cancelling) {
+        runtime.lastError = message;
+        if (source == BuddyTurnSource.heartbeat) {
+          runtime.consecutiveHeartbeatErrors += 1;
+        }
+      }
+      final ({int seq, DateTime timestamp, SessionEvent event}) errEvt =
+          runtime.store.appendEvent(
+            turnId,
+            runtime.cancelling
+                ? const TurnCompleteEvent(stopReason: 'cancelled')
+                : SessionErrorEvent(message: message),
+            visible: !isProactive || flushedProactive,
+            timestamp: _now(),
+          );
+      onBuddyEvent?.call(
+        runtime.id,
+        errEvt.seq,
+        !isProactive || flushedProactive,
+        errEvt.event,
+      );
+      runtime.store.finishTurn(
+        id: turnId,
+        providerSessionId: runtime.providerSessionId,
+        model: config.model,
+        spoke: runtime.activeTurnSpoke,
+        status: finalStatus,
+        inputTokens: lastUsage?.inputTokens,
+        outputTokens: lastUsage?.outputTokens,
+        cacheReadTokens: lastUsage?.cacheReadTokens,
+        cost: lastUsage?.cost,
+        finishedAt: _now(),
+      );
+      if (runtime.client?.isClosed ?? false) {
+        await _disposeLiveClient(runtime);
+      }
+    } finally {
+      await turnSub?.cancel();
+      runtime.running = false;
+      runtime.cancelling = false;
+      runtime.activeTurnId = null;
+      runtime.activeTurnSource = null;
+
+      final StoredBuddyConfig? currentConfig = _store.getBuddyConfig(runtime.id);
+      if (currentConfig != null && !_disposed) {
+        runtime.status = currentConfig.paused
+            ? BuddyStatus.paused
+            : (finalStatus == 'error' ? BuddyStatus.error : BuddyStatus.idle);
+        _armIdleDisposeTimer(runtime, currentConfig);
+        _scheduleHeartbeat(runtime, currentConfig);
+
+        // Check for external SQLite writes (agent editing memos/watchers).
+        final int afterDataVersion = runtime.store.dataVersion();
+        if (afterDataVersion != preTurnDataVersion ||
+            afterDataVersion != runtime.lastObservedDataVersion) {
+          runtime.lastObservedDataVersion = afterDataVersion;
+          onBuddyMemosUpdated?.call(
+            runtime.id,
+            runtime.store.listActiveMemos(now: _now()),
+          );
+          onBuddyWatchersUpdated?.call(runtime.id, listWatchers(runtime.id));
+        }
+        onBuddyUpdated?.call(_decorate(currentConfig));
+      }
+      onIdleChanged?.call();
+    }
+  }
+
+  /// Checks whether [candidate] (already `trimLeft`ed) could still become the
+  /// exact sentinel `NO_REPLY` as more streaming chunks arrive.
+  static bool _couldBeNoReplyPrefix(String candidate) {
+    final String trimmedRight = candidate.trimRight();
+    if (trimmedRight.length > kBuddyNoReplySentinel.length) return false;
+    return kBuddyNoReplySentinel.startsWith(trimmedRight);
+  }
+
+  // -------------------------------------------------------------------------
+  // Underlying session lifecycle & rotation
+  // -------------------------------------------------------------------------
+
+  bool _needsRotation(
+    _BuddyRuntime runtime,
+    StoredBuddyConfig config,
+    DateTime now,
+  ) {
+    if (runtime.client == null ||
+        runtime.client!.isClosed ||
+        runtime.providerSessionId == null) {
+      return true;
+    }
+    if (runtime.sessionConfigFingerprint != _configFingerprint(config)) {
+      return true;
+    }
+    final DateTime? lastTurn = runtime.lastTurnAt;
+    if (lastTurn != null &&
+        now.difference(lastTurn) >= Duration(minutes: config.sessionIdleMinutes)) {
+      return true;
+    }
+    if (config.maxContextTokens > 0 &&
+        runtime.sessionContextTokens >= config.maxContextTokens) {
+      return true;
+    }
+    if (runtime.sessionContextLimit != null &&
+        runtime.sessionContextLimit! > 0 &&
+        runtime.sessionContextTokens >=
+            (runtime.sessionContextLimit! * 0.6).floor()) {
+      return true;
+    }
+    if (config.maxSessionTurns > 0 &&
+        runtime.sessionTurnCount >= config.maxSessionTurns) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Starts a fresh underlying provider session. Returns a preamble string to
+  /// prepend to the first prompt when the provider does not support native
+  /// boot system-prompt injection, or null when injected natively.
+  Future<String?> _ensureFreshSession(
+    _BuddyRuntime runtime,
+    StoredBuddyConfig config, {
+    required bool probeOnly,
+  }) async {
+    await _disposeLiveClient(runtime);
+    final ProviderSpec spec = _requireProvider(config.providerId);
+    final DateTime nowUtc = _now().toUtc();
+    final Buddy decorated = _decorate(config);
+    final List<BuddyMemo> memos = runtime.store.listActiveMemos(now: nowUtc);
+    final String buddySystemPrompt = buildBuddySystemPrompt(
+      buddy: decorated,
+      memos: memos,
+      now: nowUtc,
+    );
+    final bool useNativeSystemPrompt = _supportsNativeSystemPrompt(spec);
+    final String? nativeAppend = useNativeSystemPrompt
+        ? <String>[
+            if (spec.systemPromptAppend case final String base
+                when base.isNotEmpty)
+              base,
+            buddySystemPrompt,
+          ].join('\n\n')
+        : spec.systemPromptAppend;
+
+    if (!probeOnly) {
+      runtime.status = BuddyStatus.waking;
+      onBuddyUpdated?.call(_decorate(config));
+    }
+
+    final Map<String, String> managedEnv = _store.daemonEnvironment();
+    final Map<String, String>? env = managedEnv.isEmpty ? null : managedEnv;
+
+    Future<String> permissionHandler(
+      String providerSessionId,
+      String? toolCallId,
+      String title,
+      List<PermissionOptionData> options,
+    ) async {
+      // Buddy always runs in yolo mode; auto-allow any fallback request.
+      for (final String preferred in const <String>[
+        'allow_always',
+        'allow_once',
+      ]) {
+        for (final PermissionOptionData option in options) {
+          if (option.kind == preferred) return option.optionId;
+        }
+      }
+      return options.isNotEmpty ? options.first.optionId : 'allow_once';
+    }
+
+    Future<String> questionHandler(
+      String? toolCallId,
+      List<UserQuestion> questions,
+      Future<void> expired,
+    ) async {
+      // Unattended or Buddy turns never stall waiting on interactive modals.
+      return 'dismiss';
+    }
+
+    Future<String> readTextFile(String providerSessionId, String rawPath) async {
+      final String resolved = _resolveBuddyFile(
+        runtime.store.workspaceDir,
+        rawPath,
+      );
+      return File(resolved).readAsString();
+    }
+
+    Future<void> writeTextFile(
+      String providerSessionId,
+      String rawPath,
+      String content,
+    ) async {
+      final String resolved = _resolveBuddyFile(
+        runtime.store.workspaceDir,
+        rawPath,
+      );
+      await File(resolved).writeAsString(content);
+    }
+
+    final AgentClient client =
+        _agentSpawner?.call(
+          spec: spec,
+          cwd: runtime.store.workspaceDir,
+          environment: env,
+          systemPromptAppend: nativeAppend,
+          requestPermission: permissionHandler,
+          requestQuestions: questionHandler,
+          readTextFile: readTextFile,
+          writeTextFile: writeTextFile,
+        ) ??
+        _spawnDefaultAgent(
+          spec: spec,
+          cwd: runtime.store.workspaceDir,
+          environment: env,
+          systemPromptAppend: nativeAppend,
+          requestPermission: permissionHandler,
+          requestQuestions: questionHandler,
+          readTextFile: readTextFile,
+          writeTextFile: writeTextFile,
+        );
+
+    try {
+      await client.initialized;
+      final List<Map<String, Object?>> mcpServers =
+          mcpServersForBuddy?.call(decorated) ?? const <Map<String, Object?>>[];
+      final ({String sessionId, List<AcpConfigOption> configOptions}) created =
+          await client.newSession(
+            cwd: runtime.store.workspaceDir,
+            mcpServers: mcpServers,
+            model: config.model,
+            yolo: true,
+          );
+
+      List<AcpConfigOption> options = created.configOptions;
+      if (config.model != null && config.model!.isNotEmpty) {
+        final AcpConfigOption? modelOpt = _findConfigOption(options, 'model');
+        if (modelOpt != null && modelOpt.currentValue != config.model) {
+          try {
+            options = await client.setConfigOption(
+              created.sessionId,
+              modelOpt.id,
+              config.model!,
+            );
+          } on Object {
+            // Keep provider default if requested model is no longer available.
+          }
+        }
+      }
+      if (config.thinkingLevel != null && config.thinkingLevel!.isNotEmpty) {
+        final AcpConfigOption? thinkingOpt = _findConfigOption(
+          options,
+          'thought_level',
+        );
+        if (thinkingOpt != null &&
+            thinkingOpt.currentValue != config.thinkingLevel) {
+          try {
+            options = await client.setConfigOption(
+              created.sessionId,
+              thinkingOpt.id,
+              config.thinkingLevel!,
+            );
+          } on Object {
+            // Keep provider default if requested thinking level is unavailable.
+          }
+        }
+      }
+
+      _persistAdvertisedOptions(runtime.id, options);
+
+      runtime.client = client;
+      runtime.providerSessionId = created.sessionId;
+      runtime.activeSessionStartedAt = nowUtc;
+      runtime.sessionConfigFingerprint = _configFingerprint(
+        _requireConfig(runtime.id),
+      );
+      runtime.sessionTurnCount = 0;
+      runtime.sessionContextTokens = 0;
+      runtime.sessionContextLimit = null;
+      runtime.nativeSystemPromptUsed = useNativeSystemPrompt;
+
+      if (!probeOnly) {
+        runtime.status = runtime.activeTurnSource == BuddyTurnSource.user
+            ? BuddyStatus.running
+            : BuddyStatus.checking;
+        onBuddyUpdated?.call(_decorate(_requireConfig(runtime.id)));
+      }
+      return useNativeSystemPrompt ? null : buddySystemPrompt;
+    } on Object {
+      await client.dispose();
+      rethrow;
+    }
+  }
+
+  static bool _supportsNativeSystemPrompt(ProviderSpec spec) =>
+      switch (spec.protocol) {
+        ProviderProtocol.codex => true,
+        ProviderProtocol.ante => true,
+        ProviderProtocol.acp =>
+          spec.id == 'claude' || spec.systemPromptAppend != null,
+      };
+
+  AgentClient _spawnDefaultAgent({
+    required ProviderSpec spec,
+    required String cwd,
+    required Map<String, String>? environment,
+    required String? systemPromptAppend,
+    required AgentPermissionHandler requestPermission,
+    required AgentQuestionHandler requestQuestions,
+    required AcpReadTextFileHandler readTextFile,
+    required AcpWriteTextFileHandler writeTextFile,
+  }) {
+    final List<String> command = spec.commandFor(yolo: true);
+    return switch (spec.protocol) {
+      ProviderProtocol.acp when spec.id == 'freehand' => FreehandClient.spawn(
+        command,
+        cwd: cwd,
+        environment: environment,
+        requestPermission: requestPermission,
+        requestQuestions: requestQuestions,
+        readTextFile: readTextFile,
+        writeTextFile: writeTextFile,
+      ),
+      ProviderProtocol.acp => AcpClient.spawn(
+        command,
+        cwd: cwd,
+        environment: environment,
+        systemPromptAppend: systemPromptAppend,
+        requestPermission: requestPermission,
+        requestQuestions: requestQuestions,
+        readTextFile: readTextFile,
+        writeTextFile: writeTextFile,
+      ),
+      ProviderProtocol.codex => CodexClient.spawn(
+        command,
+        cwd: cwd,
+        environment: environment,
+        systemPromptAppend: systemPromptAppend,
+        includeSessionSummaryInstruction: false,
+        requestPermission: requestPermission,
+      ),
+      ProviderProtocol.ante => AnteClient.spawn(
+        command,
+        cwd: cwd,
+        catalogCommand: spec.catalogCommand,
+        environment: environment,
+        systemPromptAppend: systemPromptAppend,
+        includeSessionSummaryInstruction: false,
+        requestPermission: requestPermission,
+        requestQuestions: requestQuestions,
+      ),
+    };
+  }
+
+  Future<void> _disposeLiveClient(_BuddyRuntime runtime) async {
+    runtime.idleDisposeTimer?.cancel();
+    runtime.idleDisposeTimer = null;
+    await runtime.updatesSub?.cancel();
+    runtime.updatesSub = null;
+    final AgentClient? client = runtime.client;
+    runtime.client = null;
+    runtime.providerSessionId = null;
+    runtime.activeSessionStartedAt = null;
+    runtime.sessionConfigFingerprint = null;
+    runtime.sessionTurnCount = 0;
+    runtime.sessionContextTokens = 0;
+    runtime.sessionContextLimit = null;
+    if (client != null) {
+      try {
+        await client.dispose();
+      } on Object {
+        // Best effort.
+      }
+    }
+  }
+
+  void _armIdleDisposeTimer(_BuddyRuntime runtime, StoredBuddyConfig config) {
+    runtime.idleDisposeTimer?.cancel();
+    if (runtime.client == null) return;
+    runtime.idleDisposeTimer = Timer(
+      Duration(minutes: config.sessionIdleMinutes),
+      () {
+        if (_disposed || runtime.running) return;
+        unawaited(() async {
+          await _disposeLiveClient(runtime);
+          final StoredBuddyConfig? cfg = _store.getBuddyConfig(runtime.id);
+          if (cfg != null && !_disposed) {
+            onBuddyUpdated?.call(_decorate(cfg));
+          }
+        }());
+      },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Heartbeat & Watcher Schedulers
+  // -------------------------------------------------------------------------
+
+  void _scheduleHeartbeat(_BuddyRuntime runtime, StoredBuddyConfig config) {
+    runtime.heartbeatTimer?.cancel();
+    runtime.heartbeatTimer = null;
+    if (config.paused || config.heartbeatMinutes <= 0) {
+      runtime.nextHeartbeatAt = null;
+      return;
+    }
+    int delayMinutes = config.heartbeatMinutes;
+    if (runtime.consecutiveHeartbeatErrors > 0) {
+      final int shift = runtime.consecutiveHeartbeatErrors.clamp(0, 4);
+      final int backoffMinutes = config.heartbeatMinutes * (1 << shift);
+      delayMinutes = backoffMinutes.clamp(
+        config.heartbeatMinutes,
+        _kMaxHeartbeatBackoffHours * 60,
+      );
+    }
+    final Duration delay = Duration(minutes: delayMinutes);
+    runtime.nextHeartbeatAt = _now().toUtc().add(delay);
+    runtime.heartbeatTimer = Timer(delay, () => _onHeartbeatTick(runtime.id));
+  }
+
+  void _onHeartbeatTick(String buddyId) {
+    if (_disposed) return;
+    final _BuddyRuntime? runtime = _runtimes[buddyId];
+    final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
+    if (runtime == null || config == null) return;
+    if (config.paused || config.heartbeatMinutes <= 0) {
+      runtime.nextHeartbeatAt = null;
+      return;
+    }
+    // Always reschedule the next tick from now so downtime never causes bursts.
+    _scheduleHeartbeat(runtime, config);
+    if (runtime.running) return;
+    if (isWithinQuietHours(
+      _now().toLocal(),
+      config.quietHoursStart,
+      config.quietHoursEnd,
+    )) {
+      return;
+    }
+    runtime.pendingHeartbeat = true;
+    unawaited(_drainQueue(buddyId));
+  }
+
+  void _startWatcherPolling() {
+    _watcherTimer?.cancel();
+    _watcherTimer = Timer.periodic(
+      _watcherPollInterval,
+      (_) => unawaited(pollWatchersOnce()),
+    );
+  }
+
+  /// Runs one watcher polling pass across all non-paused Buddies.
+  /// Exposed so tests can drive watcher polling deterministically.
+  Future<void> pollWatchersOnce() async {
+    if (_disposed) return;
+    final DateTime nowUtc = _now().toUtc();
+    for (final _BuddyRuntime runtime in _runtimes.values.toList()) {
+      if (_disposed) return;
+      final StoredBuddyConfig? config = _store.getBuddyConfig(runtime.id);
+      if (config == null || config.paused) continue;
+
+      final int version = runtime.store.dataVersion();
+      if (version != runtime.lastObservedDataVersion) {
+        runtime.lastObservedDataVersion = version;
+        onBuddyMemosUpdated?.call(
+          runtime.id,
+          runtime.store.listActiveMemos(now: nowUtc),
+        );
+        onBuddyWatchersUpdated?.call(runtime.id, listWatchers(runtime.id));
+        onBuddyUpdated?.call(_decorate(config));
+      }
+
+      final List<BuddyWatcher> watchers = listWatchers(runtime.id);
+      int activeCount = 0;
+      for (final BuddyWatcher watcher in watchers) {
+        if (!watcher.enabled || !watcher.approved) continue;
+        activeCount++;
+        if (activeCount > kMaxActiveWatchersPerBuddy) break;
+        final DateTime? lastChecked = watcher.lastCheckedAt;
+        if (lastChecked != null &&
+            nowUtc.difference(lastChecked).inSeconds <
+                watcher.intervalSeconds) {
+          continue;
+        }
+        final String key = '${runtime.id}:${watcher.id}';
+        if (!_pollingWatchers.add(key)) continue;
+        try {
+          await _executeWatcher(runtime, config, watcher, force: false);
+        } finally {
+          _pollingWatchers.remove(key);
+        }
+      }
+    }
+  }
+
+  Future<bool> _executeWatcher(
+    _BuddyRuntime runtime,
+    StoredBuddyConfig config,
+    BuddyWatcher watcher, {
+    required bool force,
+  }) async {
+    final DateTime checkedAt = _now().toUtc();
+    final String effectiveCwd =
+        (watcher.cwd != null && watcher.cwd!.trim().isNotEmpty)
+        ? watcher.cwd!.trim()
+        : runtime.store.workspaceDir;
+    final Map<String, String> managedEnv = _store.daemonEnvironment();
+    WatcherRunOutput result;
+    bool runError = false;
+    try {
+      result = await _watcherExecutor(
+        script: watcher.script,
+        cwd: effectiveCwd,
+        timeout: Duration(seconds: watcher.timeoutSeconds),
+        environment: managedEnv.isEmpty ? null : managedEnv,
+      );
+      if (result.timedOut) runError = true;
+    } on Object catch (error) {
+      runError = true;
+      result = WatcherRunOutput(
+        exitCode: -1,
+        stdout: '',
+        stderr: error.toString(),
+        timedOut: false,
+      );
+    }
+
+    final int nextErrors = runError ? watcher.consecutiveErrors + 1 : 0;
+    final bool autoDisable = nextErrors >= kMaxWatcherConsecutiveErrors;
+    final bool matched =
+        !runError &&
+        evaluateWatcherMatch(
+          watcher: watcher,
+          exitCode: result.exitCode,
+          stdout: result.stdout,
+        );
+    final bool fire =
+        !runError &&
+        (force
+            ? matched
+            : shouldFireWatcher(
+                watcher: watcher,
+                matched: matched,
+                now: checkedAt,
+              ));
+
+    final String recordedOutput = result.stdout.isNotEmpty
+        ? result.stdout
+        : result.stderr;
+    runtime.store.updateWatcherRunResult(
+      id: watcher.id,
+      checkedAt: checkedAt,
+      exitCode: result.exitCode,
+      output: recordedOutput,
+      matched: matched,
+      triggered: fire,
+      disableAfterOneShot: fire && watcher.oneShot,
+      consecutiveErrors: nextErrors,
+      autoDisableOnErrors: autoDisable,
+    );
+    onBuddyWatchersUpdated?.call(runtime.id, listWatchers(runtime.id));
+    onBuddyUpdated?.call(_decorate(_requireConfig(runtime.id)));
+
+    if (fire) {
+      runtime.pendingWatchers.add(
+        FiredWatcherEvent(
+          watcherId: watcher.id,
+          watcherName: watcher.name,
+          exitCode: result.exitCode,
+          stdout: result.stdout,
+          firedAt: checkedAt,
+        ),
+      );
+      unawaited(_drainQueue(runtime.id));
+    }
+    return fire;
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers
+  // -------------------------------------------------------------------------
+
+  _BuddyRuntime _openRuntime(StoredBuddyConfig config) {
+    final String dbPath = _dbPathFor(config.id);
+    final BuddyStore store = BuddyStore(dbPath);
+    final _BuddyRuntime runtime = _BuddyRuntime(id: config.id, store: store);
+    runtime.lastObservedDataVersion = store.dataVersion();
+    _runtimes[config.id] = runtime;
+    return runtime;
+  }
+
+  String _dbPathFor(String buddyId) =>
+      p.join(_store.buddiesPath, buddyId, 'buddy.db');
+
+  StoredBuddyConfig _requireConfig(String buddyId) {
+    final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
+    if (config == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    return config;
+  }
+
+  _BuddyRuntime _requireRuntime(String buddyId) {
+    final _BuddyRuntime? runtime = _runtimes[buddyId];
+    if (runtime != null) return runtime;
+    final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
+    if (config == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    return _openRuntime(config);
+  }
+
+  ProviderSpec _requireProvider(String providerId) {
+    final ProviderSpec? spec = _providers.byId(providerId);
+    if (spec == null) {
+      throw DaemonError(kErrProviderUnavailable, 'Unknown provider: $providerId');
+    }
+    return spec;
+  }
+
+  Future<List<String>> _providerModels(String providerId) async {
+    final List<ProviderInfo> list = await _providers.list();
+    for (final ProviderInfo info in list) {
+      if (info.id == providerId) return info.models;
+    }
+    return const <String>[];
+  }
+
+  Buddy _decorate(StoredBuddyConfig config) {
+    final _BuddyRuntime? runtime = _runtimes[config.id];
+    int pendingApprovals = 0;
+    int activeWatchers = 0;
+    int memoCount = 0;
+    if (runtime != null) {
+      final Map<String, String> approvals = _store.listBuddyWatcherApprovals(
+        config.id,
+      );
+      for (final RawBuddyWatcher w in runtime.store.listWatchers()) {
+        if (!w.enabled) continue;
+        final bool approved =
+            config.autoApproveWatchers ||
+            approvals[w.id] == computeWatcherScriptHash(w.script, w.cwd);
+        if (approved) {
+          activeWatchers++;
+        } else {
+          pendingApprovals++;
+        }
+      }
+      memoCount = runtime.store.countActiveMemos(now: _now());
+    }
+    return Buddy(
+      id: config.id,
+      name: config.name,
+      persona: config.persona,
+      providerId: config.providerId,
+      model: config.model,
+      models: config.models,
+      thinkingLevel: config.thinkingLevel,
+      thinkingLevels: config.thinkingLevels,
+      heartbeatMinutes: config.heartbeatMinutes,
+      sessionIdleMinutes: config.sessionIdleMinutes,
+      maxContextTokens: config.maxContextTokens,
+      maxSessionTurns: config.maxSessionTurns,
+      quietHoursStart: config.quietHoursStart,
+      quietHoursEnd: config.quietHoursEnd,
+      autoApproveWatchers: config.autoApproveWatchers,
+      paused: config.paused,
+      status: runtime?.status ??
+          (config.paused ? BuddyStatus.paused : BuddyStatus.idle),
+      dbPath: _dbPathFor(config.id),
+      unreadCount: config.unreadCount,
+      pendingWatcherApprovals: pendingApprovals,
+      activeWatcherCount: activeWatchers,
+      memoCount: memoCount,
+      activeSessionStartedAt: runtime?.activeSessionStartedAt,
+      lastTurnAt: runtime?.lastTurnAt,
+      nextHeartbeatAt: runtime?.nextHeartbeatAt,
+      lastError: runtime?.lastError,
+      createdAt: config.createdAt,
+      updatedAt: config.updatedAt,
+    );
+  }
+
+  void _syncSnapshot(_BuddyRuntime runtime, StoredBuddyConfig config) {
+    runtime.store.syncConfigSnapshot(
+      name: config.name,
+      persona: config.persona,
+      providerId: config.providerId,
+      model: config.model,
+      heartbeatMinutes: config.heartbeatMinutes,
+      sessionIdleMinutes: config.sessionIdleMinutes,
+      maxContextTokens: config.maxContextTokens,
+      maxSessionTurns: config.maxSessionTurns,
+      quietHoursStart: config.quietHoursStart,
+      quietHoursEnd: config.quietHoursEnd,
+      paused: config.paused,
+      updatedAt: config.updatedAt,
+    );
+  }
+
+  void _persistAdvertisedOptions(
+    String buddyId,
+    List<AcpConfigOption> options,
+  ) {
+    final StoredBuddyConfig? existing = _store.getBuddyConfig(buddyId);
+    if (existing == null) return;
+    final AcpConfigOption? modelOpt = _findConfigOption(options, 'model');
+    final AcpConfigOption? thinkingOpt = _findConfigOption(
+      options,
+      'thought_level',
+    );
+    final List<String> models = modelOpt == null
+        ? existing.models
+        : <String>[
+            for (final AcpConfigOptionValue v in modelOpt.options) v.value,
+          ];
+    final List<String> thinkingLevels = thinkingOpt == null
+        ? existing.thinkingLevels
+        : <String>[
+            for (final AcpConfigOptionValue v in thinkingOpt.options) v.value,
+          ];
+    final String? effectiveModel =
+        existing.model ?? modelOpt?.currentValue;
+    final String? effectiveThinking =
+        existing.thinkingLevel ?? thinkingOpt?.currentValue;
+    final StoredBuddyConfig updated = _withAdvertisedOptions(
+      existing,
+      model: effectiveModel,
+      models: models,
+      thinkingLevel: effectiveThinking,
+      thinkingLevels: thinkingLevels,
+    );
+    _store.updateBuddyConfig(updated);
+  }
+
+  static StoredBuddyConfig _withAdvertisedOptions(
+    StoredBuddyConfig existing, {
+    String? model,
+    required List<String> models,
+    String? thinkingLevel,
+    required List<String> thinkingLevels,
+  }) => StoredBuddyConfig(
+    id: existing.id,
+    name: existing.name,
+    persona: existing.persona,
+    providerId: existing.providerId,
+    model: model ?? existing.model,
+    models: models,
+    thinkingLevel: thinkingLevel ?? existing.thinkingLevel,
+    thinkingLevels: thinkingLevels,
+    heartbeatMinutes: existing.heartbeatMinutes,
+    sessionIdleMinutes: existing.sessionIdleMinutes,
+    maxContextTokens: existing.maxContextTokens,
+    maxSessionTurns: existing.maxSessionTurns,
+    quietHoursStart: existing.quietHoursStart,
+    quietHoursEnd: existing.quietHoursEnd,
+    autoApproveWatchers: existing.autoApproveWatchers,
+    paused: existing.paused,
+    unreadCount: existing.unreadCount,
+    createdAt: existing.createdAt,
+    updatedAt: existing.updatedAt,
+  );
+
+  static AcpConfigOption? _findConfigOption(
+    List<AcpConfigOption> options,
+    String categoryOrId,
+  ) {
+    for (final AcpConfigOption option in options) {
+      if (option.category == categoryOrId || option.id == categoryOrId) {
+        return option;
+      }
+    }
+    return null;
+  }
+
+  static String _configFingerprint(StoredBuddyConfig config) =>
+      '${config.providerId}\u0000${config.model ?? ''}\u0000'
+      '${config.thinkingLevel ?? ''}\u0000${config.persona}';
+
+  static String _resolveBuddyFile(String workspaceDir, String rawPath) {
+    final String normalizedRoot = p.normalize(p.absolute(workspaceDir));
+    final String candidate = p.isAbsolute(rawPath)
+        ? p.normalize(rawPath)
+        : p.normalize(p.join(normalizedRoot, rawPath));
+    if (candidate != normalizedRoot &&
+        !p.isWithin(normalizedRoot, candidate)) {
+      throw DaemonError(_kErrInvalidParams, 'Path escapes Buddy workspace');
+    }
+    return candidate;
+  }
+
+  static String _validateName(String name) {
+    final String trimmed = name.trim();
+    if (trimmed.isEmpty || trimmed.length > kMaxBuddyNameLength) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'Buddy name must be 1–$kMaxBuddyNameLength characters',
+      );
+    }
+    return trimmed;
+  }
+
+  static String _validatePersona(String persona) {
+    final String trimmed = persona.trim();
+    if (trimmed.length > kMaxBuddyPersonaLength) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'Buddy persona must be at most $kMaxBuddyPersonaLength characters',
+      );
+    }
+    return trimmed;
+  }
+
+  static void _validateTimingAndLimits({
+    required int heartbeatMinutes,
+    required int sessionIdleMinutes,
+    required int maxContextTokens,
+    required int maxSessionTurns,
+    required String? quietHoursStart,
+    required String? quietHoursEnd,
+  }) {
+    if (heartbeatMinutes != 0 && heartbeatMinutes < kMinBuddyHeartbeatMinutes) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'heartbeatMinutes must be 0 or at least $kMinBuddyHeartbeatMinutes',
+      );
+    }
+    if (sessionIdleMinutes < 1) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'sessionIdleMinutes must be at least 1',
+      );
+    }
+    if (maxContextTokens < 0) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'maxContextTokens must be non-negative',
+      );
+    }
+    if (maxSessionTurns < 0) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'maxSessionTurns must be non-negative',
+      );
+    }
+    final String? start = _normalizeNullable(quietHoursStart);
+    final String? end = _normalizeNullable(quietHoursEnd);
+    if ((start == null) != (end == null)) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'quietHoursStart and quietHoursEnd must both be set or both omitted',
+      );
+    }
+    if (start != null && !isValidBuddyQuietTime(start)) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'quietHoursStart must use 24h HH:MM format',
+      );
+    }
+    if (end != null && !isValidBuddyQuietTime(end)) {
+      throw DaemonError(
+        _kErrInvalidParams,
+        'quietHoursEnd must use 24h HH:MM format',
+      );
+    }
+  }
+
+  static String? _normalizeNullable(String? value) {
+    if (value == null) return null;
+    final String trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+}

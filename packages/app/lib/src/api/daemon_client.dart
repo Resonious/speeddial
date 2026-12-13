@@ -386,6 +386,101 @@ abstract class DaemonClient {
   Future<void> deleteNote(String noteId);
 
   // ---------------------------------------------------------------------
+  // Buddies
+  // ---------------------------------------------------------------------
+
+  Future<List<Buddy>> listBuddies();
+
+  Future<Buddy> createBuddy({
+    required String name,
+    required String providerId,
+    String persona = '',
+    String? model,
+    String? thinkingLevel,
+    int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
+    int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
+    int maxContextTokens = kDefaultBuddyMaxContextTokens,
+    int maxSessionTurns = kDefaultBuddyMaxSessionTurns,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool autoApproveWatchers = false,
+  });
+
+  Future<Buddy> updateBuddy(
+    String buddyId, {
+    String? name,
+    String? persona,
+    String? providerId,
+    bool clearModel = false,
+    String? model,
+    bool clearThinkingLevel = false,
+    String? thinkingLevel,
+    int? heartbeatMinutes,
+    int? sessionIdleMinutes,
+    int? maxContextTokens,
+    int? maxSessionTurns,
+    bool clearQuietHours = false,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool? autoApproveWatchers,
+    bool? paused,
+  });
+
+  Future<void> deleteBuddy(String buddyId);
+
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  });
+
+  Future<int> sendBuddyMessage(
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  });
+
+  Future<void> cancelBuddy(String buddyId);
+
+  Future<Buddy> markBuddyRead(String buddyId);
+
+  Future<void> nudgeBuddy(String buddyId);
+
+  Future<Buddy> probeBuddyModels(String buddyId);
+
+  Future<List<BuddyTurn>> listBuddyTurns(String buddyId, {int limit = 50});
+
+  Future<List<BuddyMemo>> listBuddyMemos(String buddyId);
+
+  Future<BuddyMemo> upsertBuddyMemo(
+    String buddyId, {
+    int? id,
+    String? key,
+    required String content,
+    DateTime? expiresAt,
+  });
+
+  Future<void> deleteBuddyMemo(String buddyId, int memoId);
+
+  Future<List<BuddyWatcher>> listBuddyWatchers(String buddyId);
+
+  Future<BuddyWatcher> approveBuddyWatcher(String buddyId, String watcherId);
+
+  Future<BuddyWatcher> setBuddyWatcherEnabled(
+    String buddyId,
+    String watcherId,
+    bool enabled,
+  );
+
+  Future<void> deleteBuddyWatcher(String buddyId, String watcherId);
+
+  Future<({BuddyWatcher watcher, bool matched})> runBuddyWatcherNow(
+    String buddyId,
+    String watcherId,
+  );
+
+  // ---------------------------------------------------------------------
   // Live streams
   // ---------------------------------------------------------------------
 
@@ -420,6 +515,24 @@ abstract class DaemonClient {
 
   /// Emits whenever the daemon announces `daemon.settingsUpdated`.
   Stream<DaemonSettings> get daemonSettingsUpdates;
+
+  /// `buddy.created` and `buddy.updated` notifications.
+  Stream<Buddy> get buddyUpdates;
+
+  /// Ids of removed Buddies (`buddy.removed`).
+  Stream<String> get buddyRemovals;
+
+  /// Live events for one Buddy (`buddy.event`).
+  Stream<({int seq, bool visible, SessionEvent event})> buddyEvents(
+    String buddyId,
+  );
+
+  /// `buddy.memosUpdated` notifications.
+  Stream<({String buddyId, List<BuddyMemo> memos})> get buddyMemosUpdates;
+
+  /// `buddy.watchersUpdated` notifications.
+  Stream<({String buddyId, List<BuddyWatcher> watchers})>
+  get buddyWatchersUpdates;
 
   /// Emits after every successful reconnect, once the client is authenticated
   /// again. Store-side consumers (e.g. ChatStore) refetch persisted history

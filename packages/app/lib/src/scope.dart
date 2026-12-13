@@ -10,6 +10,7 @@ import 'api/fake_daemon.dart';
 import 'api/local_history.dart';
 import 'api/ws_daemon_client.dart';
 import 'local_daemon/local_daemon.dart';
+import 'state/buddies_store.dart';
 import 'state/chat_store.dart';
 import 'state/daemon_config_store.dart';
 import 'state/drafts_store.dart';
@@ -330,6 +331,7 @@ class SelectionStore extends ChangeNotifier {
   String? _selectedDaemonId;
   String? _selectedProjectId;
   String? _selectedSessionId;
+  String? _selectedBuddyId;
 
   String? get selectedDaemonId => _selectedDaemonId;
   set selectedDaemonId(String? value) {
@@ -352,6 +354,13 @@ class SelectionStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  String? get selectedBuddyId => _selectedBuddyId;
+  set selectedBuddyId(String? value) {
+    if (value == _selectedBuddyId) return;
+    _selectedBuddyId = value;
+    notifyListeners();
+  }
+
   /// Switches to a session in one notification. Daemon-scoped session ids can
   /// overlap, so listeners must never see a new daemon with the old id.
   void selectSession({
@@ -361,18 +370,22 @@ class SelectionStore extends ChangeNotifier {
   }) {
     if (_selectedDaemonId == daemonId &&
         _selectedProjectId == projectId &&
-        _selectedSessionId == sessionId) {
+        _selectedSessionId == sessionId &&
+        _selectedBuddyId == null) {
       return;
     }
     _selectedDaemonId = daemonId;
     _selectedProjectId = projectId;
     _selectedSessionId = sessionId;
+    _selectedBuddyId = null;
     notifyListeners();
   }
 
-  /// Selects a daemon without retaining a project/session from another one.
-  void selectDaemon(String? daemonId) {
+  /// Switches to a Buddy in one notification, clearing any selected project
+  /// or session so center and right panes render the Buddy view.
+  void selectBuddy({required String daemonId, required String buddyId}) {
     if (_selectedDaemonId == daemonId &&
+        _selectedBuddyId == buddyId &&
         _selectedProjectId == null &&
         _selectedSessionId == null) {
       return;
@@ -380,6 +393,22 @@ class SelectionStore extends ChangeNotifier {
     _selectedDaemonId = daemonId;
     _selectedProjectId = null;
     _selectedSessionId = null;
+    _selectedBuddyId = buddyId;
+    notifyListeners();
+  }
+
+  /// Selects a daemon without retaining a project/session/buddy from another one.
+  void selectDaemon(String? daemonId) {
+    if (_selectedDaemonId == daemonId &&
+        _selectedProjectId == null &&
+        _selectedSessionId == null &&
+        _selectedBuddyId == null) {
+      return;
+    }
+    _selectedDaemonId = daemonId;
+    _selectedProjectId = null;
+    _selectedSessionId = null;
+    _selectedBuddyId = null;
     notifyListeners();
   }
 }
@@ -414,6 +443,7 @@ class AppData {
        embeddedDaemon = embeddedDaemon ?? EmbeddedDaemonStore(),
        _fallbackClientFor = clientFor {
     projects = ProjectsStore(clientFor: this.clientFor);
+    buddies = BuddiesStore(clientFor: this.clientFor);
     sessions = SessionsStore(
       clientFor: this.clientFor,
       selection: this.selection,
@@ -451,6 +481,7 @@ class AppData {
   final EmbeddedDaemonStore embeddedDaemon;
 
   late final ProjectsStore projects;
+  late final BuddiesStore buddies;
   late final SessionsStore sessions;
   late final ChatStore chat;
   late final GitStore git;
@@ -804,6 +835,7 @@ class AppData {
     connections.dispose();
     selection.dispose();
     projects.dispose();
+    buddies.dispose();
     sessions.dispose();
     chat.dispose();
     git.dispose();
@@ -863,6 +895,7 @@ AppData buildDemoAppData() {
   // tile (selection-change notifications alone do not load listings).
   unawaited(data.projects.refresh('demo'));
   unawaited(data.sessions.refresh('demo'));
+  unawaited(data.buddies.refresh('demo'));
   // Open straight into a live session: select the seeded project + session,
   // refresh git, and stream a scripted turn so the demo dashboard has real
   // content (history backfill covers a turn that started before the watch).

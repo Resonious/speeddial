@@ -8,6 +8,7 @@ import 'dart:math';
 
 import 'package:args/command_runner.dart';
 import 'package:path/path.dart' as p;
+import 'package:speeddial_daemon/src/buddy/buddy_engine.dart';
 import 'package:speeddial_daemon/src/client.dart';
 import 'package:speeddial_daemon/src/daemon_config.dart';
 import 'package:speeddial_daemon/src/engine/session_engine.dart';
@@ -155,10 +156,11 @@ class ServeCommand extends Command<int> {
 
     final cwd = Directory.current.path;
     late final SessionEngine engine;
+    late final BuddyEngine buddies;
     late Future<void> Function() restart;
     final updater = DaemonAutoUpdate(
       git: (args) => runUpdateGit(cwd, args),
-      isIdle: () => !engine.hasActiveSessions,
+      isIdle: () => !engine.hasActiveSessions && !buddies.isBusy,
       restart: () => restart(),
       log: stderr.writeln,
       isSpeedDial: isSpeedDialRepository,
@@ -184,6 +186,19 @@ class ServeCommand extends Command<int> {
       autoArchiveKeep: config.autoArchiveKeep,
       autoSleepAfter: Duration(minutes: effectiveAutoSleepMinutes),
     );
+    buddies = BuddyEngine(
+      store: store,
+      providers: providers,
+      onProactiveReply: notifier == null
+          ? null
+          : (buddy, text) {
+              unawaited(
+                notifier.publishBuddy(buddy, text).catchError((Object err) {
+                  stderr.writeln('Buddy ntfy notification failed: $err');
+                }),
+              );
+            },
+    );
     final pr = PrService();
 
     final nonLoopback = !_isLoopbackHost(host);
@@ -206,18 +221,21 @@ class ServeCommand extends Command<int> {
     final SpeedDialServer server;
     try {
       await engine.restore();
+      await buddies.restore();
       server = await SpeedDialServer.bind(
         host: host,
         port: port,
         engine: engine,
         store: store,
         providers: providers,
+        buddies: buddies,
         authToken: authToken,
         git: git,
         pr: pr,
       );
     } on Object {
       // Do not leak the engine/store when binding fails.
+      await buddies.dispose();
       await engine.dispose();
       store.dispose();
       rethrow;
@@ -241,6 +259,7 @@ class ServeCommand extends Command<int> {
       stopping = true;
       updater.stop();
       await server.close();
+      await buddies.dispose();
       await engine.dispose();
       store.dispose();
       _deleteDiscoveryFile();
@@ -249,20 +268,21 @@ class ServeCommand extends Command<int> {
     }
 
     restart = () async {
-      if (stopping || !engine.prepareForRestart()) return;
+      if (stopping || buddies.isBusy || !engine.prepareForRestart()) return;
       restarting = true;
       await shutdown();
     };
-    var wasActive = engine.hasActiveSessions;
+    var wasActive = engine.hasActiveSessions || buddies.isBusy;
     void sessionActivityChanged() {
-      if (engine.hasActiveSessions) wasActive = true;
+      if (engine.hasActiveSessions || buddies.isBusy) wasActive = true;
       // Wait until the engine clears its turn future after terminal events.
       Timer.run(() {
-        final active = engine.hasActiveSessions;
+        final active = engine.hasActiveSessions || buddies.isBusy;
         if (wasActive && !active) unawaited(updater.check());
         wasActive = active;
       });
     }
+    buddies.onIdleChanged = sessionActivityChanged;
 
     final changes = engine.sessionChanges.listen(
       (_) => sessionActivityChanged(),

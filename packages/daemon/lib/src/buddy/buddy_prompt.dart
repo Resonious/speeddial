@@ -1,0 +1,227 @@
+/// Concise prompt builders and quiet-hours utilities for Buddy sessions.
+library;
+
+import 'dart:convert';
+
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+import 'buddy_store.dart';
+
+/// Describes a watcher firing batched into a Buddy activation turn.
+class FiredWatcherEvent {
+  const FiredWatcherEvent({
+    required this.watcherId,
+    required this.watcherName,
+    required this.exitCode,
+    required this.stdout,
+    required this.firedAt,
+  });
+
+  final String watcherId;
+  final String watcherName;
+  final int exitCode;
+  final String stdout;
+  final DateTime firedAt;
+}
+
+/// Builds the brief Buddy system prompt containing identity, SQLite schema
+/// contract, reply rules, and the current active memo pad.
+///
+/// Delivered natively at session boot on harnesses that support system-prompt
+/// appends (Claude, Codex, Ante), or prepended to the first prompt of a fresh
+/// underlying session on other harnesses.
+String buildBuddySystemPrompt({
+  required Buddy buddy,
+  required List<BuddyMemo> memos,
+  required DateTime now,
+}) {
+  final StringBuffer out = StringBuffer()
+    ..writeln(
+      'You are "${buddy.name}", a proactive persistent companion in SpeedDial.',
+    );
+  if (buddy.persona.trim().isNotEmpty) {
+    out
+      ..writeln()
+      ..writeln(buddy.persona.trim());
+  }
+
+  final ({String rendered, int count, int bytes, bool truncated}) memoBlock =
+      _renderMemos(memos);
+  final String kbUsed = (memoBlock.bytes / 1024).toStringAsFixed(1);
+  final String kbMax = (kMaxBuddyMemosBytes / 1024).toStringAsFixed(1);
+
+  out
+    ..writeln()
+    ..writeln('State DB (SQLite WAL): ${buddy.dbPath}')
+    ..writeln(
+      'Query/modify it directly (e.g. `sqlite3 -cmd ".timeout 5000" "${buddy.dbPath}" "..."`).',
+    )
+    ..writeln('Tables:')
+    ..writeln(
+      '- messages(id, role, content, source, watcher_id, turn_id, created_at) + messages_fts: '
+      'full chat history. Query when you need older context. You may also INSERT INTO messages(role, content) VALUES (\'buddy\', \'...\') to send a message directly.',
+    )
+    ..writeln(
+      '- memos(id, key, content, expires_at, created_at, updated_at): '
+      'always shown below on fresh sessions. Keep clean, concise, and up to date; prune stale memos and set expires_at on temporary ones.',
+    )
+    ..writeln(
+      '- watchers(id, name, script, cwd, interval_seconds, timeout_seconds, match_kind, match_value, one_shot, edge_triggered, cooldown_seconds, enabled, last_output): '
+      'shell scripts polled by the daemon to wake you when matched (match_kind: exit_zero|exit_code|non_empty|stdout_equals|stdout_contains|stdout_regex|on_change; default one_shot=1, edge_triggered=1).',
+    )
+    ..writeln(
+      '- You may CREATE additional tables in this DB for structured notes/state.',
+    )
+    ..writeln(
+      'On heartbeat or watcher activations, if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
+    )
+    ..writeln()
+    ..writeln(
+      'Memos (${memoBlock.count}/$kMaxBuddyMemos, $kbUsed/$kbMax KB)${memoBlock.truncated ? ' [truncated — prune memos]' : ''}:',
+    );
+  if (memoBlock.count == 0) {
+    out.writeln('(none)');
+  } else {
+    out.write(memoBlock.rendered);
+  }
+  return out.toString().trimRight();
+}
+
+({String rendered, int count, int bytes, bool truncated}) _renderMemos(
+  List<BuddyMemo> memos,
+) {
+  final StringBuffer buf = StringBuffer();
+  int count = 0;
+  int bytes = 0;
+  bool truncated = false;
+  for (final BuddyMemo memo in memos) {
+    if (count >= kMaxBuddyMemos) {
+      truncated = true;
+      break;
+    }
+    final String keyTag = memo.key != null && memo.key!.isNotEmpty
+        ? ' | ${memo.key}'
+        : '';
+    final String expTag = memo.expiresAt != null
+        ? ', expires ${_shortIso(memo.expiresAt!)}'
+        : '';
+    final String line =
+        '- [#${memo.id}$keyTag] ${memo.content} '
+        '(updated ${_shortIso(memo.updatedAt)}$expTag)\n';
+    final int lineBytes = utf8.encode(line).length;
+    if (bytes + lineBytes > kMaxBuddyMemosBytes) {
+      truncated = true;
+      break;
+    }
+    buf.write(line);
+    bytes += lineBytes;
+    count++;
+  }
+  return (
+    rendered: buf.toString(),
+    count: count,
+    bytes: bytes,
+    truncated: truncated,
+  );
+}
+
+/// Builds the compact fresh-session context block included only on the first
+/// prompt of a newly rotated underlying session: the latest visible Buddy
+/// message plus any unseen user messages accumulated before the incoming turn.
+String buildFreshSessionContextPrefix({
+  required BuddyMessageRecord? lastBuddyMessage,
+  required List<BuddyMessageRecord> priorUnseenUserMessages,
+  required DateTime now,
+}) {
+  final StringBuffer out = StringBuffer()
+    ..writeln('[Session Context · UTC ${_shortIso(now)}]');
+  if (lastBuddyMessage != null) {
+    out
+      ..writeln(
+        'Latest message from you (#${lastBuddyMessage.id}, ${_shortIso(lastBuddyMessage.createdAt)}):',
+      )
+      ..writeln(lastBuddyMessage.content.trim())
+      ..writeln(
+        '(If you need earlier messages, query `SELECT id, role, content, created_at FROM messages WHERE id < ${lastBuddyMessage.id} ORDER BY id DESC LIMIT 10`.)',
+      );
+  } else {
+    out.writeln('(No prior messages yet.)');
+  }
+  if (priorUnseenUserMessages.isNotEmpty) {
+    out.writeln();
+    out.writeln('Earlier unseen user messages since your last reply:');
+    for (final BuddyMessageRecord msg in priorUnseenUserMessages) {
+      out.writeln(
+        '- [#${msg.id}, ${_shortIso(msg.createdAt)}] ${msg.content.trim()}',
+      );
+    }
+  }
+  out.writeln('---');
+  return out.toString();
+}
+
+/// Builds the prompt text for a heartbeat activation.
+String buildHeartbeatPrompt({required DateTime now, DateTime? lastVisibleAt}) {
+  final String since = lastVisibleAt == null
+      ? 'no prior messages'
+      : '${_formatDuration(now.difference(lastVisibleAt))} since last message';
+  return '[Heartbeat · UTC ${_shortIso(now)} · $since] '
+      'Check memos, watchers, or context if helpful. Speak only if something '
+      'genuinely warrants the user\'s attention; otherwise reply $kBuddyNoReplySentinel.';
+}
+
+/// Builds the prompt text for one or more batched watcher firings.
+String buildWatcherPrompt({
+  required List<FiredWatcherEvent> fired,
+  required DateTime now,
+}) {
+  final StringBuffer out = StringBuffer()
+    ..writeln('[Watcher Trigger · UTC ${_shortIso(now)}]');
+  for (final FiredWatcherEvent event in fired) {
+    out
+      ..writeln(
+        'Watcher "${event.watcherName}" (id=${event.watcherId}, exit=${event.exitCode}):',
+      )
+      ..writeln(event.stdout.trim().isEmpty ? '(empty output)' : event.stdout);
+  }
+  out.write(
+    'Act on the trigger above. Notify the user if relevant, or reply $kBuddyNoReplySentinel if no message is needed.',
+  );
+  return out.toString();
+}
+
+/// Returns true when [localNow] falls inside `[start, end)`, supporting
+/// overnight spans such as `23:00` → `08:00`.
+bool isWithinQuietHours(DateTime localNow, String? start, String? end) {
+  if (start == null || end == null) return false;
+  if (!isValidBuddyQuietTime(start) || !isValidBuddyQuietTime(end)) {
+    return false;
+  }
+  final int nowMin = localNow.hour * 60 + localNow.minute;
+  final int startMin = _parseMinutes(start);
+  final int endMin = _parseMinutes(end);
+  if (startMin == endMin) return false;
+  if (startMin < endMin) {
+    return nowMin >= startMin && nowMin < endMin;
+  }
+  // Overnight window (e.g. 23:00 .. 08:00)
+  return nowMin >= startMin || nowMin < endMin;
+}
+
+int _parseMinutes(String hhmm) {
+  final List<String> parts = hhmm.split(':');
+  return int.parse(parts[0]) * 60 + int.parse(parts[1]);
+}
+
+String _shortIso(DateTime dt) {
+  final DateTime u = dt.toUtc();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${u.year}-${two(u.month)}-${two(u.day)}T${two(u.hour)}:${two(u.minute)}:${two(u.second)}Z';
+}
+
+String _formatDuration(Duration d) {
+  if (d.isNegative) return '0m';
+  if (d.inDays >= 1) return '${d.inDays}d ${d.inHours % 24}h';
+  if (d.inHours >= 1) return '${d.inHours}h ${d.inMinutes % 60}m';
+  return '${d.inMinutes}m';
+}

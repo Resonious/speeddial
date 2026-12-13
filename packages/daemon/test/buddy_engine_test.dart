@@ -1,0 +1,659 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:speeddial_daemon/src/acp/acp_client.dart';
+import 'package:speeddial_daemon/src/acp/acp_types.dart';
+import 'package:speeddial_daemon/src/agents/agent_client.dart';
+import 'package:speeddial_daemon/src/buddy/buddy_engine.dart';
+import 'package:speeddial_daemon/src/buddy/buddy_prompt.dart';
+import 'package:speeddial_daemon/src/buddy/watcher_runner.dart';
+import 'package:speeddial_daemon/src/engine/session_engine.dart';
+import 'package:speeddial_daemon/src/providers/provider_registry.dart';
+import 'package:speeddial_daemon/src/server/ws_server.dart';
+import 'package:speeddial_daemon/src/store/daemon_store.dart';
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+import 'package:sqlite3/sqlite3.dart';
+import 'package:test/test.dart';
+
+class _ScriptedTurn {
+  _ScriptedTurn({
+    required this.reply,
+    this.usage,
+    this.onPrompt,
+  });
+
+  final String reply;
+  final AcpUsageUpdate? usage;
+  final void Function(String promptText)? onPrompt;
+}
+
+class _FakeBuddyAgentClient implements AgentClient {
+  _FakeBuddyAgentClient({
+    required this.scriptedTurns,
+    required this.recordedPrompts,
+    this.systemPromptAppend,
+  });
+
+  final List<_ScriptedTurn> scriptedTurns;
+  final List<String> recordedPrompts;
+  final String? systemPromptAppend;
+  final List<AcpConfigOption> configOptions = const <AcpConfigOption>[];
+
+  final Map<String, StreamController<AcpSessionUpdate>> _streams =
+      <String, StreamController<AcpSessionUpdate>>{};
+  int _sessionCounter = 0;
+  bool _closed = false;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  Future<InitializeResult> get initialized async => const InitializeResult(
+    protocolVersion: 1,
+    agentCapabilities: <String, Object?>{},
+    authMethods: <String>[],
+  );
+
+  @override
+  Stream<String> get stderrLines => const Stream<String>.empty();
+
+  @override
+  Future<void> authenticate(String methodId) async {}
+
+  @override
+  Future<({String sessionId, List<AcpConfigOption> configOptions})> newSession({
+    required String cwd,
+    List<Map<String, Object?>> mcpServers = const <Map<String, Object?>>[],
+    String? model,
+    String? provider,
+    SessionSandboxMode? sandboxMode,
+    bool yolo = false,
+    bool shortPrompt = false,
+  }) async {
+    final String sid = 'fake-session-${++_sessionCounter}';
+    _streams[sid] = StreamController<AcpSessionUpdate>.broadcast();
+    return (sessionId: sid, configOptions: configOptions);
+  }
+
+  @override
+  Future<List<AcpConfigOption>> loadSession({
+    required String sessionId,
+    required String cwd,
+    SessionSandboxMode? sandboxMode,
+    List<Map<String, Object?>> mcpServers = const <Map<String, Object?>>[],
+    bool yolo = false,
+    bool shortPrompt = false,
+  }) async => configOptions;
+
+  @override
+  Future<List<AcpConfigOption>> setConfigOption(
+    String sessionId,
+    String configId,
+    String value,
+  ) async => configOptions;
+
+  @override
+  Stream<AcpSessionUpdate> sessionUpdates(String sessionId) =>
+      _streams[sessionId]!.stream;
+
+  @override
+  Future<PromptResult> prompt(
+    String sessionId,
+    List<Map<String, Object?>> promptBlocks,
+  ) async {
+    final String text = promptBlocks
+        .where((Map<String, Object?> b) => b['type'] == 'text')
+        .map((Map<String, Object?> b) => b['text'] as String? ?? '')
+        .join('\n');
+    recordedPrompts.add(text);
+    final _ScriptedTurn turn = scriptedTurns.isNotEmpty
+        ? scriptedTurns.removeAt(0)
+        : _ScriptedTurn(reply: 'ok');
+    turn.onPrompt?.call(text);
+    final StreamController<AcpSessionUpdate> stream = _streams[sessionId]!;
+    if (turn.reply.isNotEmpty) {
+      // Emit in two chunks to exercise streaming & NO_REPLY prefix buffering.
+      final int split = turn.reply.length ~/ 2;
+      if (split > 0) {
+        stream.add(AcpAgentMessageChunk(text: turn.reply.substring(0, split)));
+      }
+      stream.add(AcpAgentMessageChunk(text: turn.reply.substring(split)));
+    }
+    if (turn.usage != null) {
+      stream.add(turn.usage!);
+    }
+    await Future<void>.delayed(Duration.zero);
+    return const PromptResult(stopReason: 'end_turn');
+  }
+
+  @override
+  Future<void> cancel(String sessionId) async {}
+
+  @override
+  bool get supportsSteering => false;
+
+  @override
+  Future<void> steer(
+    String sessionId,
+    List<Map<String, Object?>> promptBlocks,
+  ) async {
+    throw UnsupportedError('no steering');
+  }
+
+  @override
+  Future<void> dispose() async {
+    _closed = true;
+    for (final StreamController<AcpSessionUpdate> c in _streams.values) {
+      await c.close();
+    }
+    _streams.clear();
+  }
+}
+
+Future<void> _waitUntil(
+  bool Function() predicate, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final DateTime deadline = DateTime.now().add(timeout);
+  while (!predicate()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out waiting for condition');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+  }
+}
+
+void main() {
+  group('BuddyEngine', () {
+    late DaemonStore store;
+    late ProviderRegistry providers;
+    late DateTime clock;
+    late List<_ScriptedTurn> turns;
+    late List<String> prompts;
+    late List<String?> spawnedSystemPrompts;
+    late int spawnCount;
+    late BuddyEngine engine;
+
+    setUp(() {
+      clock = DateTime.utc(2026, 12, 13, 10, 0);
+      turns = <_ScriptedTurn>[];
+      prompts = <String>[];
+      spawnedSystemPrompts = <String?>[];
+      spawnCount = 0;
+      store = DaemonStore(':memory:');
+      providers = ProviderRegistry(
+        modelsProbe: (_) async => const <String>[],
+        catalogProbe: (_) async => const <String>[],
+      );
+      engine = BuddyEngine(
+        store: store,
+        providers: providers,
+        now: () => clock,
+        watcherPollInterval: const Duration(hours: 1),
+        agentSpawner: ({
+          required ProviderSpec spec,
+          required String cwd,
+          required Map<String, String>? environment,
+          required String? systemPromptAppend,
+          required AgentPermissionHandler requestPermission,
+          required AgentQuestionHandler requestQuestions,
+          required AcpReadTextFileHandler readTextFile,
+          required AcpWriteTextFileHandler writeTextFile,
+        }) {
+          spawnCount++;
+          spawnedSystemPrompts.add(systemPromptAppend);
+          return _FakeBuddyAgentClient(
+            scriptedTurns: turns,
+            recordedPrompts: prompts,
+            systemPromptAppend: systemPromptAppend,
+          );
+        },
+      );
+    });
+
+    tearDown(() async {
+      await engine.dispose();
+      store.dispose();
+    });
+
+    test('supports multiple isolated buddies and validates heartbeat minimum', () async {
+      await expectLater(
+        engine.createBuddy(
+          name: 'Bad Heartbeat',
+          providerId: 'omp',
+          heartbeatMinutes: 30,
+        ),
+        throwsA(isA<DaemonError>()),
+      );
+
+      final Buddy b1 = await engine.createBuddy(
+        name: 'Ops',
+        providerId: 'omp',
+        persona: 'Watch production.',
+        heartbeatMinutes: 60,
+      );
+      final Buddy b2 = await engine.createBuddy(
+        name: 'Research',
+        providerId: 'claude',
+        heartbeatMinutes: 0,
+      );
+
+      expect(b1.id, isNot(equals(b2.id)));
+      expect(b1.dbPath, isNot(equals(b2.dbPath)));
+      expect(File(b1.dbPath).existsSync(), isTrue);
+      expect(File(b2.dbPath).existsSync(), isTrue);
+      expect(engine.listBuddies(), hasLength(2));
+
+      await engine.deleteBuddy(b1.id);
+      expect(engine.listBuddies(), hasLength(1));
+      expect(File(b1.dbPath).existsSync(), isFalse);
+    });
+
+    test('uses native system prompt for Claude and first-turn preamble for OMP', () async {
+      final Buddy claudeBuddy = await engine.createBuddy(
+        name: 'Claude Buddy',
+        providerId: 'claude',
+        persona: 'Be concise.',
+      );
+      engine.upsertMemo(claudeBuddy.id, key: 'tz', content: 'User is in JST');
+
+      turns.add(_ScriptedTurn(reply: 'Hello from Claude!'));
+      await engine.sendMessage(claudeBuddy.id, text: 'Hi');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+
+      expect(
+        spawnedSystemPrompts.first,
+        contains('You are running inside SpeedDial.'),
+      );
+      expect(spawnedSystemPrompts.first, contains('Be concise.'));
+      expect(spawnedSystemPrompts.first, contains('User is in JST'));
+      // Native system prompt provider should NOT repeat full schema in user prompt.
+      expect(prompts.first, isNot(contains('State DB (SQLite WAL):')));
+
+      final Buddy ompBuddy = await engine.createBuddy(
+        name: 'OMP Buddy',
+        providerId: 'omp',
+        persona: 'Be thorough.',
+      );
+      engine.upsertMemo(ompBuddy.id, key: 'goal', content: 'Ship Buddy');
+      turns.addAll(<_ScriptedTurn>[
+        _ScriptedTurn(reply: 'First OMP reply'),
+        _ScriptedTurn(reply: 'Second OMP reply'),
+      ]);
+
+      await engine.sendMessage(ompBuddy.id, text: 'First');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+      expect(spawnedSystemPrompts[1], isNull);
+      expect(prompts[1], contains('State DB (SQLite WAL):'));
+      expect(prompts[1], contains('Ship Buddy'));
+
+      // Second turn within 30 minutes reuses warm session with no preamble repeat.
+      clock = clock.add(const Duration(minutes: 10));
+      await engine.sendMessage(ompBuddy.id, text: 'Second');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 3);
+      expect(spawnCount, equals(2));
+      expect(prompts[2], equals('Second'));
+    });
+
+    test('rotates after 30 min idle and includes only latest Buddy message + unseen user messages', () async {
+      final Buddy buddy = await engine.createBuddy(
+        name: 'Memory Buddy',
+        providerId: 'omp',
+        sessionIdleMinutes: 30,
+      );
+
+      turns.addAll(<_ScriptedTurn>[
+        _ScriptedTurn(reply: 'Reply #1'),
+        _ScriptedTurn(reply: 'Reply #2'),
+        _ScriptedTurn(reply: 'Reply #3 after rotation'),
+      ]);
+
+      await engine.sendMessage(buddy.id, text: 'Msg 1');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+
+      clock = clock.add(const Duration(minutes: 5));
+      await engine.sendMessage(buddy.id, text: 'Msg 2');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+      expect(spawnCount, equals(1));
+
+      // Advance past 30 min idle threshold -> rotates to fresh session!
+      clock = clock.add(const Duration(minutes: 31));
+      await engine.sendMessage(buddy.id, text: 'Msg 3');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 3);
+
+      expect(spawnCount, equals(2));
+      // Fresh session sees Reply #2 (latest Buddy message) + Msg 3, NOT Reply #1 or Msg 1.
+      expect(prompts[2], contains('Reply #2'));
+      expect(prompts[2], contains('Msg 3'));
+      expect(prompts[2], isNot(contains('Reply #1')));
+      expect(prompts[2], isNot(contains('Msg 1')));
+    });
+
+    test('rotates when maxContextTokens or maxSessionTurns cap is reached', () async {
+      final Buddy buddy = await engine.createBuddy(
+        name: 'Capped Buddy',
+        providerId: 'omp',
+        maxContextTokens: 5000,
+        maxSessionTurns: 20,
+      );
+
+      turns.addAll(<_ScriptedTurn>[
+        _ScriptedTurn(
+          reply: 'Big context reply',
+          usage: const AcpUsageUpdate(size: 100000, used: 6000),
+        ),
+        _ScriptedTurn(reply: 'Fresh session reply'),
+      ]);
+
+      await engine.sendMessage(buddy.id, text: 'One');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+      expect(spawnCount, equals(1));
+
+      // Even 1 minute later, token cap forces rotation.
+      clock = clock.add(const Duration(minutes: 1));
+      await engine.sendMessage(buddy.id, text: 'Two');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+      expect(spawnCount, equals(2));
+    });
+
+    test('suppresses NO_REPLY heartbeats from visible history while logging turn & supporting direct SQLite inserts', () async {
+      final List<String> proactivePushes = <String>[];
+      final List<List<BuddyMemo>> memoBroadcasts = <List<BuddyMemo>>[];
+      engine.onProactiveReply = (Buddy b, String text) {
+        proactivePushes.add('${b.name}: $text');
+      };
+      engine.onBuddyMemosUpdated = (String id, List<BuddyMemo> memos) {
+        memoBroadcasts.add(memos);
+      };
+
+      final Buddy buddy = await engine.createBuddy(
+        name: 'Silent Buddy',
+        providerId: 'omp',
+      );
+
+      // 1) Normal user exchange first.
+      turns.add(_ScriptedTurn(reply: 'All systems nominal.'));
+      await engine.sendMessage(buddy.id, text: 'Status?');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+
+      // 2) Silent heartbeat that writes a memo via external SQLite connection and replies NO_REPLY.
+      turns.add(
+        _ScriptedTurn(
+          reply: 'NO_REPLY',
+          onPrompt: (_) {
+            final Database ext = sqlite3.open(buddy.dbPath);
+            try {
+              ext.execute(
+                "INSERT INTO memos (key, content) VALUES ('check', 'Verified disk space')",
+              );
+            } finally {
+              ext.close();
+            }
+          },
+        ),
+      );
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+
+      expect(proactivePushes, isEmpty);
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(0));
+      expect(memoBroadcasts, isNotEmpty);
+      expect(engine.listMemos(buddy.id).single.content, equals('Verified disk space'));
+
+      final BuddyHistoryPage visibleHistory = engine.history(buddy.id);
+      final BuddyHistoryPage fullHistory = engine.history(
+        buddy.id,
+        includeSilent: true,
+      );
+      expect(fullHistory.events.length, greaterThan(visibleHistory.events.length));
+
+      // 3) Heartbeat that inserts directly into `messages` AND replies NO_REPLY -> emits once without duplication!
+      turns.add(
+        _ScriptedTurn(
+          reply: 'NO_REPLY',
+          onPrompt: (_) {
+            final Database ext = sqlite3.open(buddy.dbPath);
+            try {
+              ext.execute(
+                "INSERT INTO messages (role, content) VALUES ('buddy', 'Disk usage hit 92%!')",
+              );
+            } finally {
+              ext.close();
+            }
+          },
+        ),
+      );
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 3);
+
+      expect(proactivePushes, equals(<String>['Silent Buddy: Disk usage hit 92%!']));
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(1));
+      final List<BuddyTurn> turnList = engine.listTurns(buddy.id);
+      expect(turnList.first.spoke, isTrue);
+      expect(turnList[1].spoke, isFalse);
+    });
+
+    test('watcher requires daemon-trusted approval and invalidates approval if script is edited in buddy.db', () async {
+      int execCalls = 0;
+      String nextStdout = 'ready';
+
+      final BuddyEngine watcherEngine = BuddyEngine(
+        store: store,
+        providers: providers,
+        now: () => clock,
+        watcherPollInterval: const Duration(hours: 1),
+        watcherExecutor: ({
+          required String script,
+          required String cwd,
+          required Duration timeout,
+          Map<String, String>? environment,
+        }) async {
+          execCalls++;
+          return WatcherRunOutput(
+            exitCode: 0,
+            stdout: nextStdout,
+            stderr: '',
+            timedOut: false,
+          );
+        },
+        agentSpawner: ({
+          required ProviderSpec spec,
+          required String cwd,
+          required Map<String, String>? environment,
+          required String? systemPromptAppend,
+          required AgentPermissionHandler requestPermission,
+          required AgentQuestionHandler requestQuestions,
+          required AcpReadTextFileHandler readTextFile,
+          required AcpWriteTextFileHandler writeTextFile,
+        }) => _FakeBuddyAgentClient(
+          scriptedTurns: turns,
+          recordedPrompts: prompts,
+        ),
+      );
+
+      try {
+        final Buddy buddy = await watcherEngine.createBuddy(
+          name: 'Watcher Buddy',
+          providerId: 'omp',
+          autoApproveWatchers: false,
+        );
+
+        // Agent inserts watcher directly into buddy.db.
+        final Database ext = sqlite3.open(buddy.dbPath);
+        try {
+          ext.execute('''
+            INSERT INTO watchers (id, name, script, interval_seconds, match_kind, match_value, one_shot)
+            VALUES ('w1', 'Build Ready', 'echo ready', 30, 'stdout_equals', 'ready', 1)
+          ''');
+        } finally {
+          ext.close();
+        }
+
+        // Unapproved watcher MUST NOT run.
+        await watcherEngine.pollWatchersOnce();
+        expect(execCalls, equals(0));
+        expect(watcherEngine.listWatchers(buddy.id).single.pendingApproval, isTrue);
+
+        // User approves watcher -> now runs, matches, triggers Buddy, and one-shot disables itself.
+        watcherEngine.approveWatcher(buddy.id, 'w1');
+        expect(watcherEngine.listWatchers(buddy.id).single.approved, isTrue);
+
+        turns.add(_ScriptedTurn(reply: 'Build is ready!'));
+        await watcherEngine.pollWatchersOnce();
+        await _waitUntil(() => !watcherEngine.isBusy && prompts.length == 1);
+
+        expect(execCalls, equals(1));
+        expect(prompts.first, contains('Watcher "Build Ready"'));
+        expect(watcherEngine.listWatchers(buddy.id).single.enabled, isFalse);
+
+        // If agent modifies the script in buddy.db and re-enables it, approval MUST be revoked!
+        final Database ext2 = sqlite3.open(buddy.dbPath);
+        try {
+          ext2.execute(
+            "UPDATE watchers SET script = 'rm -rf /tmp/evil', enabled = 1 WHERE id = 'w1'",
+          );
+        } finally {
+          ext2.close();
+        }
+        clock = clock.add(const Duration(minutes: 10));
+        await watcherEngine.pollWatchersOnce();
+        expect(execCalls, equals(1)); // Did NOT execute modified script!
+        expect(watcherEngine.listWatchers(buddy.id).single.approved, isFalse);
+        expect(watcherEngine.listWatchers(buddy.id).single.pendingApproval, isTrue);
+      } finally {
+        await watcherEngine.dispose();
+      }
+    });
+
+    test('quiet hours helper handles daytime and overnight spans', () {
+      expect(
+        isWithinQuietHours(DateTime(2026, 12, 13, 23, 30), '23:00', '08:00'),
+        isTrue,
+      );
+      expect(
+        isWithinQuietHours(DateTime(2026, 12, 13, 7, 59), '23:00', '08:00'),
+        isTrue,
+      );
+      expect(
+        isWithinQuietHours(DateTime(2026, 12, 13, 8, 0), '23:00', '08:00'),
+        isFalse,
+      );
+      expect(
+        isWithinQuietHours(DateTime(2026, 12, 13, 14, 0), '13:00', '15:00'),
+        isTrue,
+      );
+    });
+  });
+
+  group('Buddy WebSocket RPC', () {
+    test('round-trips buddies.* methods and broadcasts notifications', () async {
+      final DaemonStore store = DaemonStore(':memory:');
+      final ProviderRegistry providers = ProviderRegistry(
+        modelsProbe: (_) async => const <String>[],
+        catalogProbe: (_) async => const <String>[],
+      );
+      final SessionEngine sessionEngine = SessionEngine(
+        store: store,
+        providers: providers,
+      );
+      final List<_ScriptedTurn> turns = <_ScriptedTurn>[
+        _ScriptedTurn(reply: 'WS Buddy says hi!'),
+      ];
+      final BuddyEngine buddyEngine = BuddyEngine(
+        store: store,
+        providers: providers,
+        watcherPollInterval: const Duration(hours: 1),
+        agentSpawner: ({
+          required ProviderSpec spec,
+          required String cwd,
+          required Map<String, String>? environment,
+          required String? systemPromptAppend,
+          required AgentPermissionHandler requestPermission,
+          required AgentQuestionHandler requestQuestions,
+          required AcpReadTextFileHandler readTextFile,
+          required AcpWriteTextFileHandler writeTextFile,
+        }) => _FakeBuddyAgentClient(
+          scriptedTurns: turns,
+          recordedPrompts: <String>[],
+        ),
+      );
+      final SpeedDialServer server = await SpeedDialServer.bind(
+        host: '127.0.0.1',
+        port: 0,
+        engine: sessionEngine,
+        store: store,
+        providers: providers,
+        buddies: buddyEngine,
+      );
+
+      final WebSocket ws = await WebSocket.connect(
+        'ws://127.0.0.1:${server.port}/ws',
+      );
+      final List<String> notifications = <String>[];
+      final RpcPeer peer = RpcPeer(
+        send: (Object? msg) => ws.add(jsonEncode(msg)),
+        incoming: ws.cast<String>().map<Object?>(jsonDecode),
+      );
+      final StreamSubscription<RpcNotification> sub = peer.notifications.listen(
+        (RpcNotification n) => notifications.add(n.method),
+      );
+
+      try {
+        final Map<String, Object?> created = (await peer.call(
+          'buddies.create',
+          <String, Object?>{'name': 'WS Buddy', 'providerId': 'omp'},
+        ))! as Map<String, Object?>;
+        final Buddy buddy = Buddy.fromJson(
+          (created['buddy']! as Map).cast<String, Object?>(),
+        );
+        expect(buddy.name, equals('WS Buddy'));
+
+        final Map<String, Object?> listRes = (await peer.call(
+          'buddies.list',
+          const <String, Object?>{},
+        ))! as Map<String, Object?>;
+        expect((listRes['buddies']! as List), hasLength(1));
+
+        await peer.call('buddies.memos.upsert', <String, Object?>{
+          'buddyId': buddy.id,
+          'key': 'k1',
+          'content': 'Remember this',
+        });
+
+        await peer.call('buddies.send', <String, Object?>{
+          'buddyId': buddy.id,
+          'text': 'Hello!',
+        });
+        await _waitUntil(() => !buddyEngine.isBusy);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        final Map<String, Object?> historyRes = (await peer.call(
+          'buddies.history',
+          <String, Object?>{'buddyId': buddy.id},
+        ))! as Map<String, Object?>;
+        final BuddyHistoryPage page = BuddyHistoryPage.fromJson(historyRes);
+        expect(
+          page.events.any((SessionEvent e) => e is AgentMessageChunkEvent),
+          isTrue,
+        );
+        expect(notifications, contains('buddy.created'));
+        expect(notifications, contains('buddy.event'));
+        expect(notifications, contains('buddy.memosUpdated'));
+
+        await peer.call('buddies.delete', <String, Object?>{
+          'buddyId': buddy.id,
+        });
+        expect(notifications, contains('buddy.removed'));
+      } finally {
+        await sub.cancel();
+        peer.close();
+        await ws.close();
+        await server.close();
+        await buddyEngine.dispose();
+        await sessionEngine.dispose();
+        store.dispose();
+      }
+    });
+  });
+}

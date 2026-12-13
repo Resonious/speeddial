@@ -54,6 +54,26 @@ class NtfyNotifier {
     }
   }
 
+  /// Publishes a proactive Buddy reply (heartbeat or watcher activation).
+  Future<void> publishBuddy(Buddy buddy, String finalText) async {
+    if (finalText.trim().isEmpty) return;
+    final Map<String, Object?> payload = <String, Object?>{
+      'topic': topic,
+      'title': _limitUtf8(buddy.name, 1024),
+      'message': _limitUtf8(finalText, 4096),
+      'tags': <String>['fire'],
+      'priority': 3,
+      'markdown': true,
+    };
+    final HttpClient client = _httpClientFactory();
+    client.connectionTimeout = timeout;
+    try {
+      await _post(client, payload).timeout(timeout);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<void> _post(HttpClient client, Map<String, Object?> payload) async {
     final HttpClientRequest request = await client.postUrl(
       Uri.https('ntfy.sh', '/'),

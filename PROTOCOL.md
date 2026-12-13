@@ -1102,7 +1102,149 @@ session must belong to `projectId` (`-32602` otherwise; `-32002` when unknown).
 - `git.rebaseOntoBase {projectId: string, sessionId: string}` → `{rebase: RebaseResult}` — rebases the session's worktree branch onto the `baseBranch` the session was created from (`sessionId` is required here and the session must have one, `-32602` otherwise). The local base is first synchronized with `origin/<baseBranch>` exactly like `git.mergeToBase` (fetch, fast-forward when strictly behind with `baseFastForwarded: true`, `-32003` on divergence). When the session branch already contains the base tip, nothing moves and `alreadyUpToDate` is `true`. Otherwise `git rebase <baseBranch>` runs in the session worktree — unlike a merge this needs no checkout of the base branch, so it works for diverged histories regardless of where the base is checked out. The session worktree must be clean (`-32003` — commit or discard first). Rebase conflicts surface as `-32020`; the rebase is aborted (`git rebase --abort`) and the session branch returns to its pre-rebase tip. `commit` is the new tip of the session branch.
 - `git.sessionSummaries {projectId: string}` → `{summaries: SessionGitSummary[]}` — one entry per non-archived session of the project, for the left-rail badges. Computed from local git state only (the request itself runs no fetch): each session's `cwd` is checked for uncommitted changes, and sessions with a `baseBranch` additionally get `aheadOfBase`/`behindBase`/`mergedIntoBase` against the local base branch and the (possibly stale) `origin/<baseBranch>` ref. The daemon's background watcher (see `git.changed`) fetches base branches periodically, so the origin ref drifts at most a couple of minutes behind the remote. `pullRequest` comes from a cache the same watcher refreshes with one `gh pr list` per project about once a minute (sooner after `git.createPullRequest`), so the request itself never calls GitHub. A session shows the newest pull request it opened itself — recorded from its own finished `gh pr create` tool calls (a fork never inherits its source's) and from `git.createPullRequest` with its `sessionId` — when that one is among the repository's 100 newest. Otherwise it falls back to its cwd's current branch, matched against those pull requests ignoring forks and preferring an open pull request over older ones on that branch, unless another session (archived ones included) opened that pull request: sessions sharing a checkout must not all show whatever branch it is on. Any `gh` failure is silent and keeps the last known data. A per-session failure (e.g. a deleted worktree) yields null fields in that session's entry, not a request error.
 
+### Buddies
+
+A daemon may host zero or more persistent, proactive single-stream **Buddies**.
+Each Buddy owns an isolated SQLite database at `<db-dir>/buddies/<buddyId>/buddy.db`
+(WAL mode, `busy_timeout = 5000`, `STRICT` tables, ISO-8601 UTC timestamps) which
+the agent is explicitly allowed to query and modify directly (`messages`,
+`messages_fts`, `memos`, `watchers`, `turns`, `events`, plus any agent-created
+tables). Daemon-enforced configuration and watcher-script SHA-256 approvals live
+in `speeddial.db` so an agent cannot bypass approval rules or safety caps.
+
+Underlying provider sessions run in `yolo` mode and rotate automatically on
+inactivity (`sessionIdleMinutes`, default 30), context-token threshold
+(`maxContextTokens`, default 100,000), turn-count cap (`maxSessionTurns`, default
+20), config changes, or process exit. Harnesses supporting native boot
+system-prompt appends (Claude, Codex, Ante) receive the Buddy instructions,
+persona, and active memo pad there; other harnesses receive them as a hidden
+first-turn preamble. Fresh sessions automatically receive the latest visible
+Buddy message plus any unseen user messages.
+
+On proactive turns (`heartbeat` or `watcher`), a final assistant reply of
+`NO_REPLY` (or empty) is recorded as a silent turn and suppressed from the
+visible chat timeline and `ntfy` notifications. Rows inserted directly by the
+agent into `messages` with `role = 'buddy'` are also detected and broadcast as
+visible Buddy messages.
+
+```ts
+BuddyStatus = "idle" | "running" | "checking" | "waking" | "paused" | "error"
+BuddyTurnSource = "user" | "heartbeat" | "watcher"
+BuddyWatcherMatchKind =
+  | "exit_zero" | "exit_code" | "non_empty"
+  | "stdout_equals" | "stdout_contains" | "stdout_regex" | "on_change"
+
+Buddy = {
+  id: string,
+  name: string,                  // 1–80 UTF-16 code units
+  persona: string,               // 0–4000 UTF-16 code units
+  providerId: string,
+  model: string | null,
+  models: string[],              // last advertised selectable models for provider
+  thinkingLevel: string | null,
+  thinkingLevels: string[],
+  heartbeatMinutes: int,         // 0 disables heartbeats; nonzero must be >= 60
+  sessionIdleMinutes: int,       // default 30, >= 1
+  maxContextTokens: int,         // default 100000; 0 disables token cap
+  maxSessionTurns: int,          // default 20; 0 disables turn cap
+  quietHoursStart: string | null,// "HH:MM" local 24h clock, or null
+  quietHoursEnd: string | null,  // "HH:MM" local 24h clock, or null
+  autoApproveWatchers: boolean,  // default false (1-click approval required)
+  paused: boolean,
+  status: BuddyStatus,
+  dbPath: string,
+  unreadCount: int,
+  pendingWatcherApprovals: int,
+  activeWatcherCount: int,
+  memoCount: int,
+  activeSessionStartedAt: string | null,
+  lastTurnAt: string | null,
+  nextHeartbeatAt: string | null,
+  lastError: string | null,
+  createdAt: string,
+  updatedAt: string,
+}
+
+BuddyMemo = {
+  id: int,
+  key: string | null,
+  content: string,               // 1–1000 UTF-16 code units
+  expiresAt: string | null,
+  createdAt: string,
+  updatedAt: string,
+}
+
+BuddyWatcher = {
+  id: string,
+  name: string,
+  script: string,
+  cwd: string | null,
+  intervalSeconds: int,          // >= 30
+  timeoutSeconds: int,           // 1–60
+  matchKind: BuddyWatcherMatchKind,
+  matchValue: string | null,
+  oneShot: boolean,
+  edgeTriggered: boolean,
+  cooldownSeconds: int,
+  enabled: boolean,
+  approved: boolean,             // trusted daemon approval state
+  lastMatched: boolean,
+  lastCheckedAt: string | null,
+  lastTriggeredAt: string | null,
+  lastExitCode: int | null,
+  lastOutput: string | null,
+  consecutiveErrors: int,
+  createdAt: string,
+  updatedAt: string,
+}
+
+BuddyTurn = {
+  id: string,
+  providerSessionId: string | null,
+  providerId: string,
+  model: string | null,
+  source: BuddyTurnSource,
+  watcherId: string | null,
+  watcherName: string | null,
+  spoke: boolean,
+  status: string,                // "running" | "completed" | "cancelled" | "error"
+  inputTokens: int | null,
+  outputTokens: int | null,
+  cacheReadTokens: int | null,
+  cost: string | null,
+  startedAt: string,
+  finishedAt: string | null,
+}
+```
+
+- `buddies.list {}` → `{buddies: Buddy[]}`
+- `buddies.create {name: string, providerId: string, persona?: string, model?: string, thinkingLevel?: string, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
+- `buddies.update {buddyId: string, name?: string, persona?: string, providerId?: string, model?: string | null, thinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
+- `buddies.delete {buddyId: string}` → `{}` — stops any live process/timers and deletes `<db-dir>/buddies/<buddyId>/`
+- `buddies.history {buddyId: string, beforeSeq?: int, limit?: int, includeSilent?: boolean}` → `{events: SessionEvent[], hasMore: boolean}`
+- `buddies.send {buddyId: string, text: string, attachments?: OutgoingAttachment[]}` → `{seq: int}` — enqueues/sends a user message to the Buddy
+- `buddies.cancel {buddyId: string}` → `{}` — cancels the Buddy's active turn
+- `buddies.markRead {buddyId: string}` → `{buddy: Buddy}` — resets `unreadCount` to 0
+- `buddies.nudge {buddyId: string}` → `{}` — triggers an immediate heartbeat check
+- `buddies.probeModels {buddyId: string}` → `{buddy: Buddy}` — starts/queries the Buddy's provider to populate advertised `models` and `thinkingLevels`
+- `buddies.turns {buddyId: string, limit?: int}` → `{turns: BuddyTurn[]}`
+- `buddies.memos.list {buddyId: string}` → `{memos: BuddyMemo[]}`
+- `buddies.memos.upsert {buddyId: string, id?: int, key?: string | null, content: string, expiresAt?: string | null}` → `{memo: BuddyMemo}`
+- `buddies.memos.delete {buddyId: string, memoId: int}` → `{}`
+- `buddies.watchers.list {buddyId: string}` → `{watchers: BuddyWatcher[]}`
+- `buddies.watchers.approve {buddyId: string, watcherId: string}` → `{watcher: BuddyWatcher}` — records the current `(script, cwd)` SHA-256 hash in daemon storage and enables polling
+- `buddies.watchers.setEnabled {buddyId: string, watcherId: string, enabled: boolean}` → `{watcher: BuddyWatcher}`
+- `buddies.watchers.delete {buddyId: string, watcherId: string}` → `{}`
+- `buddies.watchers.runNow {buddyId: string, watcherId: string}` → `{watcher: BuddyWatcher, matched: boolean}` — executes an approved watcher immediately
+
 ## Notifications (daemon → all authenticated clients)
+
+- `buddy.created {buddy: Buddy}`
+- `buddy.updated {buddy: Buddy}`
+- `buddy.removed {buddyId: string}`
+- `buddy.event {buddyId: string, seq: int, visible: boolean, event: SessionEvent}`
+- `buddy.memosUpdated {buddyId: string, memos: BuddyMemo[]}`
+- `buddy.watchersUpdated {buddyId: string, watchers: BuddyWatcher[]}`
 
 - `session.created {session: Session}`
 - `session.updated {session: Session}` — any metadata/status change

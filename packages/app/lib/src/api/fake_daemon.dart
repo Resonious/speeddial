@@ -144,6 +144,29 @@ class FakeDaemonClient implements DaemonClient {
   final Map<String, SessionNote> _notes = <String, SessionNote>{};
   int _noteCounter = 0;
 
+  // Buddy demo state
+  late final StreamController<Buddy> _buddyUpdatesController;
+  late final StreamController<String> _buddyRemovalsController;
+  late final StreamController<
+    ({String buddyId, int seq, bool visible, SessionEvent event})
+  >
+  _buddyEventsController;
+  late final StreamController<({String buddyId, List<BuddyMemo> memos})>
+  _buddyMemosController;
+  late final StreamController<({String buddyId, List<BuddyWatcher> watchers})>
+  _buddyWatchersController;
+  final Map<String, Buddy> _buddies = <String, Buddy>{};
+  final Map<String, List<({int seq, bool visible, SessionEvent event})>>
+  _buddyHistory = <String, List<({int seq, bool visible, SessionEvent event})>>{};
+  final Map<String, int> _buddySeq = <String, int>{};
+  final Map<String, List<BuddyMemo>> _buddyMemos = <String, List<BuddyMemo>>{};
+  final Map<String, List<BuddyWatcher>> _buddyWatchers =
+      <String, List<BuddyWatcher>>{};
+  final Map<String, List<BuddyTurn>> _buddyTurns = <String, List<BuddyTurn>>{};
+  int _buddyCounter = 1;
+  int _buddyMemoCounter = 10;
+  int _buddyTurnCounter = 10;
+
   // ---------------------------------------------------------------------
   // Setup
   // ---------------------------------------------------------------------
@@ -299,6 +322,158 @@ class FakeDaemonClient implements DaemonClient {
     gitChangedController = StreamController<String>.broadcast();
     _noteUpdatesController = StreamController<SessionNote>.broadcast();
     _noteRemovalsController = StreamController<String>.broadcast();
+    _buddyUpdatesController = StreamController<Buddy>.broadcast();
+    _buddyRemovalsController = StreamController<String>.broadcast();
+    _buddyEventsController = StreamController.broadcast();
+    _buddyMemosController = StreamController.broadcast();
+    _buddyWatchersController = StreamController.broadcast();
+
+    // Seed one demo Buddy with memos, an approved watcher, and a pending
+    // approval watcher so the full Buddy UI can be exercised in demo mode.
+    const String demoBuddyId = 'buddy-demo';
+    _buddyMemos[demoBuddyId] = <BuddyMemo>[
+      BuddyMemo(
+        id: 1,
+        key: 'deploy',
+        content: 'Keep an eye on the staging migration before releasing v2.',
+        createdAt: now.subtract(const Duration(hours: 2)),
+        updatedAt: now.subtract(const Duration(minutes: 45)),
+      ),
+      BuddyMemo(
+        id: 2,
+        key: 'prefs',
+        content: 'Prefer concise updates; skip non-urgent pings late at night.',
+        createdAt: now.subtract(const Duration(days: 1)),
+        updatedAt: now.subtract(const Duration(days: 1)),
+      ),
+    ];
+    _buddyWatchers[demoBuddyId] = <BuddyWatcher>[
+      BuddyWatcher(
+        id: 'w-ci',
+        name: 'Staging CI checks',
+        script: 'gh run list --branch staging --limit 1 --json conclusion',
+        intervalSeconds: 180,
+        timeoutSeconds: 15,
+        matchKind: BuddyWatcherMatchKind.stdoutContains,
+        matchValue: 'success',
+        oneShot: true,
+        edgeTriggered: true,
+        cooldownSeconds: 300,
+        enabled: true,
+        approved: true,
+        lastCheckedAt: now.subtract(const Duration(minutes: 2)),
+        lastExitCode: 0,
+        lastOutput: '[{"conclusion":"in_progress"}]',
+        createdAt: now.subtract(const Duration(hours: 1)),
+        updatedAt: now.subtract(const Duration(minutes: 2)),
+      ),
+      BuddyWatcher(
+        id: 'w-disk',
+        name: 'Disk space alert',
+        script: "df -h / | awk 'NR==2 && int(\$5) > 85 {print \$5}'",
+        intervalSeconds: 600,
+        timeoutSeconds: 10,
+        matchKind: BuddyWatcherMatchKind.nonEmpty,
+        oneShot: false,
+        edgeTriggered: true,
+        cooldownSeconds: 1800,
+        enabled: true,
+        approved: false,
+        createdAt: now.subtract(const Duration(minutes: 20)),
+        updatedAt: now.subtract(const Duration(minutes: 20)),
+      ),
+    ];
+    _buddyHistory[demoBuddyId] = <({int seq, bool visible, SessionEvent event})>[
+      (
+        seq: 1,
+        visible: true,
+        event: UserMessageEvent(
+          text: 'Keep an eye on staging CI and let me know when it is green.',
+          seq: 1,
+          timestamp: now.subtract(const Duration(minutes: 45)),
+        ),
+      ),
+      (
+        seq: 2,
+        visible: true,
+        event: AgentMessageChunkEvent(
+          text:
+              'On it. I saved a memo and added a `Staging CI checks` watcher—I will ping you as soon as it passes.',
+          messageId: 'demo-buddy-m1',
+          seq: 2,
+          timestamp: now.subtract(const Duration(minutes: 44)),
+        ),
+      ),
+      (
+        seq: 3,
+        visible: true,
+        event: TurnCompleteEvent(
+          stopReason: 'end_turn',
+          seq: 3,
+          timestamp: now.subtract(const Duration(minutes: 44)),
+        ),
+      ),
+    ];
+    _buddySeq[demoBuddyId] = 3;
+    _buddyTurns[demoBuddyId] = <BuddyTurn>[
+      BuddyTurn(
+        id: 'bt-2',
+        providerSessionId: 'demo-acp-1',
+        providerId: 'claude',
+        model: 'claude-sonnet-4',
+        source: BuddyTurnSource.heartbeat,
+        spoke: false,
+        status: 'completed',
+        inputTokens: 920,
+        outputTokens: 12,
+        cacheReadTokens: 780,
+        cost: '0.002',
+        startedAt: now.subtract(const Duration(minutes: 15)),
+        finishedAt: now.subtract(const Duration(minutes: 15)),
+      ),
+      BuddyTurn(
+        id: 'bt-1',
+        providerSessionId: 'demo-acp-1',
+        providerId: 'claude',
+        model: 'claude-sonnet-4',
+        source: BuddyTurnSource.user,
+        spoke: true,
+        status: 'completed',
+        inputTokens: 1450,
+        outputTokens: 140,
+        cost: '0.006',
+        startedAt: now.subtract(const Duration(minutes: 45)),
+        finishedAt: now.subtract(const Duration(minutes: 44)),
+      ),
+    ];
+    _buddies[demoBuddyId] = Buddy(
+      id: demoBuddyId,
+      name: 'Ops Buddy',
+      persona: 'Watch deployments, CI runs, and flag regressions proactively.',
+      providerId: 'claude',
+      model: 'claude-sonnet-4',
+      models: const <String>['claude-sonnet-4', 'claude-opus-4'],
+      thinkingLevel: 'medium',
+      thinkingLevels: const <String>['low', 'medium', 'high'],
+      heartbeatMinutes: 60,
+      sessionIdleMinutes: 30,
+      maxContextTokens: 100000,
+      maxSessionTurns: 20,
+      quietHoursStart: '23:00',
+      quietHoursEnd: '08:00',
+      autoApproveWatchers: false,
+      paused: false,
+      status: BuddyStatus.idle,
+      dbPath: '/demo/.speeddial/buddies/buddy-demo/buddy.db',
+      unreadCount: 0,
+      pendingWatcherApprovals: 1,
+      activeWatcherCount: 1,
+      memoCount: 2,
+      lastTurnAt: now.subtract(const Duration(minutes: 15)),
+      nextHeartbeatAt: now.add(const Duration(minutes: 45)),
+      createdAt: now.subtract(const Duration(days: 1)),
+      updatedAt: now.subtract(const Duration(minutes: 15)),
+    );
     // A short to-do list on each demo session, one item already done.
     for (final (String sessionId, String text, bool done)
         in <(String, String, bool)>[
@@ -2608,7 +2783,614 @@ class FakeDaemonClient implements DaemonClient {
       await gitChangedController.close();
       await _noteUpdatesController.close();
       await _noteRemovalsController.close();
+      await _buddyUpdatesController.close();
+      await _buddyRemovalsController.close();
+      await _buddyEventsController.close();
+      await _buddyMemosController.close();
+      await _buddyWatchersController.close();
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Buddies
+  // ---------------------------------------------------------------------
+
+  @override
+  Stream<Buddy> get buddyUpdates {
+    _ensureSeeded();
+    return _buddyUpdatesController.stream;
+  }
+
+  @override
+  Stream<String> get buddyRemovals {
+    _ensureSeeded();
+    return _buddyRemovalsController.stream;
+  }
+
+  @override
+  Stream<({int seq, bool visible, SessionEvent event})> buddyEvents(
+    String buddyId,
+  ) {
+    _ensureSeeded();
+    return _buddyEventsController.stream
+        .where((e) => e.buddyId == buddyId)
+        .map((e) => (seq: e.seq, visible: e.visible, event: e.event));
+  }
+
+  @override
+  Stream<({String buddyId, List<BuddyMemo> memos})> get buddyMemosUpdates {
+    _ensureSeeded();
+    return _buddyMemosController.stream;
+  }
+
+  @override
+  Stream<({String buddyId, List<BuddyWatcher> watchers})>
+  get buddyWatchersUpdates {
+    _ensureSeeded();
+    return _buddyWatchersController.stream;
+  }
+
+  Buddy _recountBuddy(Buddy buddy) {
+    final List<BuddyMemo> memos = _buddyMemos[buddy.id] ?? const <BuddyMemo>[];
+    final List<BuddyWatcher> watchers =
+        _buddyWatchers[buddy.id] ?? const <BuddyWatcher>[];
+    int active = 0;
+    int pending = 0;
+    for (final BuddyWatcher w in watchers) {
+      if (!w.enabled) continue;
+      if (w.approved || buddy.autoApproveWatchers) {
+        active++;
+      } else {
+        pending++;
+      }
+    }
+    return buddy.copyWith(
+      memoCount: memos.length,
+      activeWatcherCount: active,
+      pendingWatcherApprovals: pending,
+    );
+  }
+
+  @override
+  Future<List<Buddy>> listBuddies() async {
+    _ensureSeeded();
+    return _buddies.values.map(_recountBuddy).toList(growable: false);
+  }
+
+  @override
+  Future<Buddy> createBuddy({
+    required String name,
+    required String providerId,
+    String persona = '',
+    String? model,
+    String? thinkingLevel,
+    int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
+    int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
+    int maxContextTokens = kDefaultBuddyMaxContextTokens,
+    int maxSessionTurns = kDefaultBuddyMaxSessionTurns,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool autoApproveWatchers = false,
+  }) async {
+    _ensureSeeded();
+    final DateTime now = DateTime.now().toUtc();
+    final String id = 'buddy-${++_buddyCounter}';
+    final Buddy buddy = Buddy(
+      id: id,
+      name: name.trim(),
+      persona: persona.trim(),
+      providerId: providerId,
+      model: model,
+      models: const <String>['claude-sonnet-4', 'claude-opus-4'],
+      thinkingLevel: thinkingLevel,
+      thinkingLevels: const <String>['low', 'medium', 'high'],
+      heartbeatMinutes: heartbeatMinutes,
+      sessionIdleMinutes: sessionIdleMinutes,
+      maxContextTokens: maxContextTokens,
+      maxSessionTurns: maxSessionTurns,
+      quietHoursStart: quietHoursStart,
+      quietHoursEnd: quietHoursEnd,
+      autoApproveWatchers: autoApproveWatchers,
+      dbPath: '/demo/.speeddial/buddies/$id/buddy.db',
+      nextHeartbeatAt: heartbeatMinutes > 0
+          ? now.add(Duration(minutes: heartbeatMinutes))
+          : null,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _buddies[id] = buddy;
+    _buddyHistory[id] = <({int seq, bool visible, SessionEvent event})>[];
+    _buddySeq[id] = 0;
+    _buddyMemos[id] = <BuddyMemo>[];
+    _buddyWatchers[id] = <BuddyWatcher>[];
+    _buddyTurns[id] = <BuddyTurn>[];
+    _buddyUpdatesController.add(buddy);
+    return buddy;
+  }
+
+  @override
+  Future<Buddy> updateBuddy(
+    String buddyId, {
+    String? name,
+    String? persona,
+    String? providerId,
+    bool clearModel = false,
+    String? model,
+    bool clearThinkingLevel = false,
+    String? thinkingLevel,
+    int? heartbeatMinutes,
+    int? sessionIdleMinutes,
+    int? maxContextTokens,
+    int? maxSessionTurns,
+    bool clearQuietHours = false,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool? autoApproveWatchers,
+    bool? paused,
+  }) async {
+    _ensureSeeded();
+    final Buddy? existing = _buddies[buddyId];
+    if (existing == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    final Buddy updated = _recountBuddy(
+      existing.copyWith(
+        name: name,
+        persona: persona,
+        providerId: providerId,
+        model: clearModel ? () => null : (model != null ? () => model : null),
+        thinkingLevel: clearThinkingLevel
+            ? () => null
+            : (thinkingLevel != null ? () => thinkingLevel : null),
+        heartbeatMinutes: heartbeatMinutes,
+        sessionIdleMinutes: sessionIdleMinutes,
+        maxContextTokens: maxContextTokens,
+        maxSessionTurns: maxSessionTurns,
+        quietHoursStart: clearQuietHours
+            ? () => null
+            : (quietHoursStart != null ? () => quietHoursStart : null),
+        quietHoursEnd: clearQuietHours
+            ? () => null
+            : (quietHoursEnd != null ? () => quietHoursEnd : null),
+        autoApproveWatchers: autoApproveWatchers,
+        paused: paused,
+        status: (paused ?? existing.paused)
+            ? BuddyStatus.paused
+            : BuddyStatus.idle,
+        updatedAt: DateTime.now().toUtc(),
+      ),
+    );
+    _buddies[buddyId] = updated;
+    _buddyUpdatesController.add(updated);
+    return updated;
+  }
+
+  @override
+  Future<void> deleteBuddy(String buddyId) async {
+    _ensureSeeded();
+    _buddies.remove(buddyId);
+    _buddyHistory.remove(buddyId);
+    _buddyMemos.remove(buddyId);
+    _buddyWatchers.remove(buddyId);
+    _buddyTurns.remove(buddyId);
+    _buddyRemovalsController.add(buddyId);
+  }
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    _ensureSeeded();
+    final List<({int seq, bool visible, SessionEvent event})> all =
+        _buddyHistory[buddyId] ??
+        const <({int seq, bool visible, SessionEvent event})>[];
+    final List<SessionEvent> filtered = <SessionEvent>[
+      for (final entry in all)
+        if ((includeSilent || entry.visible) &&
+            (beforeSeq == null || entry.seq < beforeSeq))
+          entry.event,
+    ];
+    final bool hasMore = filtered.length > limit;
+    final List<SessionEvent> page = hasMore
+        ? filtered.sublist(filtered.length - limit)
+        : filtered;
+    return BuddyHistoryPage(events: page, hasMore: hasMore);
+  }
+
+  void _emitBuddyEvent(String buddyId, SessionEvent event, {bool visible = true}) {
+    final int seq = (_buddySeq[buddyId] ?? 0) + 1;
+    _buddySeq[buddyId] = seq;
+    final DateTime now = DateTime.now().toUtc();
+    final SessionEvent stamped = _withSeq(event, seq, now);
+    (_buddyHistory[buddyId] ??=
+            <({int seq, bool visible, SessionEvent event})>[])
+        .add((seq: seq, visible: visible, event: stamped));
+    if (!_disposed) {
+      _buddyEventsController.add((
+        buddyId: buddyId,
+        seq: seq,
+        visible: visible,
+        event: stamped,
+      ));
+    }
+  }
+
+  @override
+  Future<int> sendBuddyMessage(
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) async {
+    _ensureSeeded();
+    final Buddy? buddy = _buddies[buddyId];
+    if (buddy == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    _emitBuddyEvent(buddyId, UserMessageEvent(text: text));
+    final int userSeq = _buddySeq[buddyId]!;
+    final Buddy running = buddy.copyWith(
+      status: BuddyStatus.running,
+      unreadCount: 0,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    _buddies[buddyId] = running;
+    _buddyUpdatesController.add(running);
+
+    unawaited(() async {
+      await _delay();
+      if (_disposed || !_buddies.containsKey(buddyId)) return;
+      final String msgId = 'buddy-msg-${++_buddyTurnCounter}';
+      _emitBuddyEvent(
+        buddyId,
+        AgentMessageChunkEvent(
+          text: 'Got it ("$text"). I checked my SQLite memory and memos—everything is up to date.',
+          messageId: msgId,
+        ),
+      );
+      _emitBuddyEvent(buddyId, const TurnCompleteEvent(stopReason: 'end_turn'));
+      final DateTime doneAt = DateTime.now().toUtc();
+      (_buddyTurns[buddyId] ??= <BuddyTurn>[]).insert(
+        0,
+        BuddyTurn(
+          id: msgId,
+          providerId: running.providerId,
+          model: running.model,
+          source: BuddyTurnSource.user,
+          spoke: true,
+          status: 'completed',
+          inputTokens: 640,
+          outputTokens: 48,
+          startedAt: doneAt,
+          finishedAt: doneAt,
+        ),
+      );
+      final Buddy settled = _recountBuddy(
+        _buddies[buddyId]!.copyWith(
+          status: _buddies[buddyId]!.paused
+              ? BuddyStatus.paused
+              : BuddyStatus.idle,
+          lastTurnAt: () => doneAt,
+          updatedAt: doneAt,
+        ),
+      );
+      _buddies[buddyId] = settled;
+      if (!_disposed) _buddyUpdatesController.add(settled);
+    }());
+    return userSeq;
+  }
+
+  @override
+  Future<void> cancelBuddy(String buddyId) async {
+    _ensureSeeded();
+    final Buddy? existing = _buddies[buddyId];
+    if (existing == null) return;
+    final Buddy settled = existing.copyWith(
+      status: existing.paused ? BuddyStatus.paused : BuddyStatus.idle,
+    );
+    _buddies[buddyId] = settled;
+    _buddyUpdatesController.add(settled);
+  }
+
+  @override
+  Future<Buddy> markBuddyRead(String buddyId) async {
+    _ensureSeeded();
+    final Buddy? existing = _buddies[buddyId];
+    if (existing == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    final Buddy updated = existing.copyWith(unreadCount: 0);
+    _buddies[buddyId] = updated;
+    _buddyUpdatesController.add(updated);
+    return updated;
+  }
+
+  @override
+  Future<void> nudgeBuddy(String buddyId) async {
+    _ensureSeeded();
+    final Buddy? existing = _buddies[buddyId];
+    if (existing == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    final Buddy checking = existing.copyWith(status: BuddyStatus.checking);
+    _buddies[buddyId] = checking;
+    _buddyUpdatesController.add(checking);
+    unawaited(() async {
+      await _delay();
+      if (_disposed || !_buddies.containsKey(buddyId)) return;
+      final DateTime now = DateTime.now().toUtc();
+      (_buddyTurns[buddyId] ??= <BuddyTurn>[]).insert(
+        0,
+        BuddyTurn(
+          id: 'bt-${++_buddyTurnCounter}',
+          providerId: existing.providerId,
+          model: existing.model,
+          source: BuddyTurnSource.heartbeat,
+          spoke: false,
+          status: 'completed',
+          inputTokens: 410,
+          outputTokens: 4,
+          startedAt: now,
+          finishedAt: now,
+        ),
+      );
+      final Buddy settled = _buddies[buddyId]!.copyWith(
+        status: _buddies[buddyId]!.paused
+            ? BuddyStatus.paused
+            : BuddyStatus.idle,
+        lastTurnAt: () => now,
+        updatedAt: now,
+      );
+      _buddies[buddyId] = settled;
+      if (!_disposed) _buddyUpdatesController.add(settled);
+    }());
+  }
+
+  @override
+  Future<Buddy> probeBuddyModels(String buddyId) async {
+    _ensureSeeded();
+    final Buddy? existing = _buddies[buddyId];
+    if (existing == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    return existing;
+  }
+
+  @override
+  Future<List<BuddyTurn>> listBuddyTurns(
+    String buddyId, {
+    int limit = 50,
+  }) async {
+    _ensureSeeded();
+    return List<BuddyTurn>.unmodifiable(
+      (_buddyTurns[buddyId] ?? const <BuddyTurn>[]).take(limit),
+    );
+  }
+
+  @override
+  Future<List<BuddyMemo>> listBuddyMemos(String buddyId) async {
+    _ensureSeeded();
+    return List<BuddyMemo>.unmodifiable(
+      _buddyMemos[buddyId] ?? const <BuddyMemo>[],
+    );
+  }
+
+  @override
+  Future<BuddyMemo> upsertBuddyMemo(
+    String buddyId, {
+    int? id,
+    String? key,
+    required String content,
+    DateTime? expiresAt,
+  }) async {
+    _ensureSeeded();
+    final List<BuddyMemo> list = _buddyMemos[buddyId] ??= <BuddyMemo>[];
+    final DateTime now = DateTime.now().toUtc();
+    final BuddyMemo memo = BuddyMemo(
+      id: id ?? ++_buddyMemoCounter,
+      key: key,
+      content: content.trim(),
+      expiresAt: expiresAt,
+      createdAt: now,
+      updatedAt: now,
+    );
+    final int idx = list.indexWhere(
+      (BuddyMemo m) =>
+          m.id == memo.id ||
+          (key != null && key.isNotEmpty && m.key == key),
+    );
+    if (idx >= 0) {
+      list[idx] = memo;
+    } else {
+      list.insert(0, memo);
+    }
+    _buddyMemosController.add((
+      buddyId: buddyId,
+      memos: List<BuddyMemo>.unmodifiable(list),
+    ));
+    if (_buddies[buddyId] case final Buddy b) {
+      final Buddy updated = _recountBuddy(b);
+      _buddies[buddyId] = updated;
+      _buddyUpdatesController.add(updated);
+    }
+    return memo;
+  }
+
+  @override
+  Future<void> deleteBuddyMemo(String buddyId, int memoId) async {
+    _ensureSeeded();
+    final List<BuddyMemo> list = _buddyMemos[buddyId] ??= <BuddyMemo>[];
+    list.removeWhere((BuddyMemo m) => m.id == memoId);
+    _buddyMemosController.add((
+      buddyId: buddyId,
+      memos: List<BuddyMemo>.unmodifiable(list),
+    ));
+    if (_buddies[buddyId] case final Buddy b) {
+      final Buddy updated = _recountBuddy(b);
+      _buddies[buddyId] = updated;
+      _buddyUpdatesController.add(updated);
+    }
+  }
+
+  @override
+  Future<List<BuddyWatcher>> listBuddyWatchers(String buddyId) async {
+    _ensureSeeded();
+    return List<BuddyWatcher>.unmodifiable(
+      _buddyWatchers[buddyId] ?? const <BuddyWatcher>[],
+    );
+  }
+
+  @override
+  Future<BuddyWatcher> approveBuddyWatcher(
+    String buddyId,
+    String watcherId,
+  ) async {
+    _ensureSeeded();
+    final List<BuddyWatcher> list = _buddyWatchers[buddyId] ??= <BuddyWatcher>[];
+    final int idx = list.indexWhere((BuddyWatcher w) => w.id == watcherId);
+    if (idx < 0) throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    final BuddyWatcher old = list[idx];
+    final BuddyWatcher approved = BuddyWatcher(
+      id: old.id,
+      name: old.name,
+      script: old.script,
+      cwd: old.cwd,
+      intervalSeconds: old.intervalSeconds,
+      timeoutSeconds: old.timeoutSeconds,
+      matchKind: old.matchKind,
+      matchValue: old.matchValue,
+      oneShot: old.oneShot,
+      edgeTriggered: old.edgeTriggered,
+      cooldownSeconds: old.cooldownSeconds,
+      enabled: old.enabled,
+      approved: true,
+      lastMatched: old.lastMatched,
+      lastCheckedAt: old.lastCheckedAt,
+      lastTriggeredAt: old.lastTriggeredAt,
+      lastExitCode: old.lastExitCode,
+      lastOutput: old.lastOutput,
+      consecutiveErrors: old.consecutiveErrors,
+      createdAt: old.createdAt,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    list[idx] = approved;
+    _buddyWatchersController.add((
+      buddyId: buddyId,
+      watchers: List<BuddyWatcher>.unmodifiable(list),
+    ));
+    if (_buddies[buddyId] case final Buddy b) {
+      final Buddy updated = _recountBuddy(b);
+      _buddies[buddyId] = updated;
+      _buddyUpdatesController.add(updated);
+    }
+    return approved;
+  }
+
+  @override
+  Future<BuddyWatcher> setBuddyWatcherEnabled(
+    String buddyId,
+    String watcherId,
+    bool enabled,
+  ) async {
+    _ensureSeeded();
+    final List<BuddyWatcher> list = _buddyWatchers[buddyId] ??= <BuddyWatcher>[];
+    final int idx = list.indexWhere((BuddyWatcher w) => w.id == watcherId);
+    if (idx < 0) throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    final BuddyWatcher old = list[idx];
+    final BuddyWatcher updatedWatcher = BuddyWatcher(
+      id: old.id,
+      name: old.name,
+      script: old.script,
+      cwd: old.cwd,
+      intervalSeconds: old.intervalSeconds,
+      timeoutSeconds: old.timeoutSeconds,
+      matchKind: old.matchKind,
+      matchValue: old.matchValue,
+      oneShot: old.oneShot,
+      edgeTriggered: old.edgeTriggered,
+      cooldownSeconds: old.cooldownSeconds,
+      enabled: enabled,
+      approved: old.approved,
+      lastMatched: old.lastMatched,
+      lastCheckedAt: old.lastCheckedAt,
+      lastTriggeredAt: old.lastTriggeredAt,
+      lastExitCode: old.lastExitCode,
+      lastOutput: old.lastOutput,
+      consecutiveErrors: old.consecutiveErrors,
+      createdAt: old.createdAt,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    list[idx] = updatedWatcher;
+    _buddyWatchersController.add((
+      buddyId: buddyId,
+      watchers: List<BuddyWatcher>.unmodifiable(list),
+    ));
+    if (_buddies[buddyId] case final Buddy b) {
+      final Buddy updated = _recountBuddy(b);
+      _buddies[buddyId] = updated;
+      _buddyUpdatesController.add(updated);
+    }
+    return updatedWatcher;
+  }
+
+  @override
+  Future<void> deleteBuddyWatcher(String buddyId, String watcherId) async {
+    _ensureSeeded();
+    final List<BuddyWatcher> list = _buddyWatchers[buddyId] ??= <BuddyWatcher>[];
+    list.removeWhere((BuddyWatcher w) => w.id == watcherId);
+    _buddyWatchersController.add((
+      buddyId: buddyId,
+      watchers: List<BuddyWatcher>.unmodifiable(list),
+    ));
+    if (_buddies[buddyId] case final Buddy b) {
+      final Buddy updated = _recountBuddy(b);
+      _buddies[buddyId] = updated;
+      _buddyUpdatesController.add(updated);
+    }
+  }
+
+  @override
+  Future<({BuddyWatcher watcher, bool matched})> runBuddyWatcherNow(
+    String buddyId,
+    String watcherId,
+  ) async {
+    _ensureSeeded();
+    final List<BuddyWatcher> list = _buddyWatchers[buddyId] ??= <BuddyWatcher>[];
+    final int idx = list.indexWhere((BuddyWatcher w) => w.id == watcherId);
+    if (idx < 0) throw DaemonError(kErrNotFound, 'Unknown watcher: $watcherId');
+    final BuddyWatcher old = list[idx];
+    final DateTime now = DateTime.now().toUtc();
+    final BuddyWatcher checked = BuddyWatcher(
+      id: old.id,
+      name: old.name,
+      script: old.script,
+      cwd: old.cwd,
+      intervalSeconds: old.intervalSeconds,
+      timeoutSeconds: old.timeoutSeconds,
+      matchKind: old.matchKind,
+      matchValue: old.matchValue,
+      oneShot: old.oneShot,
+      edgeTriggered: old.edgeTriggered,
+      cooldownSeconds: old.cooldownSeconds,
+      enabled: old.enabled,
+      approved: old.approved,
+      lastMatched: false,
+      lastCheckedAt: now,
+      lastTriggeredAt: old.lastTriggeredAt,
+      lastExitCode: 0,
+      lastOutput: old.lastOutput ?? 'checked ok',
+      consecutiveErrors: 0,
+      createdAt: old.createdAt,
+      updatedAt: now,
+    );
+    list[idx] = checked;
+    _buddyWatchersController.add((
+      buddyId: buddyId,
+      watchers: List<BuddyWatcher>.unmodifiable(list),
+    ));
+    return (watcher: checked, matched: false);
   }
 
   // ---------------------------------------------------------------------

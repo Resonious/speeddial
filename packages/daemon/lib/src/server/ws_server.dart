@@ -16,6 +16,7 @@ import 'package:path/path.dart' as p;
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 import 'package:uuid/uuid.dart';
 
+import '../buddy/buddy_engine.dart';
 import '../engine/session_engine.dart';
 import '../git/git_service.dart';
 import '../git/pr_service.dart';
@@ -112,6 +113,25 @@ const List<String> _kProtocolMethods = <String>[
   'git.mergeToBase',
   'git.rebaseOntoBase',
   'git.sessionSummaries',
+  'buddies.list',
+  'buddies.create',
+  'buddies.update',
+  'buddies.delete',
+  'buddies.history',
+  'buddies.send',
+  'buddies.cancel',
+  'buddies.markRead',
+  'buddies.nudge',
+  'buddies.probeModels',
+  'buddies.turns',
+  'buddies.memos.list',
+  'buddies.memos.upsert',
+  'buddies.memos.delete',
+  'buddies.watchers.list',
+  'buddies.watchers.approve',
+  'buddies.watchers.setEnabled',
+  'buddies.watchers.delete',
+  'buddies.watchers.runNow',
 ];
 
 const List<String> _kInternalMcpMethods = <String>[
@@ -152,6 +172,7 @@ class SpeedDialServer {
     required SessionEngine engine,
     required DaemonStore store,
     required ProviderRegistry providers,
+    BuddyEngine? buddies,
     GitService? git,
     PrService? pr,
     String? authToken,
@@ -163,6 +184,9 @@ class SpeedDialServer {
   }) : _engine = engine, // ignore: prefer_initializing_formals
        _store = store, // ignore: prefer_initializing_formals
        _providers = providers, // ignore: prefer_initializing_formals
+       _buddies =
+           buddies ?? BuddyEngine(store: store, providers: providers),
+       _ownsBuddies = buddies == null,
        _harnesses =
            harnesses ??
            HarnessService(environmentProvider: store.daemonEnvironment),
@@ -180,6 +204,7 @@ class SpeedDialServer {
     required SessionEngine engine,
     required DaemonStore store,
     required ProviderRegistry providers,
+    BuddyEngine? buddies,
     String? authToken,
     GitService? git,
     PrService? pr,
@@ -193,6 +218,7 @@ class SpeedDialServer {
       engine: engine,
       store: store,
       providers: providers,
+      buddies: buddies,
       authToken: authToken,
       git: git,
       pr: pr,
@@ -209,6 +235,8 @@ class SpeedDialServer {
   final SessionEngine _engine;
   final DaemonStore _store;
   final ProviderRegistry _providers;
+  final BuddyEngine _buddies;
+  final bool _ownsBuddies;
   final HarnessService _harnesses;
   final String? _authToken;
   final GitService _git;
@@ -282,6 +310,9 @@ class SpeedDialServer {
     }
     _clients.clear();
     _oauth?.close();
+    if (_ownsBuddies) {
+      await _buddies.dispose();
+    }
     await _httpServer?.close(force: true);
   }
 
@@ -340,6 +371,56 @@ class SpeedDialServer {
       _mcpCredentialsBySession.remove(sessionId);
       _broadcast('session.removed', <String, Object?>{'sessionId': sessionId});
     });
+
+    _buddies
+      ..onBuddyCreated = (Buddy buddy) {
+        _broadcast('buddy.created', <String, Object?>{'buddy': buddy.toJson()});
+      }
+      ..onBuddyUpdated = (Buddy buddy) {
+        _broadcast('buddy.updated', <String, Object?>{'buddy': buddy.toJson()});
+      }
+      ..onBuddyRemoved = (String buddyId) {
+        _mcpCredentialsBySession.remove('$kBuddyMcpSessionPrefix$buddyId');
+        _broadcast('buddy.removed', <String, Object?>{'buddyId': buddyId});
+      }
+      ..onBuddyEvent =
+          (String buddyId, int seq, bool visible, SessionEvent event) {
+            _broadcast('buddy.event', <String, Object?>{
+              'buddyId': buddyId,
+              'seq': seq,
+              'visible': visible,
+              'event': event.toJson(),
+            });
+          }
+      ..onBuddyMemosUpdated = (String buddyId, List<BuddyMemo> memos) {
+        _broadcast('buddy.memosUpdated', <String, Object?>{
+          'buddyId': buddyId,
+          'memos': <Map<String, Object?>>[
+            for (final BuddyMemo memo in memos) memo.toJson(),
+          ],
+        });
+      }
+      ..onBuddyWatchersUpdated = (String buddyId, List<BuddyWatcher> watchers) {
+        _broadcast('buddy.watchersUpdated', <String, Object?>{
+          'buddyId': buddyId,
+          'watchers': <Map<String, Object?>>[
+            for (final BuddyWatcher w in watchers) w.toJson(),
+          ],
+        });
+      };
+  }
+
+  String _mcpSecretForBuddy(Buddy buddy) {
+    final String key = '$kBuddyMcpSessionPrefix${buddy.id}';
+    final _McpCredential? existing = _mcpCredentialsBySession[key];
+    if (existing != null) return existing.secret;
+    final String secret = '${_uuid.v4()}${_uuid.v4()}';
+    _mcpCredentialsBySession[key] = (
+      secret: secret,
+      projectId: '',
+      cwd: p.dirname(buddy.dbPath),
+    );
+    return secret;
   }
 
   Future<void> _bind(String host, int port) async {
@@ -361,6 +442,27 @@ class SpeedDialServer {
       command: launch.command,
       args: launch.args,
     );
+    _buddies.mcpServersForBuddy = (Buddy buddy) {
+      final String sessionId = '$kBuddyMcpSessionPrefix${buddy.id}';
+      final String secret = _mcpSecretForBuddy(buddy);
+      final String cwd = p.dirname(buddy.dbPath);
+      return <Map<String, Object?>>[
+        <String, Object?>{
+          'name': kMcpServerName,
+          'command': launch.command,
+          'args': launch.args,
+          'env': <Map<String, String>>[
+            <String, String>{'name': kMcpDaemonUrlEnv, 'value': daemonUrl},
+            <String, String>{'name': kMcpSecretEnv, 'value': secret},
+            <String, String>{'name': kMcpSessionIdEnv, 'value': sessionId},
+            <String, String>{'name': kMcpSessionCwdEnv, 'value': cwd},
+          ],
+        },
+      ];
+    };
+    if (_ownsBuddies) {
+      await _buddies.restore();
+    }
     _oauth = McpOAuthService(
       store: _store,
       onChanged: (String serverId) => _reloadMcpScopes(
@@ -611,6 +713,25 @@ class SpeedDialServer {
       'git.mergeToBase' => _gitMergeToBase(params),
       'git.rebaseOntoBase' => _gitRebaseOntoBase(params),
       'git.sessionSummaries' => _gitSessionSummaries(params),
+      'buddies.list' => _buddiesList(),
+      'buddies.create' => _buddiesCreate(params),
+      'buddies.update' => _buddiesUpdate(params),
+      'buddies.delete' => _buddiesDelete(params),
+      'buddies.history' => _buddiesHistory(params),
+      'buddies.send' => _buddiesSend(params),
+      'buddies.cancel' => _buddiesCancel(params),
+      'buddies.markRead' => _buddiesMarkRead(params),
+      'buddies.nudge' => _buddiesNudge(params),
+      'buddies.probeModels' => _buddiesProbeModels(params),
+      'buddies.turns' => _buddiesTurns(params),
+      'buddies.memos.list' => _buddiesMemosList(params),
+      'buddies.memos.upsert' => _buddiesMemosUpsert(params),
+      'buddies.memos.delete' => _buddiesMemosDelete(params),
+      'buddies.watchers.list' => _buddiesWatchersList(params),
+      'buddies.watchers.approve' => _buddiesWatchersApprove(params),
+      'buddies.watchers.setEnabled' => _buddiesWatchersSetEnabled(params),
+      'buddies.watchers.delete' => _buddiesWatchersDelete(params),
+      'buddies.watchers.runNow' => _buddiesWatchersRunNow(params),
       _ => throw DaemonError(
         _kErrInvalidParams,
         'Unknown method: $method', // Unreachable: the peer answers -32601.
@@ -632,14 +753,29 @@ class SpeedDialServer {
     client.mcpProxy = LiveMcpProxy(
       servers: () => _store.listEnabledMcpServersFor(credential.projectId),
       cwd: credential.cwd,
-      currentCwd: () => _store.getSession(sessionId)?.cwd ?? credential.cwd,
+      currentCwd: () => sessionId.startsWith(kBuddyMcpSessionPrefix)
+          ? credential.cwd
+          : (_store.getSession(sessionId)?.cwd ?? credential.cwd),
       connector: _mcpConnector,
     );
     return <String, Object?>{'ok': true};
   }
 
+  String? _buddyIdFromMcpSession(String sessionId) =>
+      sessionId.startsWith(kBuddyMcpSessionPrefix)
+          ? sessionId.substring(kBuddyMcpSessionPrefix.length)
+          : null;
+
+  Future<String> _mcpWorkingDirectory(String sessionId) async {
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    if (buddyId != null) {
+      return _buddies.workspaceDirectory(buddyId);
+    }
+    return _engine.sessionWorkingDirectory(sessionId);
+  }
+
   Future<Object?> _mcpListTools(_Client client) async {
-    await _engine.sessionWorkingDirectory(client.mcpSessionId!);
+    await _mcpWorkingDirectory(client.mcpSessionId!);
     final McpProxyListResult result = await client.mcpProxy!.listTools();
     return <String, Object?>{
       'tools': result.tools,
@@ -657,7 +793,7 @@ class SpeedDialServer {
       final Map value => value.cast<String, Object?>(),
       _ => throw DaemonError(_kErrInvalidParams, 'arguments must be an object'),
     };
-    await _engine.sessionWorkingDirectory(client.mcpSessionId!);
+    await _mcpWorkingDirectory(client.mcpSessionId!);
     return client.mcpProxy!.callTool(name, arguments);
   }
 
@@ -795,7 +931,7 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpSessionContext(_Client client) async => <String, Object?>{
-    'cwd': await _engine.sessionWorkingDirectory(client.mcpSessionId!),
+    'cwd': await _mcpWorkingDirectory(client.mcpSessionId!),
   };
 
   Future<Object?> _mcpNewWorktree(
@@ -838,12 +974,22 @@ class SpeedDialServer {
         'image exceeds $kMaxAttachmentBytes decoded bytes',
       );
     }
-    await _engine.displayImage(
-      client.mcpSessionId!,
-      name: name,
-      mimeType: mimeType,
-      data: data,
-    );
+    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    if (buddyId != null) {
+      await _buddies.displayImage(
+        buddyId,
+        name: name,
+        mimeType: mimeType,
+        data: data,
+      );
+    } else {
+      await _engine.displayImage(
+        client.mcpSessionId!,
+        name: name,
+        mimeType: mimeType,
+        data: data,
+      );
+    }
     return <String, Object?>{'ok': true};
   }
 
@@ -865,7 +1011,12 @@ class SpeedDialServer {
     } on ExplainerException catch (error) {
       throw DaemonError(_kErrInvalidParams, error.toString());
     }
-    await _engine.showExplainer(client.mcpSessionId!, document.spec);
+    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    if (buddyId != null) {
+      await _buddies.showExplainer(buddyId, document.spec);
+    } else {
+      await _engine.showExplainer(client.mcpSessionId!, document.spec);
+    }
     return <String, Object?>{'ok': true};
   }
 
@@ -1765,6 +1916,17 @@ class SpeedDialServer {
   Object? _attachmentsRead(Map<String, Object?> params) {
     final sessionId = _requiredString(params, 'sessionId');
     final attachmentId = _requiredString(params, 'attachmentId');
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    if (buddyId != null) {
+      final AttachmentData? data = _buddies.readAttachment(
+        buddyId,
+        attachmentId,
+      );
+      if (data == null) {
+        throw DaemonError(kErrNotFound, 'Unknown attachment: $attachmentId');
+      }
+      return <String, Object?>{'attachment': data.toJson()};
+    }
     if (_store.getSession(sessionId) == null) {
       throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
     }
@@ -2380,6 +2542,269 @@ class SpeedDialServer {
           .map((summary) => summary.toJson())
           .toList(growable: false),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // buddies.*
+  // -------------------------------------------------------------------------
+
+  Object? _buddiesList() => <String, Object?>{
+    'buddies': <Map<String, Object?>>[
+      for (final Buddy buddy in _buddies.listBuddies()) buddy.toJson(),
+    ],
+  };
+
+  Future<Object?> _buddiesCreate(Map<String, Object?> params) async {
+    final String name = _requiredString(params, 'name');
+    final String providerId = _requiredString(params, 'providerId');
+    final String persona = params['persona'] as String? ?? '';
+    final String? model = params['model'] as String?;
+    final String? thinkingLevel = params['thinkingLevel'] as String?;
+    final int heartbeatMinutes =
+        _optionalInt(params, 'heartbeatMinutes') ??
+        kDefaultBuddyHeartbeatMinutes;
+    final int sessionIdleMinutes =
+        _optionalInt(params, 'sessionIdleMinutes') ??
+        kDefaultBuddySessionIdleMinutes;
+    final int maxContextTokens =
+        _optionalInt(params, 'maxContextTokens') ??
+        kDefaultBuddyMaxContextTokens;
+    final int maxSessionTurns =
+        _optionalInt(params, 'maxSessionTurns') ?? kDefaultBuddyMaxSessionTurns;
+    final String? quietHoursStart = params['quietHoursStart'] as String?;
+    final String? quietHoursEnd = params['quietHoursEnd'] as String?;
+    final bool autoApproveWatchers =
+        params['autoApproveWatchers'] as bool? ?? false;
+    final Buddy buddy = await _buddies.createBuddy(
+      name: name,
+      providerId: providerId,
+      persona: persona,
+      model: model,
+      thinkingLevel: thinkingLevel,
+      heartbeatMinutes: heartbeatMinutes,
+      sessionIdleMinutes: sessionIdleMinutes,
+      maxContextTokens: maxContextTokens,
+      maxSessionTurns: maxSessionTurns,
+      quietHoursStart: quietHoursStart,
+      quietHoursEnd: quietHoursEnd,
+      autoApproveWatchers: autoApproveWatchers,
+    );
+    return <String, Object?>{'buddy': buddy.toJson()};
+  }
+
+  Future<Object?> _buddiesUpdate(Map<String, Object?> params) async {
+    final String buddyId = _requiredString(params, 'buddyId');
+    final bool clearModel =
+        params.containsKey('model') && params['model'] == null;
+    final bool clearThinking =
+        params.containsKey('thinkingLevel') && params['thinkingLevel'] == null;
+    final bool clearQuiet =
+        (params.containsKey('quietHoursStart') &&
+            params['quietHoursStart'] == null) ||
+        (params.containsKey('quietHoursEnd') &&
+            params['quietHoursEnd'] == null);
+    final Buddy buddy = await _buddies.updateBuddy(
+      buddyId,
+      name: params['name'] as String?,
+      persona: params['persona'] as String?,
+      providerId: params['providerId'] as String?,
+      clearModel: clearModel,
+      model: params['model'] as String?,
+      clearThinkingLevel: clearThinking,
+      thinkingLevel: params['thinkingLevel'] as String?,
+      heartbeatMinutes: _optionalInt(params, 'heartbeatMinutes'),
+      sessionIdleMinutes: _optionalInt(params, 'sessionIdleMinutes'),
+      maxContextTokens: _optionalInt(params, 'maxContextTokens'),
+      maxSessionTurns: _optionalInt(params, 'maxSessionTurns'),
+      clearQuietHours: clearQuiet,
+      quietHoursStart: params['quietHoursStart'] as String?,
+      quietHoursEnd: params['quietHoursEnd'] as String?,
+      autoApproveWatchers: params['autoApproveWatchers'] as bool?,
+      paused: params['paused'] as bool?,
+    );
+    return <String, Object?>{'buddy': buddy.toJson()};
+  }
+
+  Future<Object?> _buddiesDelete(Map<String, Object?> params) async {
+    await _buddies.deleteBuddy(_requiredString(params, 'buddyId'));
+    return const <String, Object?>{};
+  }
+
+  Object? _buddiesHistory(Map<String, Object?> params) {
+    final String buddyId = _requiredString(params, 'buddyId');
+    final int? beforeSeq = _optionalInt(params, 'beforeSeq');
+    final int limit = _optionalInt(params, 'limit') ?? 200;
+    final bool includeSilent = params['includeSilent'] as bool? ?? false;
+    final BuddyHistoryPage page = _buddies.history(
+      buddyId,
+      beforeSeq: beforeSeq,
+      limit: limit,
+      includeSilent: includeSilent,
+    );
+    return page.toJson();
+  }
+
+  Future<Object?> _buddiesSend(Map<String, Object?> params) async {
+    final String buddyId = _requiredString(params, 'buddyId');
+    final String text = params['text'] as String? ?? '';
+    final List<OutgoingAttachment> attachments = <OutgoingAttachment>[];
+    final Object? rawAttachments = params['attachments'];
+    if (rawAttachments is List) {
+      for (final Object? item in rawAttachments) {
+        if (item is! Map) {
+          throw DaemonError(
+            _kErrInvalidParams,
+            'attachments entries must be objects',
+          );
+        }
+        attachments.add(
+          OutgoingAttachment.fromJson(item.cast<String, Object?>()),
+        );
+      }
+    }
+    final int seq = await _buddies.sendMessage(
+      buddyId,
+      text: text,
+      attachments: attachments,
+    );
+    return <String, Object?>{'seq': seq};
+  }
+
+  Future<Object?> _buddiesCancel(Map<String, Object?> params) async {
+    await _buddies.cancel(_requiredString(params, 'buddyId'));
+    return const <String, Object?>{};
+  }
+
+  Object? _buddiesMarkRead(Map<String, Object?> params) {
+    final Buddy buddy = _buddies.markRead(_requiredString(params, 'buddyId'));
+    return <String, Object?>{'buddy': buddy.toJson()};
+  }
+
+  Future<Object?> _buddiesNudge(Map<String, Object?> params) async {
+    await _buddies.nudge(_requiredString(params, 'buddyId'));
+    return const <String, Object?>{};
+  }
+
+  Future<Object?> _buddiesProbeModels(Map<String, Object?> params) async {
+    final Buddy buddy = await _buddies.probeModels(
+      _requiredString(params, 'buddyId'),
+    );
+    return <String, Object?>{'buddy': buddy.toJson()};
+  }
+
+  Object? _buddiesTurns(Map<String, Object?> params) {
+    final String buddyId = _requiredString(params, 'buddyId');
+    final int limit = _optionalInt(params, 'limit') ?? 50;
+    final List<BuddyTurn> turns = _buddies.listTurns(buddyId, limit: limit);
+    return <String, Object?>{
+      'turns': <Map<String, Object?>>[
+        for (final BuddyTurn turn in turns) turn.toJson(),
+      ],
+    };
+  }
+
+  Object? _buddiesMemosList(Map<String, Object?> params) {
+    final List<BuddyMemo> memos = _buddies.listMemos(
+      _requiredString(params, 'buddyId'),
+    );
+    return <String, Object?>{
+      'memos': <Map<String, Object?>>[
+        for (final BuddyMemo memo in memos) memo.toJson(),
+      ],
+    };
+  }
+
+  Object? _buddiesMemosUpsert(Map<String, Object?> params) {
+    final String buddyId = _requiredString(params, 'buddyId');
+    final int? id = _optionalInt(params, 'id');
+    final String? key = params['key'] as String?;
+    final String content = _requiredString(params, 'content');
+    final String? rawExpires = params['expiresAt'] as String?;
+    DateTime? expiresAt;
+    if (rawExpires != null && rawExpires.isNotEmpty) {
+      try {
+        expiresAt = DateTime.parse(rawExpires).toUtc();
+      } on FormatException {
+        throw DaemonError(_kErrInvalidParams, 'Invalid expiresAt timestamp');
+      }
+    }
+    final BuddyMemo memo = _buddies.upsertMemo(
+      buddyId,
+      id: id,
+      key: key,
+      content: content,
+      expiresAt: expiresAt,
+    );
+    return <String, Object?>{'memo': memo.toJson()};
+  }
+
+  Object? _buddiesMemosDelete(Map<String, Object?> params) {
+    final String buddyId = _requiredString(params, 'buddyId');
+    final int? memoId = _optionalInt(params, 'memoId');
+    if (memoId == null) {
+      throw DaemonError(_kErrInvalidParams, 'Missing or invalid parameter: memoId');
+    }
+    _buddies.deleteMemo(buddyId, memoId);
+    return const <String, Object?>{};
+  }
+
+  Object? _buddiesWatchersList(Map<String, Object?> params) {
+    final List<BuddyWatcher> watchers = _buddies.listWatchers(
+      _requiredString(params, 'buddyId'),
+    );
+    return <String, Object?>{
+      'watchers': <Map<String, Object?>>[
+        for (final BuddyWatcher w in watchers) w.toJson(),
+      ],
+    };
+  }
+
+  Object? _buddiesWatchersApprove(Map<String, Object?> params) {
+    final BuddyWatcher watcher = _buddies.approveWatcher(
+      _requiredString(params, 'buddyId'),
+      _requiredString(params, 'watcherId'),
+    );
+    return <String, Object?>{'watcher': watcher.toJson()};
+  }
+
+  Object? _buddiesWatchersSetEnabled(Map<String, Object?> params) {
+    final Object? enabled = params['enabled'];
+    if (enabled is! bool) {
+      throw DaemonError(_kErrInvalidParams, 'Missing or invalid parameter: enabled');
+    }
+    final BuddyWatcher watcher = _buddies.setWatcherEnabled(
+      _requiredString(params, 'buddyId'),
+      _requiredString(params, 'watcherId'),
+      enabled,
+    );
+    return <String, Object?>{'watcher': watcher.toJson()};
+  }
+
+  Object? _buddiesWatchersDelete(Map<String, Object?> params) {
+    _buddies.deleteWatcher(
+      _requiredString(params, 'buddyId'),
+      _requiredString(params, 'watcherId'),
+    );
+    return const <String, Object?>{};
+  }
+
+  Future<Object?> _buddiesWatchersRunNow(Map<String, Object?> params) async {
+    final ({BuddyWatcher watcher, bool matched}) result = await _buddies
+        .runWatcherNow(
+          _requiredString(params, 'buddyId'),
+          _requiredString(params, 'watcherId'),
+        );
+    return <String, Object?>{
+      'watcher': result.watcher.toJson(),
+      'matched': result.matched,
+    };
+  }
+
+  int? _optionalInt(Map<String, Object?> params, String key) {
+    final Object? value = params[key];
+    if (value == null) return null;
+    if (value is int) return value;
+    throw DaemonError(_kErrInvalidParams, 'Invalid integer parameter: $key');
   }
 
   // -------------------------------------------------------------------------

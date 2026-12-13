@@ -4,6 +4,8 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 import '../../scope.dart';
 import '../../state/projects_store.dart';
 import '../../state/settings_store.dart';
+import '../buddy/buddy_config_page.dart';
+import '../buddy/buddy_status_glyph.dart';
 import '../connection_status_indicator.dart';
 import '../segmented_tab_bar.dart';
 import '../toast.dart';
@@ -283,6 +285,8 @@ class _SessionsTab extends StatelessWidget {
                 ),
               ),
             const Divider(height: 1),
+            _BuddiesSection(onBuddySelected: onSessionCreated),
+            const Divider(height: 1),
             Expanded(child: _ProjectTree(onSessionCreated: onSessionCreated)),
           ],
         );
@@ -305,6 +309,7 @@ class _SessionsTab extends StatelessWidget {
     try {
       await data.projects.refresh(endpoint.id);
       await data.sessions.refresh(endpoint.id);
+      await data.buddies.refresh(endpoint.id);
     } on Object catch (e) {
       // Unregistered daemons (e.g. freshly added, not yet wired up) surface
       // here; the stores keep their own errors, the rail stays usable.
@@ -1291,6 +1296,196 @@ class _DaemonDialogState extends State<_DaemonDialog> {
           child: Text(editing ? 'Save' : 'Add'),
         ),
       ],
+    );
+  }
+}
+
+/// Buddies list for the currently selected daemon, rendered above Projects.
+class _BuddiesSection extends StatefulWidget {
+  const _BuddiesSection({this.onBuddySelected});
+
+  final VoidCallback? onBuddySelected;
+
+  @override
+  State<_BuddiesSection> createState() => _BuddiesSectionState();
+}
+
+class _BuddiesSectionState extends State<_BuddiesSection> {
+  final Set<String> _loadedDaemons = <String>{};
+
+  void _ensureLoaded(AppData data, String daemonId) {
+    if (data.connections.isDisabled(daemonId)) return;
+    if (!_loadedDaemons.add(daemonId)) return;
+    Future<void>.microtask(() {
+      if (!mounted) return;
+      data.buddies.refresh(daemonId).catchError((Object _) {});
+    });
+  }
+
+  Future<void> _createBuddy(BuildContext context, String daemonId) async {
+    final AppData data = AppScope.of(context);
+    final Buddy? created = await Navigator.of(context).push<Buddy>(
+      MaterialPageRoute<Buddy>(
+        builder: (BuildContext _) =>
+            AppScope(data: data, child: BuddyConfigPage(daemonId: daemonId)),
+      ),
+    );
+    if (created != null && mounted) {
+      data.selection.selectBuddy(daemonId: daemonId, buddyId: created.id);
+      widget.onBuddySelected?.call();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[
+        data.selection,
+        data.connections,
+        data.buddies,
+      ]),
+      builder: (BuildContext context, Widget? _) {
+        final String? daemonId = data.selection.selectedDaemonId;
+        if (daemonId == null || data.connections.isDisabled(daemonId)) {
+          return const SizedBox.shrink();
+        }
+        _ensureLoaded(data, daemonId);
+        final List<Buddy> buddies = data.buddies.buddiesFor(daemonId);
+        final bool dormant = data.connections.statusOf(daemonId).outOfReach;
+        final String? selectedBuddyId = data.selection.selectedBuddyId;
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'Buddies',
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: const Key('add-buddy'),
+                    tooltip: 'New Buddy',
+                    icon: const Icon(Icons.add, size: 18),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: dormant
+                        ? null
+                        : () => _createBuddy(context, daemonId),
+                  ),
+                ],
+              ),
+            ),
+            if (buddies.isEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Text(
+                  'No buddies yet',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 168),
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.only(bottom: 6),
+                  itemCount: buddies.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    final Buddy buddy = buddies[index];
+                    final bool selected = selectedBuddyId == buddy.id;
+                    return Material(
+                      color: selected
+                          ? scheme.secondaryContainer.withValues(alpha: 0.65)
+                          : Colors.transparent,
+                      child: InkWell(
+                        key: Key('buddy-row-${buddy.id}'),
+                        onTap: () {
+                          data.selection.selectBuddy(
+                            daemonId: daemonId,
+                            buddyId: buddy.id,
+                          );
+                          widget.onBuddySelected?.call();
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              BuddyStatusGlyph(
+                                status: buddy.status,
+                                size: 15,
+                                dormant: dormant,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  buddy.name,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.bodyMedium
+                                      ?.copyWith(
+                                        fontWeight: selected
+                                            ? FontWeight.w600
+                                            : FontWeight.normal,
+                                      ),
+                                ),
+                              ),
+                              if (buddy.pendingWatcherApprovals > 0)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 6),
+                                  child: Tooltip(
+                                    message:
+                                        '${buddy.pendingWatcherApprovals} watcher(s) awaiting approval',
+                                    child: Icon(
+                                      Icons.shield_outlined,
+                                      size: 14,
+                                      color: scheme.tertiary,
+                                    ),
+                                  ),
+                                ),
+                              if (buddy.unreadCount > 0)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 6),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: scheme.primary,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    '${buddy.unreadCount}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(color: scheme.onPrimary),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }

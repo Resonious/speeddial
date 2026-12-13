@@ -241,6 +241,19 @@ lib/src/harnesses/  HarnessService detects supported installed CLIs
                     runs their native update commands. Daemon-managed
                     environment values are overlaid on probes, updates, and new
                     agent processes.
+lib/src/buddy/      Multi-Buddy proactive companion engine (`BuddyEngine`, `BuddyStore`,
+                    `watcher_runner.dart`, `buddy_prompt.dart`). Each Buddy owns an
+                    isolated `<db-dir>/buddies/<id>/buddy.db` (WAL, `busy_timeout = 5000`,
+                    `STRICT` tables, FTS5 `messages_fts`, `memos`, `watchers`, `turns`,
+                    `events`, `attachments`) that agents may query and modify directly.
+                    Trusted config and watcher-script SHA-256 approvals live in
+                    `speeddial.db`. Sessions always run in `yolo` mode, use native
+                    boot system-prompt appends where supported (Claude, Codex, Ante)
+                    or a hidden first-turn preamble otherwise, rotate on idle/token/turn
+                    limits, support `NO_REPLY` silent heartbeats plus direct `messages`
+                    inserts, receive the built-in `speeddial` MCP bridge (daemon-wide
+                    profiles + search/image/explainer), and keep `DaemonAutoUpdate`
+                    busy while running.
 lib/src/engine/     SessionEngine owns live AgentClient processes per session, maps
                     transport updates to protocol SessionEvents, assigns seq, persists
                     via SessionStore, and broadcasts to listeners. It preserves provider

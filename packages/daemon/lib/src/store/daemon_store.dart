@@ -55,6 +55,56 @@ typedef StoredMcpServer = ({
   Map<String, String> secrets,
 });
 
+/// Daemon-trusted configuration for one Buddy persisted in `speeddial.db`.
+///
+/// Guardrails (`heartbeatMinutes`, `autoApproveWatchers`, `paused`, etc.) and
+/// watcher-script approval hashes live here rather than inside `buddy.db` so
+/// an agent with direct SQLite access to `buddy.db` cannot self-approve
+/// scripts or disable safety limits.
+class StoredBuddyConfig {
+  const StoredBuddyConfig({
+    required this.id,
+    required this.name,
+    required this.persona,
+    required this.providerId,
+    required this.model,
+    required this.models,
+    required this.thinkingLevel,
+    required this.thinkingLevels,
+    required this.heartbeatMinutes,
+    required this.sessionIdleMinutes,
+    required this.maxContextTokens,
+    required this.maxSessionTurns,
+    required this.quietHoursStart,
+    required this.quietHoursEnd,
+    required this.autoApproveWatchers,
+    required this.paused,
+    required this.unreadCount,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String name;
+  final String persona;
+  final String providerId;
+  final String? model;
+  final List<String> models;
+  final String? thinkingLevel;
+  final List<String> thinkingLevels;
+  final int heartbeatMinutes;
+  final int sessionIdleMinutes;
+  final int maxContextTokens;
+  final int maxSessionTurns;
+  final String? quietHoursStart;
+  final String? quietHoursEnd;
+  final bool autoApproveWatchers;
+  final bool paused;
+  final int unreadCount;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+}
+
 /// Daemon-only OAuth state. Token and client-secret values never cross the
 /// public wire API.
 class StoredMcpOAuth {
@@ -127,6 +177,9 @@ class DaemonStore {
       filesPath = path == ':memory:' || path.isEmpty
           ? Directory.systemTemp.createTempSync('speeddial_files_').path
           : p.join(p.dirname(path), 'files') {
+    buddiesPath = _ownsFiles
+        ? p.join(filesPath, 'buddies')
+        : p.join(p.dirname(path), 'buddies');
     _init();
     _restrictDatabasePermissions(path);
     _restrictFilesPermissions();
@@ -139,6 +192,9 @@ class DaemonStore {
   /// Directory for file-backed attachments (`attachments/`) and staged
   /// chunked uploads (`uploads/`).
   final String filesPath;
+
+  /// Root directory holding per-Buddy workspaces (`<buddiesPath>/<id>/buddy.db`).
+  late final String buddiesPath;
   late final SessionSearchIndex _search;
 
   void _init() {
@@ -417,6 +473,38 @@ class DaemonStore {
       CREATE TABLE IF NOT EXISTS daemon_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+    ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS buddies (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        persona TEXT NOT NULL DEFAULT '',
+        provider_id TEXT NOT NULL,
+        model TEXT,
+        models TEXT NOT NULL DEFAULT '[]',
+        thinking_level TEXT,
+        thinking_levels TEXT NOT NULL DEFAULT '[]',
+        heartbeat_minutes INTEGER NOT NULL DEFAULT 60,
+        session_idle_minutes INTEGER NOT NULL DEFAULT 30,
+        max_context_tokens INTEGER NOT NULL DEFAULT 100000,
+        max_session_turns INTEGER NOT NULL DEFAULT 20,
+        quiet_hours_start TEXT,
+        quiet_hours_end TEXT,
+        auto_approve_watchers INTEGER NOT NULL DEFAULT 0,
+        paused INTEGER NOT NULL DEFAULT 0,
+        unread_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS buddy_watcher_approvals (
+        buddy_id TEXT NOT NULL REFERENCES buddies(id) ON DELETE CASCADE,
+        watcher_id TEXT NOT NULL,
+        script_sha256 TEXT NOT NULL,
+        approved_at INTEGER NOT NULL,
+        PRIMARY KEY (buddy_id, watcher_id)
       );
     ''');
     final bool hasPullRequestClaims = _db.select(
@@ -2068,6 +2156,186 @@ class DaemonStore {
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
   }
+
+  // -------------------------------------------------------------------------
+  // Buddies (trusted daemon-side config & watcher approval hashes)
+  // -------------------------------------------------------------------------
+
+  List<StoredBuddyConfig> listBuddyConfigs() {
+    final ResultSet rows = _db.select(
+      'SELECT * FROM buddies ORDER BY created_at ASC, id ASC',
+    );
+    return <StoredBuddyConfig>[
+      for (final Row row in rows) _buddyConfigFromRow(row),
+    ];
+  }
+
+  StoredBuddyConfig? getBuddyConfig(String id) {
+    final ResultSet rows = _db.select(
+      'SELECT * FROM buddies WHERE id = ?',
+      <Object?>[id],
+    );
+    if (rows.isEmpty) return null;
+    return _buddyConfigFromRow(rows.first);
+  }
+
+  void insertBuddyConfig(StoredBuddyConfig config) {
+    _db.execute(
+      '''
+      INSERT INTO buddies (
+        id, name, persona, provider_id, model, models, thinking_level,
+        thinking_levels, heartbeat_minutes, session_idle_minutes,
+        max_context_tokens, max_session_turns, quiet_hours_start,
+        quiet_hours_end, auto_approve_watchers, paused, unread_count,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ''',
+      <Object?>[
+        config.id,
+        config.name,
+        config.persona,
+        config.providerId,
+        config.model,
+        jsonEncode(config.models),
+        config.thinkingLevel,
+        jsonEncode(config.thinkingLevels),
+        config.heartbeatMinutes,
+        config.sessionIdleMinutes,
+        config.maxContextTokens,
+        config.maxSessionTurns,
+        config.quietHoursStart,
+        config.quietHoursEnd,
+        config.autoApproveWatchers ? 1 : 0,
+        config.paused ? 1 : 0,
+        config.unreadCount,
+        _ts(config.createdAt),
+        _ts(config.updatedAt),
+      ],
+    );
+  }
+
+  void updateBuddyConfig(StoredBuddyConfig config) {
+    _db.execute(
+      '''
+      UPDATE buddies SET
+        name = ?, persona = ?, provider_id = ?, model = ?, models = ?,
+        thinking_level = ?, thinking_levels = ?, heartbeat_minutes = ?,
+        session_idle_minutes = ?, max_context_tokens = ?, max_session_turns = ?,
+        quiet_hours_start = ?, quiet_hours_end = ?, auto_approve_watchers = ?,
+        paused = ?, unread_count = ?, updated_at = ?
+      WHERE id = ?
+      ''',
+      <Object?>[
+        config.name,
+        config.persona,
+        config.providerId,
+        config.model,
+        jsonEncode(config.models),
+        config.thinkingLevel,
+        jsonEncode(config.thinkingLevels),
+        config.heartbeatMinutes,
+        config.sessionIdleMinutes,
+        config.maxContextTokens,
+        config.maxSessionTurns,
+        config.quietHoursStart,
+        config.quietHoursEnd,
+        config.autoApproveWatchers ? 1 : 0,
+        config.paused ? 1 : 0,
+        config.unreadCount,
+        _ts(config.updatedAt),
+        config.id,
+      ],
+    );
+  }
+
+  void incrementBuddyUnread(String id, {int delta = 1}) {
+    _db.execute(
+      'UPDATE buddies SET unread_count = unread_count + ?, updated_at = ? WHERE id = ?',
+      <Object?>[delta, _ts(DateTime.now().toUtc()), id],
+    );
+  }
+
+  void clearBuddyUnread(String id) {
+    _db.execute(
+      'UPDATE buddies SET unread_count = 0, updated_at = ? WHERE id = ?',
+      <Object?>[_ts(DateTime.now().toUtc()), id],
+    );
+  }
+
+  bool deleteBuddyConfig(String id) {
+    _db.execute('DELETE FROM buddies WHERE id = ?', <Object?>[id]);
+    return _db.updatedRows > 0;
+  }
+
+  Map<String, String> listBuddyWatcherApprovals(String buddyId) {
+    final ResultSet rows = _db.select(
+      'SELECT watcher_id, script_sha256 FROM buddy_watcher_approvals WHERE buddy_id = ?',
+      <Object?>[buddyId],
+    );
+    return <String, String>{
+      for (final Row row in rows)
+        row['watcher_id']! as String: row['script_sha256']! as String,
+    };
+  }
+
+  String? getBuddyWatcherApprovalHash(String buddyId, String watcherId) {
+    final ResultSet rows = _db.select(
+      'SELECT script_sha256 FROM buddy_watcher_approvals WHERE buddy_id = ? AND watcher_id = ?',
+      <Object?>[buddyId, watcherId],
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['script_sha256'] as String?;
+  }
+
+  void setBuddyWatcherApprovalHash(
+    String buddyId,
+    String watcherId,
+    String scriptSha256,
+  ) {
+    _db.execute(
+      '''
+      INSERT INTO buddy_watcher_approvals (buddy_id, watcher_id, script_sha256, approved_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(buddy_id, watcher_id) DO UPDATE SET
+        script_sha256 = excluded.script_sha256,
+        approved_at = excluded.approved_at
+      ''',
+      <Object?>[buddyId, watcherId, scriptSha256, _ts(DateTime.now().toUtc())],
+    );
+  }
+
+  void deleteBuddyWatcherApproval(String buddyId, String watcherId) {
+    _db.execute(
+      'DELETE FROM buddy_watcher_approvals WHERE buddy_id = ? AND watcher_id = ?',
+      <Object?>[buddyId, watcherId],
+    );
+  }
+
+  static StoredBuddyConfig _buddyConfigFromRow(Row row) => StoredBuddyConfig(
+    id: row['id']! as String,
+    name: row['name']! as String,
+    persona: row['persona'] as String? ?? '',
+    providerId: row['provider_id']! as String,
+    model: row['model'] as String?,
+    models: _models(row['models'] as String?),
+    thinkingLevel: row['thinking_level'] as String?,
+    thinkingLevels: _thinkingLevels(row['thinking_levels'] as String?),
+    heartbeatMinutes:
+        row['heartbeat_minutes'] as int? ?? kDefaultBuddyHeartbeatMinutes,
+    sessionIdleMinutes:
+        row['session_idle_minutes'] as int? ?? kDefaultBuddySessionIdleMinutes,
+    maxContextTokens:
+        row['max_context_tokens'] as int? ?? kDefaultBuddyMaxContextTokens,
+    maxSessionTurns:
+        row['max_session_turns'] as int? ?? kDefaultBuddyMaxSessionTurns,
+    quietHoursStart: row['quiet_hours_start'] as String?,
+    quietHoursEnd: row['quiet_hours_end'] as String?,
+    autoApproveWatchers: (row['auto_approve_watchers'] as int? ?? 0) != 0,
+    paused: (row['paused'] as int? ?? 0) != 0,
+    unreadCount: row['unread_count'] as int? ?? 0,
+    createdAt: _fromTs(row['created_at']! as int),
+    updatedAt: _fromTs(row['updated_at']! as int),
+  );
 
   static int _ts(DateTime value) => value.toUtc().microsecondsSinceEpoch;
 

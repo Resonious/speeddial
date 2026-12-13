@@ -16,6 +16,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'buddy/buddy_engine.dart';
 import 'client.dart';
 import 'daemon_config.dart';
 import 'engine/session_engine.dart';
@@ -29,10 +30,17 @@ import 'store/daemon_store.dart';
 /// A SpeedDial daemon running in the current process, driven directly by the
 /// embedding app instead of the CLI.
 class LocalDaemon {
-  LocalDaemon._(this._server, this._engine, this._store, this._bindHost);
+  LocalDaemon._(
+    this._server,
+    this._engine,
+    this._buddies,
+    this._store,
+    this._bindHost,
+  );
 
   final SpeedDialServer _server;
   final SessionEngine _engine;
+  final BuddyEngine _buddies;
   final DaemonStore _store;
   final String _bindHost;
 
@@ -120,33 +128,38 @@ class LocalDaemon {
       autoArchiveKeep: config.autoArchiveKeep,
       autoSleepAfter: Duration(minutes: effectiveAutoSleepMinutes),
     );
+    final buddies = BuddyEngine(store: store, providers: providers);
     final pr = PrService();
 
     final SpeedDialServer server;
     try {
       await engine.restore();
+      await buddies.restore();
       server = await SpeedDialServer.bind(
         host: host,
         port: port,
         engine: engine,
         store: store,
         providers: providers,
+        buddies: buddies,
         authToken: token.isEmpty ? null : token,
         git: git,
         pr: pr,
       );
     } on Object {
+      await buddies.dispose();
       await engine.dispose();
       store.dispose();
       rethrow;
     }
 
-    return LocalDaemon._(server, engine, store, host);
+    return LocalDaemon._(server, engine, buddies, store, host);
   }
 
   /// Shuts the daemon down: disposes the engine (kills agent processes),
   /// closes the server, disposes the store. Idempotent.
   Future<void> stop() async {
+    await _buddies.dispose();
     await _engine.dispose();
     await _server.close();
     _store.dispose();

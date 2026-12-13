@@ -4,6 +4,7 @@ library;
 
 export 'src/errors.dart';
 export 'src/archive.dart';
+export 'src/buddy.dart';
 export 'src/models.dart';
 export 'src/notes.dart';
 export 'src/queue.dart';

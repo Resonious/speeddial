@@ -55,6 +55,7 @@ Every effect marks something that actually happened. Reuse these before writing 
 | History loading | A ghost of the conversation under a warm glint; dims and stills on failure | `chat/history_skeleton.dart` |
 | Landing at the bottom | Sparks fly up off the bottom edge | `chat/landing_sparks.dart` |
 | New activity below while scrolled up | Jump button flares like a fanned ember; rises in and sinks out | `chat/latest_button.dart` |
+| Buddy checking in / speaking / awaiting approval | Quiet heartbeat checks burn as a low blue pilot light (`FlameIntensity.pilot`), extinguishing silently on `NO_REPLY` and flaring to a full flame only when Buddy speaks; idle Buddies show a steady hollow ember ring, paused Buddies a muted ring, pending watcher approvals a steady amber callout border; reduced motion and daemon-unreachable states hold still | `buddy/buddy_status_glyph.dart`, `buddy/buddy_chat_pane.dart`, `buddy/buddy_right_panel.dart` |
 
 ## Palette
 

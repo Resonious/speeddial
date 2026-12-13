@@ -31,6 +31,8 @@ class AnteClient implements AgentClient, NativeCommandClient {
     required String cwd,
     List<String>? catalogCommand,
     Map<String, String>? environment,
+    String? systemPromptAppend,
+    bool includeSessionSummaryInstruction = true,
     AgentPermissionHandler? requestPermission,
     AgentQuestionHandler? requestQuestions,
     this.onTurnStarted,
@@ -42,6 +44,10 @@ class AnteClient implements AgentClient, NativeCommandClient {
        _cwd = cwd, // ignore: prefer_initializing_formals — public API name
        // ignore: prefer_initializing_formals — public API name
        _environment = environment,
+       // ignore: prefer_initializing_formals — public API name
+       _systemPromptAppend = systemPromptAppend,
+       // ignore: prefer_initializing_formals — public API name
+       _includeSessionSummaryInstruction = includeSessionSummaryInstruction,
        _permissionHandler = requestPermission,
        _questionHandler = requestQuestions {
     if (_command.isEmpty) {
@@ -56,6 +62,8 @@ class AnteClient implements AgentClient, NativeCommandClient {
   final Map<String, Completer<Map<String, Object?>>> _controlWaiters = {};
   final String _cwd;
   final Map<String, String>? _environment;
+  final String? _systemPromptAppend;
+  final bool _includeSessionSummaryInstruction;
   final AgentPermissionHandler? _permissionHandler;
   final AgentQuestionHandler? _questionHandler;
   Completer<void>? _questionExpired;
@@ -159,21 +167,30 @@ class AnteClient implements AgentClient, NativeCommandClient {
     await initialized;
     await _ensureStarted(mcpServers);
     final List<_AnteCatalogProvider> catalog = await _catalogFuture;
+    final bool hasCustomSystemPrompt =
+        _systemPromptAppend != null && _systemPromptAppend.isNotEmpty;
+    final List<String> appendPromptParts =
+        (_hasSpeedDialMcp || hasCustomSystemPrompt)
+        ? <String>[
+            if (_settingsAppendSystemPrompt case final String existing
+                when existing.isNotEmpty)
+              existing,
+            if (hasCustomSystemPrompt) _systemPromptAppend,
+            if (_hasSpeedDialMcp &&
+                _includeSessionSummaryInstruction &&
+                !(_settingsAppendSystemPrompt?.contains(
+                      kSessionSummaryInstruction,
+                    ) ??
+                    false))
+              kSessionSummaryInstruction,
+          ]
+        : const <String>[];
     final Map<String, Object?> config = <String, Object?>{
       'cwd': cwd,
       'permission_mode': yolo ? 'yolo' : 'strict',
       if (shortPrompt) 'short_prompt': true,
-      if (_hasSpeedDialMcp)
-        'append_system_prompt': <String>[
-          if (_settingsAppendSystemPrompt case final String existing
-              when existing.isNotEmpty)
-            existing,
-          if (!(_settingsAppendSystemPrompt?.contains(
-                kSessionSummaryInstruction,
-              ) ??
-              false))
-            kSessionSummaryInstruction,
-        ].join('\n\n'),
+      if (appendPromptParts.isNotEmpty)
+        'append_system_prompt': appendPromptParts.join('\n\n'),
     };
     // Seed the Ante settings default when the caller did not pick a model:
     // serve mode otherwise resolves the subscription instead of the

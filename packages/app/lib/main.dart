@@ -135,6 +135,11 @@ Future<void> _connectAndRefreshSessions(AppData data) async {
     } on Object catch (error) {
       debugPrint('Initial session refresh failed for ${endpoint.id}: $error');
     }
+    try {
+      await data.buddies.refresh(endpoint.id);
+    } on Object catch (error) {
+      debugPrint('Initial buddy refresh failed for ${endpoint.id}: $error');
+    }
   }
 }
 

@@ -11,6 +11,8 @@ import '../scope.dart';
 import '../state/notes_store.dart';
 import '../state/settings_store.dart';
 import '../theme.dart';
+import 'buddy/buddy_chat_pane.dart';
+import 'buddy/buddy_right_panel.dart';
 import 'chat/chat_pane.dart';
 import 'chat/typed_text.dart';
 import 'connection_status_indicator.dart';
@@ -452,9 +454,14 @@ class _ShellState extends State<_Shell> {
                                     ),
                                   ),
                                 Expanded(
-                                  child: ChatPane(
-                                    key: _chatPaneKey,
+                                  child: _CenterPane(
+                                    chatPaneKey: _chatPaneKey,
                                     composerFocusNode: _composerFocusNode,
+                                    onOpenWatchers: () {
+                                      if (!_rightOpen) {
+                                        setState(() => _rightOpen = true);
+                                      }
+                                    },
                                   ),
                                 ),
                                 if (_rightOpen)
@@ -462,7 +469,7 @@ class _ShellState extends State<_Shell> {
                                 if (_rightOpen)
                                   const SizedBox(
                                     width: _rightPanelWidth,
-                                    child: RightPanel(),
+                                    child: _RightPaneSlot(),
                                   ),
                               ],
                             );
@@ -527,9 +534,10 @@ class _ShellState extends State<_Shell> {
             ),
             body: TouchSlop(
               slop: chatSlop,
-              child: ChatPane(
-                key: _chatPaneKey,
+              child: _CenterPane(
+                chatPaneKey: _chatPaneKey,
                 composerFocusNode: _composerFocusNode,
+                onOpenWatchers: () => _openRightSheet(context, initialBuddyTab: 1),
               ),
             ),
           ),
@@ -538,7 +546,7 @@ class _ShellState extends State<_Shell> {
     );
   }
 
-  void _openRightSheet(BuildContext context) {
+  void _openRightSheet(BuildContext context, {int initialBuddyTab = 0}) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -552,9 +560,72 @@ class _ShellState extends State<_Shell> {
         ),
         child: SizedBox(
           height: MediaQuery.sizeOf(context).height * 0.75,
-          child: const RightPanel(),
+          child: _RightPaneSlot(initialBuddyTab: initialBuddyTab),
         ),
       ),
+    );
+  }
+}
+
+class _CenterPane extends StatelessWidget {
+  const _CenterPane({
+    required this.chatPaneKey,
+    required this.composerFocusNode,
+    required this.onOpenWatchers,
+  });
+
+  final GlobalKey chatPaneKey;
+  final FocusNode composerFocusNode;
+  final VoidCallback onOpenWatchers;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    return ListenableBuilder(
+      listenable: data.selection,
+      builder: (BuildContext context, Widget? _) {
+        final String? daemonId = data.selection.selectedDaemonId;
+        final String? buddyId = data.selection.selectedBuddyId;
+        if (daemonId != null && buddyId != null) {
+          return BuddyChatPane(
+            key: ValueKey<String>('buddy-chat:$daemonId:$buddyId'),
+            daemonId: daemonId,
+            buddyId: buddyId,
+            onOpenWatchers: onOpenWatchers,
+          );
+        }
+        return ChatPane(
+          key: chatPaneKey,
+          composerFocusNode: composerFocusNode,
+        );
+      },
+    );
+  }
+}
+
+class _RightPaneSlot extends StatelessWidget {
+  const _RightPaneSlot({this.initialBuddyTab = 0});
+
+  final int initialBuddyTab;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    return ListenableBuilder(
+      listenable: data.selection,
+      builder: (BuildContext context, Widget? _) {
+        final String? daemonId = data.selection.selectedDaemonId;
+        final String? buddyId = data.selection.selectedBuddyId;
+        if (daemonId != null && buddyId != null) {
+          return BuddyRightPanel(
+            key: ValueKey<String>('buddy-right:$daemonId:$buddyId'),
+            daemonId: daemonId,
+            buddyId: buddyId,
+            initialTab: initialBuddyTab,
+          );
+        }
+        return const RightPanel();
+      },
     );
   }
 }
@@ -799,6 +870,11 @@ class _NativeTitleBarSyncState extends State<_NativeTitleBarSync>
 /// The selected session's title, or the app name when no session is
 /// selected (or the store hasn't loaded it yet).
 String _topBarTitle(AppData data) {
+  final String? daemonId = data.selection.selectedDaemonId;
+  final String? buddyId = data.selection.selectedBuddyId;
+  if (daemonId != null && buddyId != null) {
+    return data.buddies.buddyById(daemonId, buddyId)?.name ?? 'Buddy';
+  }
   final String? sessionId = data.selection.selectedSessionId;
   if (sessionId == null) return 'SpeedDial';
   return data.sessions.byId(sessionId)?.title ?? 'SpeedDial';
@@ -807,6 +883,11 @@ String _topBarTitle(AppData data) {
 /// What [_topBarTitle] is the title of. A change of owner swaps the title
 /// at once; a new title for the same owner is a rename and types in.
 Object _topBarTitleOwner(AppData data) {
+  final String? daemonId = data.selection.selectedDaemonId;
+  final String? buddyId = data.selection.selectedBuddyId;
+  if (daemonId != null && buddyId != null) {
+    return 'buddy:$daemonId:$buddyId';
+  }
   final String? sessionId = data.selection.selectedSessionId;
   if (sessionId == null || data.sessions.byId(sessionId) == null) {
     return const _NoSessionTitle();
@@ -834,7 +915,11 @@ class _TopBarTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     final AppData data = AppScope.of(context);
     return ListenableBuilder(
-      listenable: Listenable.merge(<Listenable>[data.selection, data.sessions]),
+      listenable: Listenable.merge(<Listenable>[
+        data.selection,
+        data.sessions,
+        data.buddies,
+      ]),
       builder: (BuildContext context, Widget? _) {
         final Widget title = KeyedSubtree(
           key: const Key('top-bar-title'),

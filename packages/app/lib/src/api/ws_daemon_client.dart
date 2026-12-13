@@ -33,8 +33,24 @@ class _DaemonNotifications {
       StreamController<SessionQueue>.broadcast();
   final StreamController<DaemonSettings> daemonSettings =
       StreamController<DaemonSettings>.broadcast();
+  final StreamController<Buddy> buddies = StreamController<Buddy>.broadcast();
+  final StreamController<String> buddyRemovals =
+      StreamController<String>.broadcast();
+  final StreamController<
+    ({String buddyId, int seq, bool visible, SessionEvent event})
+  >
+  buddyEvents = StreamController.broadcast();
+  final StreamController<({String buddyId, List<BuddyMemo> memos})> buddyMemos =
+      StreamController.broadcast();
+  final StreamController<({String buddyId, List<BuddyWatcher> watchers})>
+  buddyWatchers = StreamController.broadcast();
 
   Future<void> close() async {
+    await buddyWatchers.close();
+    await buddyMemos.close();
+    await buddyEvents.close();
+    await buddyRemovals.close();
+    await buddies.close();
     await daemonSettings.close();
     await notes.close();
     await noteRemovals.close();
@@ -810,6 +826,78 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         if (noteId is String) {
           _notifications.noteRemovals.add(noteId);
         }
+      case 'buddy.created':
+      case 'buddy.updated':
+        final Object? buddy = params['buddy'];
+        if (buddy is Map) {
+          try {
+            _notifications.buddies.add(
+              Buddy.fromJson(Map<String, Object?>.from(buddy)),
+            );
+          } on Object {
+            // Malformed buddy: drop.
+          }
+        }
+      case 'buddy.removed':
+        final Object? buddyId = params['buddyId'];
+        if (buddyId is String) {
+          _notifications.buddyRemovals.add(buddyId);
+        }
+      case 'buddy.event':
+        final Object? buddyId = params['buddyId'];
+        final Object? event = params['event'];
+        if (buddyId is String && event is Map) {
+          final Map<String, Object?> eventJson = Map<String, Object?>.from(
+            event,
+          );
+          eventJson.putIfAbsent('seq', () => params['seq']);
+          try {
+            final SessionEvent decoded = SessionEvent.fromJson(eventJson);
+            final int seq = (params['seq'] as int?) ?? decoded.seq ?? 0;
+            final bool visible = params['visible'] as bool? ?? true;
+            _notifications.buddyEvents.add((
+              buddyId: buddyId,
+              seq: seq,
+              visible: visible,
+              event: decoded,
+            ));
+          } on Object {
+            // Malformed buddy event: drop.
+          }
+        }
+      case 'buddy.memosUpdated':
+        final Object? buddyId = params['buddyId'];
+        final Object? rawMemos = params['memos'];
+        if (buddyId is String && rawMemos is List) {
+          try {
+            final List<BuddyMemo> memos = <BuddyMemo>[
+              for (final Object? item in rawMemos)
+                if (item is Map)
+                  BuddyMemo.fromJson(Map<String, Object?>.from(item)),
+            ];
+            _notifications.buddyMemos.add((buddyId: buddyId, memos: memos));
+          } on Object {
+            // Malformed memo update: drop.
+          }
+        }
+      case 'buddy.watchersUpdated':
+        final Object? buddyId = params['buddyId'];
+        final Object? rawWatchers = params['watchers'];
+        if (buddyId is String && rawWatchers is List) {
+          try {
+            final List<BuddyWatcher> watchers = <BuddyWatcher>[
+              for (final Object? item in rawWatchers)
+                if (item is Map)
+                  BuddyWatcher.fromJson(Map<String, Object?>.from(item)),
+            ];
+            _notifications.buddyWatchers.add((
+              buddyId: buddyId,
+              watchers: watchers,
+            ));
+          } on Object {
+            // Malformed watcher update: drop.
+          }
+        }
     }
   }
 
@@ -828,6 +916,29 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
 
   @override
   Stream<Session> get sessionUpdates => _sessionUpdatesController.stream;
+
+  @override
+  Stream<Buddy> get buddyUpdates => _notifications.buddies.stream;
+
+  @override
+  Stream<String> get buddyRemovals => _notifications.buddyRemovals.stream;
+
+  @override
+  Stream<({int seq, bool visible, SessionEvent event})> buddyEvents(
+    String buddyId,
+  ) => _notifications.buddyEvents.stream
+      .where((entry) => entry.buddyId == buddyId)
+      .map(
+        (entry) => (seq: entry.seq, visible: entry.visible, event: entry.event),
+      );
+
+  @override
+  Stream<({String buddyId, List<BuddyMemo> memos})> get buddyMemosUpdates =>
+      _notifications.buddyMemos.stream;
+
+  @override
+  Stream<({String buddyId, List<BuddyWatcher> watchers})>
+  get buddyWatchersUpdates => _notifications.buddyWatchers.stream;
 
   @override
   Stream<String> get sessionRemovals => _sessionRemovalsController.stream;
@@ -1840,6 +1951,291 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     await _requirePeer().call('notes.delete', <String, Object?>{
       'noteId': noteId,
     });
+  }
+
+  // ---------------------------------------------------------------------
+  // Buddies
+  // ---------------------------------------------------------------------
+
+  @override
+  Future<List<Buddy>> listBuddies() async {
+    final Object? result = await _requirePeer().call('buddies.list');
+    return _decodeList(_resultField(result, 'buddies'), Buddy.fromJson);
+  }
+
+  @override
+  Future<Buddy> createBuddy({
+    required String name,
+    required String providerId,
+    String persona = '',
+    String? model,
+    String? thinkingLevel,
+    int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
+    int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
+    int maxContextTokens = kDefaultBuddyMaxContextTokens,
+    int maxSessionTurns = kDefaultBuddyMaxSessionTurns,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool autoApproveWatchers = false,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.create',
+      <String, Object?>{
+        'name': name,
+        'providerId': providerId,
+        'persona': persona,
+        'model': ?model,
+        'thinkingLevel': ?thinkingLevel,
+        'heartbeatMinutes': heartbeatMinutes,
+        'sessionIdleMinutes': sessionIdleMinutes,
+        'maxContextTokens': maxContextTokens,
+        'maxSessionTurns': maxSessionTurns,
+        'quietHoursStart': ?quietHoursStart,
+        'quietHoursEnd': ?quietHoursEnd,
+        'autoApproveWatchers': autoApproveWatchers,
+      },
+    );
+    return Buddy.fromJson(_resultMap(_resultField(result, 'buddy')));
+  }
+
+  @override
+  Future<Buddy> updateBuddy(
+    String buddyId, {
+    String? name,
+    String? persona,
+    String? providerId,
+    bool clearModel = false,
+    String? model,
+    bool clearThinkingLevel = false,
+    String? thinkingLevel,
+    int? heartbeatMinutes,
+    int? sessionIdleMinutes,
+    int? maxContextTokens,
+    int? maxSessionTurns,
+    bool clearQuietHours = false,
+    String? quietHoursStart,
+    String? quietHoursEnd,
+    bool? autoApproveWatchers,
+    bool? paused,
+  }) async {
+    final Map<String, Object?> params = <String, Object?>{
+      'buddyId': buddyId,
+      'name': ?name,
+      'persona': ?persona,
+      'providerId': ?providerId,
+      if (clearModel) 'model': null else 'model': ?model,
+      if (clearThinkingLevel)
+        'thinkingLevel': null
+      else
+        'thinkingLevel': ?thinkingLevel,
+      'heartbeatMinutes': ?heartbeatMinutes,
+      'sessionIdleMinutes': ?sessionIdleMinutes,
+      'maxContextTokens': ?maxContextTokens,
+      'maxSessionTurns': ?maxSessionTurns,
+      if (clearQuietHours) ...<String, Object?>{
+        'quietHoursStart': null,
+        'quietHoursEnd': null,
+      } else ...<String, Object?>{
+        'quietHoursStart': ?quietHoursStart,
+        'quietHoursEnd': ?quietHoursEnd,
+      },
+      'autoApproveWatchers': ?autoApproveWatchers,
+      'paused': ?paused,
+    };
+    final Object? result = await _requirePeer().call('buddies.update', params);
+    return Buddy.fromJson(_resultMap(_resultField(result, 'buddy')));
+  }
+
+  @override
+  Future<void> deleteBuddy(String buddyId) async {
+    await _requirePeer().call('buddies.delete', <String, Object?>{
+      'buddyId': buddyId,
+    });
+  }
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.history',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'beforeSeq': ?beforeSeq,
+        'limit': limit,
+        'includeSilent': includeSilent,
+      },
+    );
+    return BuddyHistoryPage.fromJson(_resultMap(result));
+  }
+
+  @override
+  Future<int> sendBuddyMessage(
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.send',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'text': text,
+        if (attachments.isNotEmpty)
+          'attachments': <Map<String, Object?>>[
+            for (final OutgoingAttachment a in attachments) a.toJson(),
+          ],
+      },
+    );
+    final Object? seq = _resultField(result, 'seq');
+    if (seq is int) return seq;
+    throw DaemonError(kErrInternal, 'malformed result: invalid seq');
+  }
+
+  @override
+  Future<void> cancelBuddy(String buddyId) async {
+    await _requirePeer().call('buddies.cancel', <String, Object?>{
+      'buddyId': buddyId,
+    });
+  }
+
+  @override
+  Future<Buddy> markBuddyRead(String buddyId) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.markRead',
+      <String, Object?>{'buddyId': buddyId},
+    );
+    return Buddy.fromJson(_resultMap(_resultField(result, 'buddy')));
+  }
+
+  @override
+  Future<void> nudgeBuddy(String buddyId) async {
+    await _requirePeer().call('buddies.nudge', <String, Object?>{
+      'buddyId': buddyId,
+    });
+  }
+
+  @override
+  Future<Buddy> probeBuddyModels(String buddyId) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.probeModels',
+      <String, Object?>{'buddyId': buddyId},
+    );
+    return Buddy.fromJson(_resultMap(_resultField(result, 'buddy')));
+  }
+
+  @override
+  Future<List<BuddyTurn>> listBuddyTurns(
+    String buddyId, {
+    int limit = 50,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.turns',
+      <String, Object?>{'buddyId': buddyId, 'limit': limit},
+    );
+    return _decodeList(_resultField(result, 'turns'), BuddyTurn.fromJson);
+  }
+
+  @override
+  Future<List<BuddyMemo>> listBuddyMemos(String buddyId) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.memos.list',
+      <String, Object?>{'buddyId': buddyId},
+    );
+    return _decodeList(_resultField(result, 'memos'), BuddyMemo.fromJson);
+  }
+
+  @override
+  Future<BuddyMemo> upsertBuddyMemo(
+    String buddyId, {
+    int? id,
+    String? key,
+    required String content,
+    DateTime? expiresAt,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.memos.upsert',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'id': ?id,
+        'key': ?key,
+        'content': content,
+        if (expiresAt != null) 'expiresAt': expiresAt.toUtc().toIso8601String(),
+      },
+    );
+    return BuddyMemo.fromJson(_resultMap(_resultField(result, 'memo')));
+  }
+
+  @override
+  Future<void> deleteBuddyMemo(String buddyId, int memoId) async {
+    await _requirePeer().call('buddies.memos.delete', <String, Object?>{
+      'buddyId': buddyId,
+      'memoId': memoId,
+    });
+  }
+
+  @override
+  Future<List<BuddyWatcher>> listBuddyWatchers(String buddyId) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.watchers.list',
+      <String, Object?>{'buddyId': buddyId},
+    );
+    return _decodeList(_resultField(result, 'watchers'), BuddyWatcher.fromJson);
+  }
+
+  @override
+  Future<BuddyWatcher> approveBuddyWatcher(
+    String buddyId,
+    String watcherId,
+  ) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.watchers.approve',
+      <String, Object?>{'buddyId': buddyId, 'watcherId': watcherId},
+    );
+    return BuddyWatcher.fromJson(_resultMap(_resultField(result, 'watcher')));
+  }
+
+  @override
+  Future<BuddyWatcher> setBuddyWatcherEnabled(
+    String buddyId,
+    String watcherId,
+    bool enabled,
+  ) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.watchers.setEnabled',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'watcherId': watcherId,
+        'enabled': enabled,
+      },
+    );
+    return BuddyWatcher.fromJson(_resultMap(_resultField(result, 'watcher')));
+  }
+
+  @override
+  Future<void> deleteBuddyWatcher(String buddyId, String watcherId) async {
+    await _requirePeer().call('buddies.watchers.delete', <String, Object?>{
+      'buddyId': buddyId,
+      'watcherId': watcherId,
+    });
+  }
+
+  @override
+  Future<({BuddyWatcher watcher, bool matched})> runBuddyWatcherNow(
+    String buddyId,
+    String watcherId,
+  ) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.watchers.runNow',
+      <String, Object?>{'buddyId': buddyId, 'watcherId': watcherId},
+    );
+    final Map<String, Object?> map = _resultMap(result);
+    return (
+      watcher: BuddyWatcher.fromJson(_resultMap(map['watcher'])),
+      matched: map['matched'] as bool? ?? false,
+    );
   }
 
   // ---------------------------------------------------------------------
