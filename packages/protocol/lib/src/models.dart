@@ -635,6 +635,8 @@ class Session {
     this.canSleep = false,
     this.waking = false,
     this.backgroundTasks = const <String>[],
+    this.createdByBuddyId,
+    this.createdByBuddyName,
     this.pinned = false,
     required this.archived,
     required this.createdAt,
@@ -719,6 +721,18 @@ class Session {
   bool get isInBackground =>
       status == SessionStatus.idle && backgroundTasks.isNotEmpty;
 
+  /// ID of the Buddy that kicked off this session, or null for human-started
+  /// sessions.
+  final String? createdByBuddyId;
+
+  /// Display name of the Buddy that kicked off this session, or null.
+  final String? createdByBuddyName;
+
+  /// True when this session was initiated by a Buddy rather than directly by a
+  /// human user.
+  bool get isBuddySession =>
+      createdByBuddyId != null && createdByBuddyId!.isNotEmpty;
+
   final bool pinned;
   final bool archived;
   final DateTime createdAt;
@@ -768,6 +782,8 @@ class Session {
           growable: false,
         ) ??
         const <String>[],
+    createdByBuddyId: json['createdByBuddyId'] as String?,
+    createdByBuddyName: json['createdByBuddyName'] as String?,
     pinned: json['pinned'] as bool? ?? false,
     archived: json['archived']! as bool,
     createdAt: DateTime.parse(json['createdAt']! as String).toUtc(),
@@ -800,6 +816,8 @@ class Session {
     'canSleep': canSleep,
     'waking': waking,
     'backgroundTasks': backgroundTasks,
+    if (createdByBuddyId != null) 'createdByBuddyId': createdByBuddyId,
+    if (createdByBuddyName != null) 'createdByBuddyName': createdByBuddyName,
     'pinned': pinned,
     'archived': archived,
     'createdAt': createdAt.toUtc().toIso8601String(),

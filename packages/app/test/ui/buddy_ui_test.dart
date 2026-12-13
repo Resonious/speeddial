@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
@@ -142,6 +143,63 @@ void main() {
     expect(find.byKey(const Key('buddy-more-menu')), findsOneWidget);
   });
 
+  testWidgets(
+    'aligns send button vertically centered inside composer on Android',
+    (WidgetTester tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final AppData data = await _createTestAppData();
+      addTearDown(data.dispose);
+      data.selection.selectBuddy(daemonId: 'test', buddyId: 'buddy-demo');
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(size: Size(390, 844)),
+          child: AppScope(
+            data: data,
+            child: MaterialApp(
+              theme: buildSpeedDialLightTheme(),
+              darkTheme: buildSpeedDialTheme(),
+              themeMode: ThemeMode.dark,
+              home: const SpeedDialShell(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byKey(const Key('buddy-composer-input')), 'hi');
+      await tester.pump();
+
+      final Rect inputRect = tester.getRect(
+        find.byKey(const Key('buddy-composer-input')),
+      );
+      final Rect sendRect = tester.getRect(
+        find.byKey(const Key('buddy-send-button')),
+      );
+      final Rect iconRect = tester.getRect(
+        find.descendant(
+          of: find.byKey(const Key('buddy-send-button')),
+          matching: find.byIcon(Icons.send),
+        ),
+      );
+      expect(sendRect.top, greaterThanOrEqualTo(inputRect.top));
+      expect(sendRect.bottom, lessThanOrEqualTo(inputRect.bottom));
+      expect(
+        (sendRect.center.dy - inputRect.center.dy).abs(),
+        lessThanOrEqualTo(1.0),
+      );
+      expect(
+        (iconRect.center.dy - inputRect.center.dy).abs(),
+        lessThanOrEqualTo(1.0),
+      );
+    },
+  );
+
   testWidgets('creates a new Buddy through BuddyConfigPage and validates heartbeat', (
     WidgetTester tester,
   ) async {
@@ -184,6 +242,72 @@ void main() {
       isTrue,
     );
     expect(data.selection.selectedBuddyId, isNotNull);
+  });
+
+  testWidgets('differentiates Buddy-started sessions and filters them out in Sessions and Inbox', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final AppData data = AppData();
+    final FakeDaemonClient fake = FakeDaemonClient(
+      eventDelay: const Duration(milliseconds: 5),
+    );
+    final Session buddySession = fake.seedBuddySession(
+      buddyId: 'buddy-demo',
+      buddyName: 'Ops Buddy',
+      title: 'Investigate staging flake',
+    );
+    data.registerClient('test', fake);
+    await data.connections.addEndpoint(
+      id: 'test',
+      name: 'Test Daemon',
+      url: 'fake://test',
+      token: '',
+      persist: false,
+    );
+    data.connections.setStatus('test', ConnectionStatus.connected);
+    data.selection.selectDaemon('test');
+    await data.projects.refresh('test');
+    await data.sessions.refresh('test');
+    await data.buddies.refresh('test');
+    data.selection.selectedProjectId = data.projects.projectsFor('test').first.id;
+    addTearDown(data.dispose);
+
+    await tester.pumpWidget(_wrapShell(data));
+    await tester.pumpAndSettle();
+
+    // Buddy-started session is visible with a distinct Buddy badge in Sessions tab.
+    expect(find.text('Investigate staging flake'), findsOneWidget);
+    expect(
+      find.byKey(Key('session-buddy-badge-${buddySession.id}')),
+      findsOneWidget,
+    );
+
+    // Filter out Buddy sessions in Sessions tab.
+    await tester.tap(find.byKey(const Key('filter-buddy-sessions')));
+    await tester.pumpAndSettle();
+    expect(find.text('Investigate staging flake'), findsNothing);
+    expect(
+      find.byKey(Key('session-buddy-badge-${buddySession.id}')),
+      findsNothing,
+    );
+
+    // Switch to Inbox tab: filter persists and hides Buddy session there too.
+    await tester.tap(find.byKey(const Key('rail-tab-inbox')));
+    await tester.pumpAndSettle();
+    expect(find.text('Investigate staging flake'), findsNothing);
+
+    // Uncheck "Hide Buddy" in Inbox -> Buddy session reappears with its badge.
+    await tester.tap(find.byKey(const Key('inbox-hide-buddy-sessions')));
+    await tester.pumpAndSettle();
+    expect(find.text('Investigate staging flake'), findsOneWidget);
+    expect(
+      find.byKey(Key('session-buddy-badge-${buddySession.id}')),
+      findsOneWidget,
+    );
   });
 
   testWidgets('BuddyStatusGlyph holds still under reduced motion and when dormant', (

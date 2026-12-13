@@ -288,6 +288,7 @@ class _InboxTabState extends State<InboxTab> {
         data.projects,
         data.sessions,
         data.selection,
+        data.settings,
         _loadRevision,
         _search,
         _searchStore,
@@ -308,9 +309,13 @@ class _InboxTabState extends State<InboxTab> {
               for (final SessionSearchResult result in entry.value)
                 '${entry.key}/${result.session.id}': result.excerpt,
         };
+        final bool hideBuddy = data.settings.hideBuddySessions;
         final List<RecentSession> allSessions = data.sessions.recentSessions(
           daemonIds: daemonIds,
           includeArchived: includeArchived,
+          where: hideBuddy
+              ? (String _, Session session) => !session.isBuddySession
+              : null,
         );
         // Titles filter locally so rows answer every keystroke (and follow
         // renames); the daemons add sessions whose messages match.
@@ -320,8 +325,9 @@ class _InboxTabState extends State<InboxTab> {
                 daemonIds: daemonIds,
                 includeArchived: includeArchived,
                 where: (String daemonId, Session session) =>
-                    session.title.toLowerCase().contains(query) ||
-                    excerpts.containsKey('$daemonId/${session.id}'),
+                    (!hideBuddy || !session.isBuddySession) &&
+                    (session.title.toLowerCase().contains(query) ||
+                        excerpts.containsKey('$daemonId/${session.id}')),
               );
         final bool waitingForConnection = endpoints.any((
           DaemonEndpoint endpoint,
@@ -385,6 +391,10 @@ class _InboxTabState extends State<InboxTab> {
             _SearchOptions(
               includeArchived: includeArchived,
               onIncludeArchivedChanged: _setIncludeArchived,
+              hideBuddySessions: hideBuddy,
+              onHideBuddySessionsChanged: (bool value) {
+                data.settings.setHideBuddySessions(value);
+              },
               status: remote ? _searchStatus(endpoints) : null,
               failed: remote && _searchStore.errors.isNotEmpty,
               onRetry: _requestSearch,
@@ -492,6 +502,8 @@ class _SearchOptions extends StatelessWidget {
   const _SearchOptions({
     required this.includeArchived,
     required this.onIncludeArchivedChanged,
+    required this.hideBuddySessions,
+    required this.onHideBuddySessionsChanged,
     required this.status,
     required this.failed,
     required this.onRetry,
@@ -499,6 +511,8 @@ class _SearchOptions extends StatelessWidget {
 
   final bool includeArchived;
   final ValueChanged<bool> onIncludeArchivedChanged;
+  final bool hideBuddySessions;
+  final ValueChanged<bool> onHideBuddySessionsChanged;
   final String? status;
   final bool failed;
   final VoidCallback onRetry;
@@ -509,47 +523,86 @@ class _SearchOptions extends StatelessWidget {
     final TextTheme textTheme = Theme.of(context).textTheme;
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 0, 8, 4),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          InkWell(
-            key: const Key('inbox-include-archived'),
-            borderRadius: BorderRadius.circular(16),
-            onTap: () => onIncludeArchivedChanged(!includeArchived),
-            child: Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Checkbox(
-                    value: includeArchived,
-                    visualDensity: VisualDensity.compact,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    onChanged: (bool? value) =>
-                        onIncludeArchivedChanged(value ?? false),
+          Wrap(
+            spacing: 4,
+            runSpacing: 0,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              InkWell(
+                key: const Key('inbox-include-archived'),
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => onIncludeArchivedChanged(!includeArchived),
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Checkbox(
+                        value: includeArchived,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onChanged: (bool? value) =>
+                            onIncludeArchivedChanged(value ?? false),
+                      ),
+                      Text('Archived', style: textTheme.labelMedium),
+                    ],
                   ),
-                  Text('Archived', style: textTheme.labelMedium),
+                ),
+              ),
+              InkWell(
+                key: const Key('inbox-hide-buddy-sessions'),
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => onHideBuddySessionsChanged(!hideBuddySessions),
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Checkbox(
+                        value: hideBuddySessions,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onChanged: (bool? value) =>
+                            onHideBuddySessionsChanged(value ?? false),
+                      ),
+                      Text('Hide Buddy', style: textTheme.labelMedium),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if ((status != null && status!.isNotEmpty) || failed)
+            Padding(
+              padding: const EdgeInsets.only(left: 10),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      status ?? '',
+                      key: const Key('inbox-search-status'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.labelSmall?.copyWith(
+                        color: failed ? scheme.error : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  if (failed)
+                    TextButton(
+                      key: const Key('inbox-search-retry'),
+                      onPressed: onRetry,
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: const Text('Retry'),
+                    ),
                 ],
               ),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              status ?? '',
-              key: const Key('inbox-search-status'),
-              textAlign: TextAlign.end,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: textTheme.labelSmall?.copyWith(
-                color: failed ? scheme.error : scheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          if (failed)
-            TextButton(
-              key: const Key('inbox-search-retry'),
-              onPressed: onRetry,
-              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-              child: const Text('Retry'),
             ),
         ],
       ),

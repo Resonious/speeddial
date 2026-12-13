@@ -31,6 +31,8 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
   late final TextEditingController _nameController;
   late final TextEditingController _personaController;
   late final TextEditingController _customModelController;
+  late final TextEditingController _subModelController;
+  late final TextEditingController _subThinkingController;
   late final TextEditingController _heartbeatController;
   late final TextEditingController _idleController;
   late final TextEditingController _maxTokensController;
@@ -50,6 +52,8 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
   List<String> _advertisedModels = const <String>[];
   String? _thinkingLevel;
   List<String> _advertisedThinkingLevels = const <String>[];
+  String? _subSessionProviderId;
+  String? _subSessionModel;
   bool _heartbeatEnabled = true;
   bool _quietHoursEnabled = false;
   bool _autoApproveWatchers = false;
@@ -67,6 +71,14 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     _customModelController = TextEditingController(text: b?.model ?? '');
     _thinkingLevel = b?.thinkingLevel;
     _advertisedThinkingLevels = b?.thinkingLevels ?? const <String>[];
+    _subSessionProviderId = b?.subSessionProviderId;
+    _subSessionModel = b?.subSessionModel;
+    _subModelController = TextEditingController(
+      text: b?.subSessionModel ?? '',
+    );
+    _subThinkingController = TextEditingController(
+      text: b?.subSessionThinkingLevel ?? '',
+    );
     final int hb = b?.heartbeatMinutes ?? kDefaultBuddyHeartbeatMinutes;
     _heartbeatEnabled = hb > 0;
     _heartbeatController = TextEditingController(
@@ -107,6 +119,8 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     _nameController.dispose();
     _personaController.dispose();
     _customModelController.dispose();
+    _subModelController.dispose();
+    _subThinkingController.dispose();
     _heartbeatController.dispose();
     _idleController.dispose();
     _maxTokensController.dispose();
@@ -159,6 +173,20 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     return out.toList(growable: false);
   }
 
+  List<String> get _selectableSubModels {
+    final String? targetProviderId = _subSessionProviderId ?? _providerId;
+    final Set<String> out = <String>{};
+    if (targetProviderId == _providerId) out.addAll(_advertisedModels);
+    final ProviderInfo? provider = _providers
+        .where((ProviderInfo p) => p.id == targetProviderId)
+        .firstOrNull;
+    if (provider != null) out.addAll(provider.models);
+    if (_subSessionModel != null && _subSessionModel!.isNotEmpty) {
+      out.add(_subSessionModel!);
+    }
+    return out.toList(growable: false);
+  }
+
   Future<void> _probeModels() async {
     final Buddy? existing = widget.existing;
     if (existing == null || _probing) return;
@@ -203,6 +231,15 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
         : (_customModelController.text.trim().isEmpty
               ? null
               : _customModelController.text.trim());
+    final String? effectiveSubModel = _selectableSubModels.isNotEmpty
+        ? _subSessionModel
+        : (_subModelController.text.trim().isEmpty
+              ? null
+              : _subModelController.text.trim());
+    final String? effectiveSubThinking =
+        _subThinkingController.text.trim().isEmpty
+        ? null
+        : _subThinkingController.text.trim();
     final String? quietStart = _quietHoursEnabled
         ? _quietStartController.text.trim()
         : null;
@@ -222,6 +259,9 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
           providerId: providerId,
           model: effectiveModel,
           thinkingLevel: _thinkingLevel,
+          subSessionProviderId: _subSessionProviderId,
+          subSessionModel: effectiveSubModel,
+          subSessionThinkingLevel: effectiveSubThinking,
           heartbeatMinutes: heartbeatMinutes,
           sessionIdleMinutes: idleMinutes,
           maxContextTokens: maxTokens,
@@ -241,6 +281,12 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
           model: effectiveModel,
           clearThinkingLevel: _thinkingLevel == null,
           thinkingLevel: _thinkingLevel,
+          clearSubSessionProvider: _subSessionProviderId == null,
+          subSessionProviderId: _subSessionProviderId,
+          clearSubSessionModel: effectiveSubModel == null,
+          subSessionModel: effectiveSubModel,
+          clearSubSessionThinkingLevel: effectiveSubThinking == null,
+          subSessionThinkingLevel: effectiveSubThinking,
           heartbeatMinutes: heartbeatMinutes,
           sessionIdleMinutes: idleMinutes,
           maxContextTokens: maxTokens,
@@ -308,6 +354,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     final bool isEdit = widget.existing != null;
     final ColorScheme scheme = Theme.of(context).colorScheme;
     final List<String> models = _selectableModels;
+    final List<String> subModels = _selectableSubModels;
 
     return Scaffold(
       appBar: AppBar(
@@ -477,6 +524,111 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
                     setState(() => _thinkingLevel = value),
               ),
             ],
+            const SizedBox(height: 20),
+            Text(
+              'Delegated Sessions',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Regular SpeedDial sessions started by this Buddy inherit its '
+              'harness and model by default.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 10),
+            if (!_loadingProviders)
+              DropdownButtonFormField<String?>(
+                key: const Key('buddy-config-sub-provider'),
+                initialValue:
+                    _subSessionProviderId != null &&
+                        _providers.any(
+                          (ProviderInfo p) => p.id == _subSessionProviderId,
+                        )
+                    ? _subSessionProviderId
+                    : null,
+                decoration: const InputDecoration(
+                  labelText: 'Session harness',
+                  border: OutlineInputBorder(),
+                ),
+                items: <DropdownMenuItem<String?>>[
+                  DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text(
+                      'Same as Buddy${_providerId == null ? '' : ' ($_providerId)'}',
+                    ),
+                  ),
+                  for (final ProviderInfo p in _providers)
+                    DropdownMenuItem<String?>(
+                      value: p.id,
+                      child: Text(
+                        p.available ? p.name : '${p.name} (unavailable)',
+                      ),
+                    ),
+                ],
+                onChanged: (String? value) {
+                  setState(() {
+                    _subSessionProviderId = value;
+                    _subSessionModel = null;
+                    _subModelController.clear();
+                    _subThinkingController.clear();
+                  });
+                },
+              ),
+            const SizedBox(height: 12),
+            if (subModels.isNotEmpty)
+              DropdownButtonFormField<String?>(
+                key: const Key('buddy-config-sub-model'),
+                initialValue: subModels.contains(_subSessionModel)
+                    ? _subSessionModel
+                    : null,
+                decoration: const InputDecoration(
+                  labelText: 'Session model',
+                  border: OutlineInputBorder(),
+                ),
+                items: <DropdownMenuItem<String?>>[
+                  DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text(
+                      _subSessionProviderId == null
+                          ? 'Same as Buddy'
+                          : 'Harness default',
+                    ),
+                  ),
+                  for (final String m in subModels)
+                    DropdownMenuItem<String?>(
+                      value: m,
+                      child: Text(m, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (String? value) =>
+                    setState(() => _subSessionModel = value),
+              )
+            else
+              TextFormField(
+                key: const Key('buddy-config-sub-model-text'),
+                controller: _subModelController,
+                decoration: InputDecoration(
+                  labelText: 'Session model (optional)',
+                  hintText: _subSessionProviderId == null
+                      ? 'Leave blank to use Buddy\'s model'
+                      : 'Leave blank for harness default',
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            const SizedBox(height: 12),
+            TextFormField(
+              key: const Key('buddy-config-sub-thinking'),
+              controller: _subThinkingController,
+              decoration: InputDecoration(
+                labelText: 'Session thinking level (optional)',
+                hintText: _subSessionProviderId == null
+                    ? 'Leave blank to use Buddy\'s thinking level'
+                    : 'Leave blank for harness default',
+                border: const OutlineInputBorder(),
+              ),
+            ),
             const SizedBox(height: 20),
             Text(
               'Proactivity & Session Rotation',

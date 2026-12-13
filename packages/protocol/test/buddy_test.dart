@@ -131,5 +131,48 @@ void main() {
       expect(isValidBuddyQuietTime('12:60'), isFalse);
       expect(isValidBuddyQuietTime('noon'), isFalse);
     });
+
+    test('Session carries optional Buddy initiator metadata', () {
+      final DateTime now = DateTime.utc(2026, 12, 13, 6, 0);
+      final Session human = Session(
+        id: 's1',
+        projectId: 'p1',
+        providerId: 'claude',
+        title: 'Human session',
+        status: SessionStatus.idle,
+        model: null,
+        cwd: '/tmp',
+        baseBranch: null,
+        yolo: false,
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(human.isBuddySession, isFalse);
+      expect(human.toJson().containsKey('createdByBuddyId'), isFalse);
+
+      final Session delegated = Session(
+        id: 's2',
+        projectId: 'p1',
+        providerId: 'codex',
+        title: 'Fix CI',
+        status: SessionStatus.running,
+        model: 'gpt-5',
+        cwd: '/tmp',
+        baseBranch: null,
+        yolo: true,
+        createdByBuddyId: 'buddy-1',
+        createdByBuddyName: 'Ops Buddy',
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(delegated.isBuddySession, isTrue);
+      final Session decoded = Session.fromJson(delegated.toJson());
+      expect(decoded.isBuddySession, isTrue);
+      expect(decoded.createdByBuddyId, equals('buddy-1'));
+      expect(decoded.createdByBuddyName, equals('Ops Buddy'));
+      expect(BuddyTurnSource.parse('sub_session'), equals(BuddyTurnSource.subSession));
+    });
   });
 }

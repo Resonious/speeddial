@@ -511,6 +511,7 @@ class _ProjectTree extends StatelessWidget {
         data.selection,
         data.projects,
         data.sessions,
+        data.settings,
       ]),
       builder: (BuildContext context, Widget? _) {
         final String? daemonId = data.selection.selectedDaemonId;
@@ -575,6 +576,27 @@ class _ProjectTree extends StatelessWidget {
                         color: scheme.onSurfaceVariant,
                       ),
                     ),
+                  ),
+                  IconButton(
+                    key: const Key('filter-buddy-sessions'),
+                    tooltip: data.settings.hideBuddySessions
+                        ? 'Show Buddy sessions'
+                        : 'Hide Buddy sessions',
+                    icon: Icon(
+                      data.settings.hideBuddySessions
+                          ? Icons.visibility_off_outlined
+                          : Icons.auto_awesome_outlined,
+                      size: 17,
+                      color: data.settings.hideBuddySessions
+                          ? scheme.tertiary
+                          : null,
+                    ),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      data.settings.setHideBuddySessions(
+                        !data.settings.hideBuddySessions,
+                      );
+                    },
                   ),
                   IconButton(
                     key: const Key('search-sessions'),
@@ -842,10 +864,17 @@ class _ProjectTileState extends State<_ProjectTile> {
     final AppData data = AppScope.of(context);
     final TextTheme textTheme = Theme.of(context).textTheme;
     final ColorScheme scheme = Theme.of(context).colorScheme;
-    final List<Session> sessions = data.sessions.sessionsFor(
+    final List<Session> allProjectSessions = data.sessions.sessionsFor(
       project.id,
       daemonId: daemonId,
     );
+    final bool hideBuddy = data.settings.hideBuddySessions;
+    final List<Session> sessions = hideBuddy
+        ? allProjectSessions
+              .where((Session s) => !s.isBuddySession)
+              .toList(growable: false)
+        : allProjectSessions;
+    final int hiddenBuddyCount = allProjectSessions.length - sessions.length;
 
     return ListenableBuilder(
       listenable: _controller,
@@ -924,12 +953,27 @@ class _ProjectTileState extends State<_ProjectTile> {
               }
             },
             children: <Widget>[
-              SessionList(
-                sessions: sessions,
-                trackSelection: hasSelectedSession && widget.trackSelection,
-                daemonId: daemonId,
-                projectId: project.id,
-              ),
+              if (sessions.isEmpty && hiddenBuddyCount > 0)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 4, 16, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '$hiddenBuddyCount Buddy '
+                      '${hiddenBuddyCount == 1 ? 'session' : 'sessions'} hidden',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SessionList(
+                  sessions: sessions,
+                  trackSelection: hasSelectedSession && widget.trackSelection,
+                  daemonId: daemonId,
+                  projectId: project.id,
+                ),
             ],
           ),
         );

@@ -24,6 +24,32 @@ class FiredWatcherEvent {
   final DateTime firedAt;
 }
 
+/// Describes a completed/failed turn on a regular SpeedDial session started by
+/// this Buddy.
+class SubSessionFinishedEvent {
+  const SubSessionFinishedEvent({
+    required this.sessionId,
+    required this.projectId,
+    required this.title,
+    required this.outcome,
+    required this.finishedAt,
+    this.projectName,
+    this.finalText,
+    this.errorMessage,
+  });
+
+  final String sessionId;
+  final String projectId;
+  final String? projectName;
+  final String title;
+
+  /// `'completed'`, `'cancelled'`, or `'error'`.
+  final String outcome;
+  final String? finalText;
+  final String? errorMessage;
+  final DateTime finishedAt;
+}
+
 /// Builds the brief Buddy system prompt containing identity, SQLite schema
 /// contract, reply rules, and the current active memo pad.
 ///
@@ -73,7 +99,10 @@ String buildBuddySystemPrompt({
       '- You may CREATE additional tables in this DB for structured notes/state.',
     )
     ..writeln(
-      'On heartbeat or watcher activations, if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
+      'SpeedDial sessions: use the speeddial MCP tools `search_projects`, `start_session`, `send_session_message`, and `read_session_transcript` to delegate project work into regular SpeedDial sessions. You will automatically be notified when a session you started finishes a turn.',
+    )
+    ..writeln(
+      'On heartbeat, watcher, or sub-session notifications, if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
     )
     ..writeln()
     ..writeln(
@@ -186,6 +215,49 @@ String buildWatcherPrompt({
   }
   out.write(
     'Act on the trigger above. Notify the user if relevant, or reply $kBuddyNoReplySentinel if no message is needed.',
+  );
+  return out.toString();
+}
+
+const int _kMaxSubSessionReplyPreview = 4000;
+
+/// Builds the prompt text when one or more Buddy-started SpeedDial sessions
+/// finish a turn.
+String buildSubSessionPrompt({
+  required List<SubSessionFinishedEvent> finished,
+  required DateTime now,
+}) {
+  final StringBuffer out = StringBuffer()
+    ..writeln('[Sub-Session Update · UTC ${_shortIso(now)}]');
+  for (final SubSessionFinishedEvent event in finished) {
+    final String proj = event.projectName != null &&
+            event.projectName!.isNotEmpty
+        ? '${event.projectName} (${event.projectId})'
+        : event.projectId;
+    out.writeln(
+      'Session "${event.title}" (sessionId=${event.sessionId}, project=$proj, outcome=${event.outcome}):',
+    );
+    if (event.errorMessage != null && event.errorMessage!.trim().isNotEmpty) {
+      out.writeln('Error: ${event.errorMessage!.trim()}');
+    }
+    final String reply = (event.finalText ?? '').trim();
+    if (reply.isNotEmpty) {
+      if (reply.length > _kMaxSubSessionReplyPreview) {
+        out.writeln(
+          '${reply.substring(0, _kMaxSubSessionReplyPreview)}\n'
+          '…[truncated; call read_session_transcript for full output]',
+        );
+      } else {
+        out.writeln(reply);
+      }
+    } else if (event.errorMessage == null || event.errorMessage!.trim().isEmpty) {
+      out.writeln('(no final text)');
+    }
+    out.writeln();
+  }
+  out.write(
+    'Review the update above. You may reply to a session with `send_session_message`, '
+    'report to the user, or reply $kBuddyNoReplySentinel if no message to the user is needed.',
   );
   return out.toString();
 }

@@ -71,6 +71,9 @@ class StoredBuddyConfig {
     required this.models,
     required this.thinkingLevel,
     required this.thinkingLevels,
+    this.subSessionProviderId,
+    this.subSessionModel,
+    this.subSessionThinkingLevel,
     required this.heartbeatMinutes,
     required this.sessionIdleMinutes,
     required this.maxContextTokens,
@@ -92,6 +95,9 @@ class StoredBuddyConfig {
   final List<String> models;
   final String? thinkingLevel;
   final List<String> thinkingLevels;
+  final String? subSessionProviderId;
+  final String? subSessionModel;
+  final String? subSessionThinkingLevel;
   final int heartbeatMinutes;
   final int sessionIdleMinutes;
   final int maxContextTokens;
@@ -306,6 +312,12 @@ class DaemonStore {
         'ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0',
       );
     }
+    if (!sessionColumns.contains('created_by_buddy_id')) {
+      _db.execute('ALTER TABLE sessions ADD COLUMN created_by_buddy_id TEXT');
+    }
+    if (!sessionColumns.contains('created_by_buddy_name')) {
+      _db.execute('ALTER TABLE sessions ADD COLUMN created_by_buddy_name TEXT');
+    }
     if (!sessionColumns.contains('done')) {
       _db.execute(
         'ALTER TABLE sessions ADD COLUMN done INTEGER NOT NULL DEFAULT 0',
@@ -485,6 +497,9 @@ class DaemonStore {
         models TEXT NOT NULL DEFAULT '[]',
         thinking_level TEXT,
         thinking_levels TEXT NOT NULL DEFAULT '[]',
+        sub_session_provider_id TEXT,
+        sub_session_model TEXT,
+        sub_session_thinking_level TEXT,
         heartbeat_minutes INTEGER NOT NULL DEFAULT 60,
         session_idle_minutes INTEGER NOT NULL DEFAULT 30,
         max_context_tokens INTEGER NOT NULL DEFAULT 100000,
@@ -498,6 +513,19 @@ class DaemonStore {
         updated_at INTEGER NOT NULL
       );
     ''');
+    final Set<String> buddyColumns = _db
+        .select('PRAGMA table_info(buddies)')
+        .map((Row row) => row['name'] as String)
+        .toSet();
+    for (final String col in const <String>[
+      'sub_session_provider_id',
+      'sub_session_model',
+      'sub_session_thinking_level',
+    ]) {
+      if (!buddyColumns.contains(col)) {
+        _db.execute('ALTER TABLE buddies ADD COLUMN $col TEXT');
+      }
+    }
     _db.execute('''
       CREATE TABLE IF NOT EXISTS buddy_watcher_approvals (
         buddy_id TEXT NOT NULL REFERENCES buddies(id) ON DELETE CASCADE,
@@ -1176,9 +1204,9 @@ class DaemonStore {
       'mode, model, models, cwd, base_branch, thinking_level, '
       'thinking_levels, sandbox_mode, yolo, preparing, preparation_step, short_prompt, '
       'completion_revision, done, '
-      'archived, pinned, created_at, '
+      'archived, pinned, created_by_buddy_id, created_by_buddy_name, created_at, '
       'last_activity_at, updated_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         session.id,
         session.projectId,
@@ -1201,6 +1229,8 @@ class DaemonStore {
         session.done ? 1 : 0,
         session.archived ? 1 : 0,
         session.pinned ? 1 : 0,
+        session.createdByBuddyId,
+        session.createdByBuddyName,
         _ts(session.createdAt),
         _ts(session.lastActivityAt),
         _ts(session.updatedAt),
@@ -1364,6 +1394,7 @@ class DaemonStore {
       'status = ?, mode = ?, model = ?, models = ?, cwd = ?, base_branch = ?, '
       'thinking_level = ?, thinking_levels = ?, sandbox_mode = ?, '
       'yolo = ?, preparing = ?, preparation_step = ?, short_prompt = ?, completion_revision = ?, done = ?, archived = ?, pinned = ?, '
+      'created_by_buddy_id = ?, created_by_buddy_name = ?, '
       'created_at = ?, last_activity_at = ?, updated_at = ? WHERE id = ?',
       [
         session.projectId,
@@ -1386,6 +1417,8 @@ class DaemonStore {
         session.done ? 1 : 0,
         session.archived ? 1 : 0,
         session.pinned ? 1 : 0,
+        session.createdByBuddyId,
+        session.createdByBuddyName,
         _ts(session.createdAt),
         _ts(session.lastActivityAt),
         _ts(session.updatedAt),
@@ -2112,6 +2145,8 @@ class DaemonStore {
     preparationStep: row['preparation_step'] as String?,
     completionRevision: row['completion_revision'] as int? ?? 0,
     done: (row['done'] as int? ?? 0) != 0,
+    createdByBuddyId: row['created_by_buddy_id'] as String?,
+    createdByBuddyName: row['created_by_buddy_name'] as String?,
     pinned: (row['pinned'] as int) != 0,
     archived: (row['archived'] as int) != 0,
     createdAt: _fromTs(row['created_at'] as int),
@@ -2184,11 +2219,12 @@ class DaemonStore {
       '''
       INSERT INTO buddies (
         id, name, persona, provider_id, model, models, thinking_level,
-        thinking_levels, heartbeat_minutes, session_idle_minutes,
+        thinking_levels, sub_session_provider_id, sub_session_model,
+        sub_session_thinking_level, heartbeat_minutes, session_idle_minutes,
         max_context_tokens, max_session_turns, quiet_hours_start,
         quiet_hours_end, auto_approve_watchers, paused, unread_count,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ''',
       <Object?>[
         config.id,
@@ -2199,6 +2235,9 @@ class DaemonStore {
         jsonEncode(config.models),
         config.thinkingLevel,
         jsonEncode(config.thinkingLevels),
+        config.subSessionProviderId,
+        config.subSessionModel,
+        config.subSessionThinkingLevel,
         config.heartbeatMinutes,
         config.sessionIdleMinutes,
         config.maxContextTokens,
@@ -2219,7 +2258,9 @@ class DaemonStore {
       '''
       UPDATE buddies SET
         name = ?, persona = ?, provider_id = ?, model = ?, models = ?,
-        thinking_level = ?, thinking_levels = ?, heartbeat_minutes = ?,
+        thinking_level = ?, thinking_levels = ?,
+        sub_session_provider_id = ?, sub_session_model = ?,
+        sub_session_thinking_level = ?, heartbeat_minutes = ?,
         session_idle_minutes = ?, max_context_tokens = ?, max_session_turns = ?,
         quiet_hours_start = ?, quiet_hours_end = ?, auto_approve_watchers = ?,
         paused = ?, unread_count = ?, updated_at = ?
@@ -2233,6 +2274,9 @@ class DaemonStore {
         jsonEncode(config.models),
         config.thinkingLevel,
         jsonEncode(config.thinkingLevels),
+        config.subSessionProviderId,
+        config.subSessionModel,
+        config.subSessionThinkingLevel,
         config.heartbeatMinutes,
         config.sessionIdleMinutes,
         config.maxContextTokens,
@@ -2320,6 +2364,9 @@ class DaemonStore {
     models: _models(row['models'] as String?),
     thinkingLevel: row['thinking_level'] as String?,
     thinkingLevels: _thinkingLevels(row['thinking_levels'] as String?),
+    subSessionProviderId: row['sub_session_provider_id'] as String?,
+    subSessionModel: row['sub_session_model'] as String?,
+    subSessionThinkingLevel: row['sub_session_thinking_level'] as String?,
     heartbeatMinutes:
         row['heartbeat_minutes'] as int? ?? kDefaultBuddyHeartbeatMinutes,
     sessionIdleMinutes:

@@ -17,6 +17,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 import 'package:uuid/uuid.dart';
 
 import '../buddy/buddy_engine.dart';
+import '../buddy/buddy_prompt.dart';
 import '../engine/session_engine.dart';
 import '../git/git_service.dart';
 import '../git/pr_service.dart';
@@ -144,6 +145,8 @@ const List<String> _kInternalMcpMethods = <String>[
   'internal.mcpArchiveSession',
   'internal.mcpSetSessionSummary',
   'internal.mcpNewWorktree',
+  'internal.mcpStartSession',
+  'internal.mcpSendSessionMessage',
   'internal.mcpSessionContext',
   'internal.mcpDisplayImage',
   'internal.mcpShowExplainer',
@@ -408,6 +411,33 @@ class SpeedDialServer {
           ],
         });
       };
+
+    _engine.onSessionTurnFinished =
+        (
+          Session session, {
+          required String outcome,
+          String? finalText,
+          String? errorMessage,
+        }) {
+          final String? buddyId = session.createdByBuddyId;
+          if (buddyId == null || buddyId.isEmpty) return;
+          final String? projectName = _store
+              .getProject(session.projectId)
+              ?.name;
+          _buddies.notifySubSessionFinished(
+            SubSessionFinishedEvent(
+              sessionId: session.id,
+              projectId: session.projectId,
+              projectName: projectName,
+              title: session.title,
+              outcome: outcome,
+              finalText: finalText,
+              errorMessage: errorMessage,
+              finishedAt: DateTime.now().toUtc(),
+            ),
+            buddyId: buddyId,
+          );
+        };
   }
 
   String _mcpSecretForBuddy(Buddy buddy) {
@@ -620,6 +650,11 @@ class SpeedDialServer {
           params,
         ),
         'internal.mcpNewWorktree' => _mcpNewWorktree(client, params),
+        'internal.mcpStartSession' => _mcpStartSession(client, params),
+        'internal.mcpSendSessionMessage' => _mcpSendSessionMessage(
+          client,
+          params,
+        ),
         'internal.mcpSessionContext' => _mcpSessionContext(client),
         'internal.mcpDisplayImage' => _mcpDisplayImage(client, params),
         'internal.mcpShowExplainer' => _mcpShowExplainer(client, params),
@@ -950,6 +985,82 @@ class SpeedDialServer {
           'workdir/cd; this tool cannot change your running harness process cwd. '
           'Existing uncommitted changes remain in the previous directory.',
     };
+  }
+
+  Future<Object?> _mcpStartSession(
+    _Client client,
+    Map<String, Object?> params,
+  ) async {
+    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    if (buddyId == null) {
+      throw DaemonError(
+        kErrUnauthenticated,
+        'start_session is only available to Buddy sessions',
+      );
+    }
+    final String projectId = _requiredString(params, 'projectId');
+    final String prompt = _requiredString(params, 'prompt').trim();
+    if (prompt.isEmpty) {
+      throw DaemonError(_kErrInvalidParams, 'prompt must be non-empty');
+    }
+    final String? title = params['title'] as String?;
+    final String? baseBranch = params['baseBranch'] as String?;
+    final setup = _buddies.resolveSubSessionSetup(
+      buddyId,
+      providerId: params['providerId'] as String?,
+      model: params['model'] as String?,
+      thinkingLevel: params['thinkingLevel'] as String?,
+    );
+    final Session session = await _engine.createSession(
+      projectId: projectId,
+      providerId: setup.providerId,
+      model: setup.model,
+      title: title,
+      baseBranch: baseBranch,
+      yolo: true,
+      prepareInBackground: false,
+      createdByBuddyId: buddyId,
+      createdByBuddyName: setup.buddyName,
+    );
+    _createdBroadcast.add(session.id);
+    _broadcast('session.created', <String, Object?>{'session': session.toJson()});
+    if (setup.thinkingLevel != null && setup.thinkingLevel!.isNotEmpty) {
+      try {
+        await _engine.setThinkingLevel(session.id, setup.thinkingLevel!);
+      } on Object {
+        // Keep provider default if thinking level is unsupported for the model.
+      }
+    }
+    await _engine.sendMessage(session.id, prompt);
+    final Session latest = _store.getSession(session.id) ?? session;
+    return <String, Object?>{
+      'sessionId': latest.id,
+      'projectId': latest.projectId,
+      'title': latest.title,
+      'providerId': latest.providerId,
+      'model': latest.model,
+      'status': latest.status.wire,
+    };
+  }
+
+  Future<Object?> _mcpSendSessionMessage(
+    _Client client,
+    Map<String, Object?> params,
+  ) async {
+    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    if (buddyId == null) {
+      throw DaemonError(
+        kErrUnauthenticated,
+        'send_session_message is only available to Buddy sessions',
+      );
+    }
+    final String sessionId = _requiredString(params, 'sessionId');
+    final String text = _requiredString(params, 'text').trim();
+    if (text.isEmpty) {
+      throw DaemonError(_kErrInvalidParams, 'text must be non-empty');
+    }
+    await _engine.sendMessage(sessionId, text, queue: true);
+    return <String, Object?>{'ok': true, 'sessionId': sessionId};
   }
 
   Future<Object?> _mcpDisplayImage(
@@ -2560,6 +2671,11 @@ class SpeedDialServer {
     final String persona = params['persona'] as String? ?? '';
     final String? model = params['model'] as String?;
     final String? thinkingLevel = params['thinkingLevel'] as String?;
+    final String? subSessionProviderId =
+        params['subSessionProviderId'] as String?;
+    final String? subSessionModel = params['subSessionModel'] as String?;
+    final String? subSessionThinkingLevel =
+        params['subSessionThinkingLevel'] as String?;
     final int heartbeatMinutes =
         _optionalInt(params, 'heartbeatMinutes') ??
         kDefaultBuddyHeartbeatMinutes;
@@ -2581,6 +2697,9 @@ class SpeedDialServer {
       persona: persona,
       model: model,
       thinkingLevel: thinkingLevel,
+      subSessionProviderId: subSessionProviderId,
+      subSessionModel: subSessionModel,
+      subSessionThinkingLevel: subSessionThinkingLevel,
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
       maxContextTokens: maxContextTokens,
@@ -2598,6 +2717,15 @@ class SpeedDialServer {
         params.containsKey('model') && params['model'] == null;
     final bool clearThinking =
         params.containsKey('thinkingLevel') && params['thinkingLevel'] == null;
+    final bool clearSubProvider =
+        params.containsKey('subSessionProviderId') &&
+        params['subSessionProviderId'] == null;
+    final bool clearSubModel =
+        params.containsKey('subSessionModel') &&
+        params['subSessionModel'] == null;
+    final bool clearSubThinking =
+        params.containsKey('subSessionThinkingLevel') &&
+        params['subSessionThinkingLevel'] == null;
     final bool clearQuiet =
         (params.containsKey('quietHoursStart') &&
             params['quietHoursStart'] == null) ||
@@ -2612,6 +2740,12 @@ class SpeedDialServer {
       model: params['model'] as String?,
       clearThinkingLevel: clearThinking,
       thinkingLevel: params['thinkingLevel'] as String?,
+      clearSubSessionProvider: clearSubProvider,
+      subSessionProviderId: params['subSessionProviderId'] as String?,
+      clearSubSessionModel: clearSubModel,
+      subSessionModel: params['subSessionModel'] as String?,
+      clearSubSessionThinkingLevel: clearSubThinking,
+      subSessionThinkingLevel: params['subSessionThinkingLevel'] as String?,
       heartbeatMinutes: _optionalInt(params, 'heartbeatMinutes'),
       sessionIdleMinutes: _optionalInt(params, 'sessionIdleMinutes'),
       maxContextTokens: _optionalInt(params, 'maxContextTokens'),

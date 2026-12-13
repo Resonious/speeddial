@@ -7,8 +7,10 @@ import 'package:speeddial_daemon/src/acp/acp_types.dart';
 import 'package:speeddial_daemon/src/agents/agent_client.dart';
 import 'package:speeddial_daemon/src/buddy/buddy_engine.dart';
 import 'package:speeddial_daemon/src/buddy/buddy_prompt.dart';
+import 'package:speeddial_daemon/src/buddy/buddy_store.dart';
 import 'package:speeddial_daemon/src/buddy/watcher_runner.dart';
 import 'package:speeddial_daemon/src/engine/session_engine.dart';
+import 'package:speeddial_daemon/src/mcp/built_in_mcp_server.dart';
 import 'package:speeddial_daemon/src/providers/provider_registry.dart';
 import 'package:speeddial_daemon/src/server/ws_server.dart';
 import 'package:speeddial_daemon/src/store/daemon_store.dart';
@@ -543,6 +545,231 @@ void main() {
         isWithinQuietHours(DateTime(2026, 12, 13, 14, 0), '13:00', '15:00'),
         isTrue,
       );
+    });
+
+    test('sub-session setup defaults to Buddy and respects overrides', () async {
+      final Buddy buddy = await engine.createBuddy(
+        name: 'Delegate Buddy',
+        providerId: 'claude',
+        model: 'claude-sonnet-4',
+        thinkingLevel: 'medium',
+      );
+      final inherited = engine.resolveSubSessionSetup(buddy.id);
+      expect(inherited.providerId, equals('claude'));
+      expect(inherited.model, equals('claude-sonnet-4'));
+      expect(inherited.thinkingLevel, equals('medium'));
+
+      // Override delegated session settings independently in Buddy config.
+      await engine.updateBuddy(
+        buddy.id,
+        subSessionProviderId: 'omp',
+        subSessionModel: 'fast-model',
+        subSessionThinkingLevel: 'low',
+      );
+      final overridden = engine.resolveSubSessionSetup(buddy.id);
+      expect(overridden.providerId, equals('omp'));
+      expect(overridden.model, equals('fast-model'));
+      expect(overridden.thinkingLevel, equals('low'));
+
+      // Clearing subSessionProviderId reverts to inheriting Buddy's own setup.
+      await engine.updateBuddy(
+        buddy.id,
+        clearSubSessionProvider: true,
+        clearSubSessionModel: true,
+        clearSubSessionThinkingLevel: true,
+      );
+      final reverted = engine.resolveSubSessionSetup(buddy.id);
+      expect(reverted.providerId, equals('claude'));
+      expect(reverted.model, equals('claude-sonnet-4'));
+      expect(reverted.thinkingLevel, equals('medium'));
+    });
+
+    test('wakes Buddy on sub-session completion with final reply and records sub_session turn', () async {
+      final List<String> proactivePushes = <String>[];
+      engine.onProactiveReply = (Buddy b, String text) {
+        proactivePushes.add('${b.name}: $text');
+      };
+
+      final Buddy buddy = await engine.createBuddy(
+        name: 'Ops Buddy',
+        providerId: 'omp',
+      );
+      turns.add(_ScriptedTurn(reply: 'Sub-session fixed the bug cleanly!'));
+
+      engine.notifySubSessionFinished(
+        SubSessionFinishedEvent(
+          sessionId: 'sess-sub-1',
+          projectId: 'proj-1',
+          projectName: 'SpeedDial',
+          title: 'Fix failing CI',
+          outcome: 'completed',
+          finalText: 'All tests are now green.',
+          finishedAt: clock,
+        ),
+        buddyId: buddy.id,
+      );
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+
+      expect(prompts.single, contains('Sub-Session Update'));
+      expect(prompts.single, contains('sess-sub-1'));
+      expect(prompts.single, contains('All tests are now green.'));
+      expect(prompts.single, contains('send_session_message'));
+      expect(
+        proactivePushes,
+        equals(<String>['Ops Buddy: Sub-session fixed the bug cleanly!']),
+      );
+      final BuddyTurn recorded = engine.listTurns(buddy.id).single;
+      expect(recorded.source, equals(BuddyTurnSource.subSession));
+      expect(recorded.watcherId, equals('sess-sub-1'));
+      expect(recorded.spoke, isTrue);
+    });
+
+    test('BuiltInMcpServer exposes start_session and send_session_message only to Buddy sessions', () async {
+      final BuiltInMcpServer regularMcp = BuiltInMcpServer(
+        sessionId: 'regular-session-1',
+        cwd: '/tmp',
+        daemonCall: (String method, Map<String, Object?> params) async =>
+            <String, Object?>{'tools': <Object?>[], 'warnings': <Object?>[]},
+      );
+      final Map<String, Object?> regularResp = (await regularMcp.handle(
+        <String, Object?>{'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+      ))!;
+      final List<Object?> regularTools =
+          ((regularResp['result']! as Map)['tools']! as List);
+      expect(
+        regularTools.any((Object? t) => (t! as Map)['name'] == 'start_session'),
+        isFalse,
+      );
+
+      final List<String> daemonCalls = <String>[];
+      final BuiltInMcpServer buddyMcp = BuiltInMcpServer(
+        sessionId: 'buddy:b1',
+        cwd: '/tmp',
+        daemonCall: (String method, Map<String, Object?> params) async {
+          daemonCalls.add(method);
+          if (method == 'internal.mcpListTools') {
+            return <String, Object?>{
+              'tools': <Object?>[],
+              'warnings': <Object?>[],
+            };
+          }
+          return <String, Object?>{'ok': true, 'sessionId': 'sub-1'};
+        },
+      );
+      final Map<String, Object?> buddyResp = (await buddyMcp.handle(
+        <String, Object?>{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
+      ))!;
+      final List<Object?> buddyTools =
+          ((buddyResp['result']! as Map)['tools']! as List);
+      expect(
+        buddyTools.any((Object? t) => (t! as Map)['name'] == 'start_session'),
+        isTrue,
+      );
+      expect(
+        buddyTools.any(
+          (Object? t) => (t! as Map)['name'] == 'send_session_message',
+        ),
+        isTrue,
+      );
+
+      await buddyMcp.handle(<String, Object?>{
+        'jsonrpc': '2.0',
+        'id': 3,
+        'method': 'tools/call',
+        'params': <String, Object?>{
+          'name': 'start_session',
+          'arguments': <String, Object?>{
+            'projectId': 'proj-1',
+            'prompt': 'Run tests',
+          },
+        },
+      });
+      await buddyMcp.handle(<String, Object?>{
+        'jsonrpc': '2.0',
+        'id': 4,
+        'method': 'tools/call',
+        'params': <String, Object?>{
+          'name': 'send_session_message',
+          'arguments': <String, Object?>{
+            'sessionId': 'sub-1',
+            'text': 'Also check lints',
+          },
+        },
+      });
+      expect(daemonCalls, contains('internal.mcpStartSession'));
+      expect(daemonCalls, contains('internal.mcpSendSessionMessage'));
+    });
+
+    test('BuddyStore migrates legacy turns/messages CHECK constraints for sub_session', () {
+      final Directory tempDir = Directory.systemTemp.createTempSync(
+        'buddy_migrate_',
+      );
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final String dbPath = '${tempDir.path}/buddy.db';
+      final Database legacy = sqlite3.open(dbPath);
+      try {
+        legacy.execute('''
+          CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
+            content TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'buddy'
+              CHECK (source IN ('user', 'heartbeat', 'watcher', 'buddy')),
+            watcher_id TEXT,
+            turn_id TEXT NOT NULL DEFAULT '',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+          ) STRICT;
+        ''');
+        legacy.execute('''
+          CREATE TABLE turns (
+            id TEXT PRIMARY KEY,
+            provider_session_id TEXT,
+            provider_id TEXT NOT NULL,
+            model TEXT,
+            source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher')),
+            watcher_id TEXT,
+            watcher_name TEXT,
+            spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
+            status TEXT NOT NULL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cost TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+          ) STRICT;
+        ''');
+        legacy.execute(
+          "INSERT INTO messages (role, content, source, turn_id) VALUES ('user', 'hello', 'user', 't0')",
+        );
+      } finally {
+        legacy.close();
+      }
+
+      final BuddyStore migrated = BuddyStore(dbPath);
+      try {
+        migrated.insertTurn(
+          BuddyTurn(
+            id: 't1',
+            providerId: 'omp',
+            source: BuddyTurnSource.subSession,
+            spoke: true,
+            status: 'completed',
+            startedAt: clock,
+          ),
+        );
+        final BuddyMessageRecord inserted = migrated.insertMessage(
+          role: 'buddy',
+          content: 'Sub-session done',
+          source: 'sub_session',
+          turnId: 't1',
+        );
+        expect(inserted.source, equals('sub_session'));
+        expect(migrated.listTurns().single.source, equals(BuddyTurnSource.subSession));
+      } finally {
+        migrated.dispose();
+      }
     });
   });
 

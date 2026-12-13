@@ -586,7 +586,10 @@ class _ActivityTab extends StatelessWidget {
         final String sourceLabel = switch (t.source) {
           BuddyTurnSource.user => 'User',
           BuddyTurnSource.heartbeat => 'Heartbeat',
-          BuddyTurnSource.watcher => 'Watcher · ${t.watcherName ?? t.watcherId ?? ''}',
+          BuddyTurnSource.watcher =>
+            'Watcher · ${t.watcherName ?? t.watcherId ?? ''}',
+          BuddyTurnSource.subSession =>
+            'Sub-session · ${t.watcherName ?? t.watcherId ?? ''}',
         };
         final String outcome = t.status == 'error'
             ? 'Error'

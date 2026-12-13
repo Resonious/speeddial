@@ -99,6 +99,8 @@ class _BuddyRuntime {
   int lastObservedDataVersion = 0;
 
   final Queue<_PendingUserTurn> pendingUserTurns = Queue<_PendingUserTurn>();
+  final List<SubSessionFinishedEvent> pendingSubSessions =
+      <SubSessionFinishedEvent>[];
   final List<FiredWatcherEvent> pendingWatchers = <FiredWatcherEvent>[];
   bool pendingHeartbeat = false;
 
@@ -202,6 +204,9 @@ class BuddyEngine {
     String persona = '',
     String? model,
     String? thinkingLevel,
+    String? subSessionProviderId,
+    String? subSessionModel,
+    String? subSessionThinkingLevel,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -213,6 +218,12 @@ class BuddyEngine {
     final String trimmedName = _validateName(name);
     final String trimmedPersona = _validatePersona(persona);
     _requireProvider(providerId);
+    final String? normalizedSubProvider = _normalizeNullable(
+      subSessionProviderId,
+    );
+    if (normalizedSubProvider != null) {
+      _requireProvider(normalizedSubProvider);
+    }
     _validateTimingAndLimits(
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
@@ -234,6 +245,9 @@ class BuddyEngine {
       models: initialModels,
       thinkingLevel: _normalizeNullable(thinkingLevel),
       thinkingLevels: const <String>[],
+      subSessionProviderId: normalizedSubProvider,
+      subSessionModel: _normalizeNullable(subSessionModel),
+      subSessionThinkingLevel: _normalizeNullable(subSessionThinkingLevel),
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
       maxContextTokens: maxContextTokens,
@@ -266,6 +280,12 @@ class BuddyEngine {
     String? model,
     bool clearThinkingLevel = false,
     String? thinkingLevel,
+    bool clearSubSessionProvider = false,
+    String? subSessionProviderId,
+    bool clearSubSessionModel = false,
+    String? subSessionModel,
+    bool clearSubSessionThinkingLevel = false,
+    String? subSessionThinkingLevel,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -284,6 +304,17 @@ class BuddyEngine {
     final String nextProviderId = providerId ?? existing.providerId;
     if (providerId != null) _requireProvider(providerId);
     final bool providerChanged = nextProviderId != existing.providerId;
+
+    final String? nextSubProviderId = clearSubSessionProvider
+        ? null
+        : (subSessionProviderId != null
+              ? _normalizeNullable(subSessionProviderId)
+              : existing.subSessionProviderId);
+    if (nextSubProviderId != null) {
+      _requireProvider(nextSubProviderId);
+    }
+    final bool subProviderChanged =
+        nextSubProviderId != existing.subSessionProviderId;
 
     final int nextHeartbeat = heartbeatMinutes ?? existing.heartbeatMinutes;
     final int nextIdle = sessionIdleMinutes ?? existing.sessionIdleMinutes;
@@ -329,6 +360,19 @@ class BuddyEngine {
                 ? _normalizeNullable(thinkingLevel)
                 : (providerChanged ? null : existing.thinkingLevel)),
       thinkingLevels: nextThinkingLevels,
+      subSessionProviderId: nextSubProviderId,
+      subSessionModel: clearSubSessionModel
+          ? null
+          : (subSessionModel != null
+                ? _normalizeNullable(subSessionModel)
+                : (subProviderChanged ? null : existing.subSessionModel)),
+      subSessionThinkingLevel: clearSubSessionThinkingLevel
+          ? null
+          : (subSessionThinkingLevel != null
+                ? _normalizeNullable(subSessionThinkingLevel)
+                : (subProviderChanged
+                      ? null
+                      : existing.subSessionThinkingLevel)),
       heartbeatMinutes: nextHeartbeat,
       sessionIdleMinutes: nextIdle,
       maxContextTokens: nextMaxTokens,
@@ -547,6 +591,60 @@ class BuddyEngine {
     _requireConfig(buddyId);
     final _BuddyRuntime runtime = _requireRuntime(buddyId);
     runtime.pendingHeartbeat = true;
+    unawaited(_drainQueue(buddyId));
+  }
+
+  /// Resolves the provider/model/thinking setup for a regular SpeedDial session
+  /// started by [buddyId], falling back from explicit call overrides → Buddy's
+  /// `subSession*` settings → Buddy's own harness/model/thinking settings.
+  ({
+    String buddyName,
+    String providerId,
+    String? model,
+    String? thinkingLevel,
+  })
+  resolveSubSessionSetup(
+    String buddyId, {
+    String? providerId,
+    String? model,
+    String? thinkingLevel,
+  }) {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final String effectiveProvider =
+        _normalizeNullable(providerId) ??
+        config.subSessionProviderId ??
+        config.providerId;
+    final bool inheritsBuddyModel = effectiveProvider == config.providerId;
+    final bool inheritsSubModel =
+        config.subSessionProviderId == null ||
+        effectiveProvider == config.subSessionProviderId;
+    final String? effectiveModel =
+        _normalizeNullable(model) ??
+        (inheritsSubModel ? config.subSessionModel : null) ??
+        (inheritsBuddyModel ? config.model : null);
+    final String? effectiveThinking =
+        _normalizeNullable(thinkingLevel) ??
+        (inheritsSubModel ? config.subSessionThinkingLevel : null) ??
+        (inheritsBuddyModel ? config.thinkingLevel : null);
+    return (
+      buddyName: config.name,
+      providerId: effectiveProvider,
+      model: effectiveModel,
+      thinkingLevel: effectiveThinking,
+    );
+  }
+
+  /// Enqueues a sub-session completion notification onto [buddyId] so Buddy can
+  /// inspect the result, reply via `send_session_message`, or update the user.
+  void notifySubSessionFinished(
+    SubSessionFinishedEvent event, {
+    required String buddyId,
+  }) {
+    if (_disposed) return;
+    final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
+    if (config == null || config.paused) return;
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    runtime.pendingSubSessions.add(event);
     unawaited(_drainQueue(buddyId));
   }
 
@@ -797,6 +895,26 @@ class BuddyEngine {
       return;
     }
 
+    if (runtime.pendingSubSessions.isNotEmpty) {
+      if (config.paused) {
+        runtime.pendingSubSessions.clear();
+        return;
+      }
+      final List<SubSessionFinishedEvent> batch =
+          List<SubSessionFinishedEvent>.of(runtime.pendingSubSessions);
+      runtime.pendingSubSessions.clear();
+      await _runTurn(
+        runtime,
+        config,
+        source: BuddyTurnSource.subSession,
+        finishedSubSessions: batch,
+      );
+      if (!_disposed && _runtimes.containsKey(buddyId)) {
+        unawaited(_drainQueue(buddyId));
+      }
+      return;
+    }
+
     if (runtime.pendingWatchers.isNotEmpty) {
       if (config.paused) {
         runtime.pendingWatchers.clear();
@@ -834,6 +952,8 @@ class BuddyEngine {
     required BuddyTurnSource source,
     _PendingUserTurn? userTurn,
     List<FiredWatcherEvent> firedWatchers = const <FiredWatcherEvent>[],
+    List<SubSessionFinishedEvent> finishedSubSessions =
+        const <SubSessionFinishedEvent>[],
   }) async {
     final DateTime startedAt = _now().toUtc();
     final String turnId = _uuid.v4().replaceAll('-', '').substring(0, 16);
@@ -853,12 +973,22 @@ class BuddyEngine {
     onBuddyUpdated?.call(_decorate(config));
     onIdleChanged?.call();
 
-    final String? primaryWatcherId = firedWatchers.isEmpty
-        ? null
-        : firedWatchers.first.watcherId;
-    final String? primaryWatcherName = firedWatchers.isEmpty
-        ? null
-        : firedWatchers.map((FiredWatcherEvent e) => e.watcherName).join(', ');
+    final String? primaryWatcherId = switch (source) {
+      BuddyTurnSource.watcher when firedWatchers.isNotEmpty =>
+        firedWatchers.first.watcherId,
+      BuddyTurnSource.subSession when finishedSubSessions.isNotEmpty =>
+        finishedSubSessions.first.sessionId,
+      _ => null,
+    };
+    final String? primaryWatcherName = switch (source) {
+      BuddyTurnSource.watcher when firedWatchers.isNotEmpty =>
+        firedWatchers.map((FiredWatcherEvent e) => e.watcherName).join(', '),
+      BuddyTurnSource.subSession when finishedSubSessions.isNotEmpty =>
+        finishedSubSessions
+            .map((SubSessionFinishedEvent e) => e.title)
+            .join(', '),
+      _ => null,
+    };
 
     runtime.store.insertTurn(
       BuddyTurn(
@@ -879,18 +1009,27 @@ class BuddyEngine {
     // Buddy decides to speak, or shown when user enables quiet-checks view).
     final String originActivityId = 'buddy-origin-$turnId';
     if (isProactive) {
-      final String originTitle = source == BuddyTurnSource.heartbeat
-          ? 'Heartbeat check-in'
-          : 'Watcher · ${primaryWatcherName ?? 'trigger'}';
+      final String originTitle = switch (source) {
+        BuddyTurnSource.heartbeat => 'Heartbeat check-in',
+        BuddyTurnSource.watcher =>
+          'Watcher · ${primaryWatcherName ?? 'trigger'}',
+        BuddyTurnSource.subSession =>
+          'Sub-session · ${primaryWatcherName ?? 'finished'}',
+        BuddyTurnSource.user => 'User',
+      };
+      final String originKind = switch (source) {
+        BuddyTurnSource.heartbeat => 'buddy_heartbeat',
+        BuddyTurnSource.watcher => 'buddy_watcher',
+        BuddyTurnSource.subSession => 'buddy_sub_session',
+        BuddyTurnSource.user => 'buddy_user',
+      };
       final ({int seq, DateTime timestamp, SessionEvent event}) originEvt =
           runtime.store.appendEvent(
             turnId,
             AgentActivityEvent(
               activity: AgentActivity(
                 id: originActivityId,
-                kind: source == BuddyTurnSource.heartbeat
-                    ? 'buddy_heartbeat'
-                    : 'buddy_watcher',
+                kind: originKind,
                 title: originTitle,
                 status: AgentActivityStatus.running,
               ),
@@ -964,6 +1103,10 @@ class BuddyEngine {
         ),
         BuddyTurnSource.watcher => buildWatcherPrompt(
           fired: firedWatchers,
+          now: startedAt,
+        ),
+        BuddyTurnSource.subSession => buildSubSessionPrompt(
+          finished: finishedSubSessions,
           now: startedAt,
         ),
       };
@@ -1181,18 +1324,28 @@ class BuddyEngine {
 
       final bool spoke = runtime.activeTurnSpoke;
       if (isProactive) {
-        final String doneTitle = source == BuddyTurnSource.heartbeat
-            ? (spoke ? 'Heartbeat' : 'Heartbeat · nothing new')
-            : 'Watcher · ${primaryWatcherName ?? 'trigger'}';
+        final String doneTitle = switch (source) {
+          BuddyTurnSource.heartbeat =>
+            spoke ? 'Heartbeat' : 'Heartbeat · nothing new',
+          BuddyTurnSource.watcher =>
+            'Watcher · ${primaryWatcherName ?? 'trigger'}',
+          BuddyTurnSource.subSession =>
+            'Sub-session · ${primaryWatcherName ?? 'finished'}',
+          BuddyTurnSource.user => 'User',
+        };
+        final String doneKind = switch (source) {
+          BuddyTurnSource.heartbeat => 'buddy_heartbeat',
+          BuddyTurnSource.watcher => 'buddy_watcher',
+          BuddyTurnSource.subSession => 'buddy_sub_session',
+          BuddyTurnSource.user => 'buddy_user',
+        };
         final ({int seq, DateTime timestamp, SessionEvent event}) doneOrigin =
             runtime.store.appendEvent(
               turnId,
               AgentActivityEvent(
                 activity: AgentActivity(
                   id: originActivityId,
-                  kind: source == BuddyTurnSource.heartbeat
-                      ? 'buddy_heartbeat'
-                      : 'buddy_watcher',
+                  kind: doneKind,
                   title: doneTitle,
                   status: AgentActivityStatus.completed,
                 ),
@@ -1904,6 +2057,9 @@ class BuddyEngine {
       models: config.models,
       thinkingLevel: config.thinkingLevel,
       thinkingLevels: config.thinkingLevels,
+      subSessionProviderId: config.subSessionProviderId,
+      subSessionModel: config.subSessionModel,
+      subSessionThinkingLevel: config.subSessionThinkingLevel,
       heartbeatMinutes: config.heartbeatMinutes,
       sessionIdleMinutes: config.sessionIdleMinutes,
       maxContextTokens: config.maxContextTokens,
@@ -1995,6 +2151,9 @@ class BuddyEngine {
     models: models,
     thinkingLevel: thinkingLevel ?? existing.thinkingLevel,
     thinkingLevels: thinkingLevels,
+    subSessionProviderId: existing.subSessionProviderId,
+    subSessionModel: existing.subSessionModel,
+    subSessionThinkingLevel: existing.subSessionThinkingLevel,
     heartbeatMinutes: existing.heartbeatMinutes,
     sessionIdleMinutes: existing.sessionIdleMinutes,
     maxContextTokens: existing.maxContextTokens,

@@ -200,6 +200,44 @@ class SessionGitBadges extends StatelessWidget {
   }
 }
 
+/// Tinted pill identifying a regular session kicked off by a Buddy.
+class _BuddySessionBadge extends StatelessWidget {
+  const _BuddySessionBadge({super.key, required this.buddyName});
+
+  final String buddyName;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color color = Theme.of(context).colorScheme.tertiary;
+    return Tooltip(
+      message: 'Started by $buddyName',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: color.withValues(alpha: 0.35), width: 0.8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.auto_awesome, size: 10, color: color),
+            const SizedBox(width: 3),
+            Text(
+              buddyName,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: color,
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// One tinted pill in the [SessionGitBadges] strip, styled like
 /// [SessionStatusChip].
 class _GitBadge extends StatelessWidget {
@@ -568,11 +606,23 @@ class SessionRow extends StatelessWidget {
         !session.preparing &&
         session.status != SessionStatus.closed;
 
+    final bool isBuddy = session.isBuddySession;
     return Material(
       type: MaterialType.transparency,
-      child: ListTile(
-        dense: true,
-        contentPadding: const EdgeInsets.only(left: 24, right: 4),
+      child: Container(
+        decoration: isBuddy
+            ? BoxDecoration(
+                border: Border(
+                  left: BorderSide(
+                    color: scheme.tertiary.withValues(alpha: 0.8),
+                    width: 2.5,
+                  ),
+                ),
+              )
+            : null,
+        child: ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.only(left: isBuddy ? 21.5 : 24, right: 4),
         selected: selected,
         selectedTileColor: scheme.surfaceContainerHighest,
         leading: Tooltip(
@@ -647,6 +697,11 @@ class SessionRow extends StatelessWidget {
                 const Tooltip(
                   message: 'Archived',
                   child: Icon(Icons.inventory_2_outlined, size: 12),
+                ),
+              if (session.isBuddySession)
+                _BuddySessionBadge(
+                  key: Key('session-buddy-badge-${session.id}'),
+                  buddyName: session.createdByBuddyName ?? 'Buddy',
                 ),
               ProviderBadge(providerId: session.providerId),
               SessionStatusChip(
@@ -727,6 +782,7 @@ class SessionRow extends StatelessWidget {
             Navigator.of(context).pop();
           }
         },
+        ),
       ),
     );
   }

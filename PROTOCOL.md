@@ -174,6 +174,8 @@ Session = {
   backgroundTasks: string[],  // default [] when absent; titles of active background tasks
                               // (subagents, background commands, or agent background work) on
                               // the live session; non-empty while idle means "in background"
+  createdByBuddyId?: string | null,   // set when initiated by a Buddy via start_session
+  createdByBuddyName?: string | null, // display name of the initiating Buddy
   pinned: boolean,            // defaults to false when absent; pinned sessions sort first
   archived: boolean,
   createdAt: string,
@@ -1129,7 +1131,7 @@ visible Buddy messages.
 
 ```ts
 BuddyStatus = "idle" | "running" | "checking" | "waking" | "paused" | "error"
-BuddyTurnSource = "user" | "heartbeat" | "watcher"
+BuddyTurnSource = "user" | "heartbeat" | "watcher" | "sub_session"
 BuddyWatcherMatchKind =
   | "exit_zero" | "exit_code" | "non_empty"
   | "stdout_equals" | "stdout_contains" | "stdout_regex" | "on_change"
@@ -1143,6 +1145,9 @@ Buddy = {
   models: string[],              // last advertised selectable models for provider
   thinkingLevel: string | null,
   thinkingLevels: string[],
+  subSessionProviderId: string | null,    // optional harness override for Buddy-started sessions (null = same as Buddy)
+  subSessionModel: string | null,         // optional model override for Buddy-started sessions
+  subSessionThinkingLevel: string | null, // optional thinking-level override for Buddy-started sessions
   heartbeatMinutes: int,         // 0 disables heartbeats; nonzero must be >= 60
   sessionIdleMinutes: int,       // default 30, >= 1
   maxContextTokens: int,         // default 100000; 0 disables token cap
@@ -1218,8 +1223,14 @@ BuddyTurn = {
 ```
 
 - `buddies.list {}` → `{buddies: Buddy[]}`
-- `buddies.create {name: string, providerId: string, persona?: string, model?: string, thinkingLevel?: string, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
-- `buddies.update {buddyId: string, name?: string, persona?: string, providerId?: string, model?: string | null, thinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
+- `buddies.create {name: string, providerId: string, persona?: string, model?: string, thinkingLevel?: string, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
+- `buddies.update {buddyId: string, name?: string, persona?: string, providerId?: string, model?: string | null, thinkingLevel?: string | null, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
+
+Buddy sessions also receive two Buddy-only built-in MCP tools on the `speeddial` bridge:
+- `start_session {projectId: string, prompt: string, title?: string, baseBranch?: string, providerId?: string, model?: string, thinkingLevel?: string}` — creates a regular SpeedDial session tagged with `createdByBuddyId`/`createdByBuddyName` (defaulting to the Buddy's configured sub-session or own harness/model/thinking level, always `yolo: true`) and sends `prompt`.
+- `send_session_message {sessionId: string, text: string}` — sends a follow-up message or reply to an existing session.
+
+When a turn finishes (completes, cancels, or errors) on a Buddy-started session, the daemon automatically wakes the owning Buddy with a `sub_session` turn carrying the session metadata and final reply (or error) so Buddy can inspect, reply via `send_session_message`, or update the user.
 - `buddies.delete {buddyId: string}` → `{}` — stops any live process/timers and deletes `<db-dir>/buddies/<buddyId>/`
 - `buddies.history {buddyId: string, beforeSeq?: int, limit?: int, includeSilent?: boolean}` → `{events: SessionEvent[], hasMore: boolean}`
 - `buddies.send {buddyId: string, text: string, attachments?: OutgoingAttachment[]}` → `{seq: int}` — enqueues/sends a user message to the Buddy

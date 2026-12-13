@@ -2864,6 +2864,9 @@ class FakeDaemonClient implements DaemonClient {
     String persona = '',
     String? model,
     String? thinkingLevel,
+    String? subSessionProviderId,
+    String? subSessionModel,
+    String? subSessionThinkingLevel,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -2884,6 +2887,9 @@ class FakeDaemonClient implements DaemonClient {
       models: const <String>['claude-sonnet-4', 'claude-opus-4'],
       thinkingLevel: thinkingLevel,
       thinkingLevels: const <String>['low', 'medium', 'high'],
+      subSessionProviderId: subSessionProviderId,
+      subSessionModel: subSessionModel,
+      subSessionThinkingLevel: subSessionThinkingLevel,
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
       maxContextTokens: maxContextTokens,
@@ -2918,6 +2924,12 @@ class FakeDaemonClient implements DaemonClient {
     String? model,
     bool clearThinkingLevel = false,
     String? thinkingLevel,
+    bool clearSubSessionProvider = false,
+    String? subSessionProviderId,
+    bool clearSubSessionModel = false,
+    String? subSessionModel,
+    bool clearSubSessionThinkingLevel = false,
+    String? subSessionThinkingLevel,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -2942,6 +2954,19 @@ class FakeDaemonClient implements DaemonClient {
         thinkingLevel: clearThinkingLevel
             ? () => null
             : (thinkingLevel != null ? () => thinkingLevel : null),
+        subSessionProviderId: clearSubSessionProvider
+            ? () => null
+            : (subSessionProviderId != null
+                  ? () => subSessionProviderId
+                  : null),
+        subSessionModel: clearSubSessionModel
+            ? () => null
+            : (subSessionModel != null ? () => subSessionModel : null),
+        subSessionThinkingLevel: clearSubSessionThinkingLevel
+            ? () => null
+            : (subSessionThinkingLevel != null
+                  ? () => subSessionThinkingLevel
+                  : null),
         heartbeatMinutes: heartbeatMinutes,
         sessionIdleMinutes: sessionIdleMinutes,
         maxContextTokens: maxContextTokens,
@@ -2963,6 +2988,40 @@ class FakeDaemonClient implements DaemonClient {
     _buddies[buddyId] = updated;
     _buddyUpdatesController.add(updated);
     return updated;
+  }
+
+  /// Test helper: inserts a Buddy-initiated regular session into the demo
+  /// project without disturbing existing tests that expect 2 default sessions.
+  Session seedBuddySession({
+    required String buddyId,
+    required String buddyName,
+    String title = 'Buddy delegated task',
+    String providerId = 'claude',
+  }) {
+    _ensureSeeded();
+    final DateTime now = DateTime.now().toUtc();
+    final String id = 'sess-${++_sessionCounter}';
+    final Session session = Session(
+      id: id,
+      projectId: _projects.first.id,
+      providerId: providerId,
+      title: title,
+      status: SessionStatus.idle,
+      model: 'claude-sonnet-4',
+      cwd: _projects.first.path,
+      baseBranch: null,
+      yolo: true,
+      createdByBuddyId: buddyId,
+      createdByBuddyName: buddyName,
+      archived: false,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _sessions[id] = session;
+    _history[id] = <SessionEvent>[];
+    _seqBySession[id] = 0;
+    if (!_disposed) _sessionUpdatesController.add(session);
+    return session;
   }
 
   @override

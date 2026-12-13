@@ -160,7 +160,7 @@ class BuddyStore {
         role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
         content TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'buddy'
-          CHECK (source IN ('user', 'heartbeat', 'watcher', 'buddy')),
+          CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'buddy')),
         watcher_id TEXT,
         turn_id TEXT NOT NULL DEFAULT '',
         attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -243,7 +243,7 @@ class BuddyStore {
         provider_session_id TEXT,
         provider_id TEXT NOT NULL,
         model TEXT,
-        source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher')),
+        source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session')),
         watcher_id TEXT,
         watcher_name TEXT,
         spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
@@ -294,6 +294,105 @@ class BuddyStore {
         updated_at TEXT NOT NULL
       ) STRICT;
     ''');
+    _migrateSourceConstraints();
+  }
+
+  /// Migrates pre-existing `buddy.db` files whose `turns`/`messages` CHECK
+  /// constraints did not yet include `'sub_session'`.
+  void _migrateSourceConstraints() {
+    final ResultSet turnSchema = _db.select(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turns'",
+    );
+    if (turnSchema.isNotEmpty) {
+      final String sql = turnSchema.first['sql'] as String? ?? '';
+      if (!sql.contains('sub_session')) {
+        _db.execute('BEGIN');
+        try {
+          _db.execute('''
+            CREATE TABLE turns_v2 (
+              id TEXT PRIMARY KEY,
+              provider_session_id TEXT,
+              provider_id TEXT NOT NULL,
+              model TEXT,
+              source TEXT NOT NULL
+                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session')),
+              watcher_id TEXT,
+              watcher_name TEXT,
+              spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
+              status TEXT NOT NULL,
+              input_tokens INTEGER,
+              output_tokens INTEGER,
+              cache_read_tokens INTEGER,
+              cost TEXT,
+              started_at TEXT NOT NULL,
+              finished_at TEXT
+            ) STRICT;
+          ''');
+          _db.execute('INSERT INTO turns_v2 SELECT * FROM turns;');
+          _db.execute('DROP TABLE turns;');
+          _db.execute('ALTER TABLE turns_v2 RENAME TO turns;');
+          _db.execute('COMMIT');
+        } on Object {
+          _db.execute('ROLLBACK');
+          rethrow;
+        }
+      }
+    }
+    final ResultSet msgSchema = _db.select(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+    );
+    if (msgSchema.isNotEmpty) {
+      final String sql = msgSchema.first['sql'] as String? ?? '';
+      if (!sql.contains('sub_session')) {
+        _db.execute('BEGIN');
+        try {
+          _db.execute('DROP TRIGGER IF EXISTS messages_ai;');
+          _db.execute('DROP TRIGGER IF EXISTS messages_ad;');
+          _db.execute('DROP TRIGGER IF EXISTS messages_au;');
+          _db.execute('''
+            CREATE TABLE messages_v2 (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
+              content TEXT NOT NULL,
+              source TEXT NOT NULL DEFAULT 'buddy'
+                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'buddy')),
+              watcher_id TEXT,
+              turn_id TEXT NOT NULL DEFAULT '',
+              attachments_json TEXT NOT NULL DEFAULT '[]',
+              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            ) STRICT;
+          ''');
+          _db.execute('INSERT INTO messages_v2 SELECT * FROM messages;');
+          _db.execute('DROP TABLE messages;');
+          _db.execute('ALTER TABLE messages_v2 RENAME TO messages;');
+          _db.execute('''
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+              INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+          ''');
+          _db.execute('''
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+              INSERT INTO messages_fts(messages_fts, rowid, content)
+              VALUES ('delete', old.id, old.content);
+            END;
+          ''');
+          _db.execute('''
+            CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+              INSERT INTO messages_fts(messages_fts, rowid, content)
+              VALUES ('delete', old.id, old.content);
+              INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+          ''');
+          _db.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('rebuild');",
+          );
+          _db.execute('COMMIT');
+        } on Object {
+          _db.execute('ROLLBACK');
+          rethrow;
+        }
+      }
+    }
   }
 
   void _restrictPermissions() {

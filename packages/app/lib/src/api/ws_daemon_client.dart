@@ -1970,6 +1970,9 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String persona = '',
     String? model,
     String? thinkingLevel,
+    String? subSessionProviderId,
+    String? subSessionModel,
+    String? subSessionThinkingLevel,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -1986,6 +1989,9 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'persona': persona,
         'model': ?model,
         'thinkingLevel': ?thinkingLevel,
+        'subSessionProviderId': ?subSessionProviderId,
+        'subSessionModel': ?subSessionModel,
+        'subSessionThinkingLevel': ?subSessionThinkingLevel,
         'heartbeatMinutes': heartbeatMinutes,
         'sessionIdleMinutes': sessionIdleMinutes,
         'maxContextTokens': maxContextTokens,
@@ -2008,6 +2014,12 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String? model,
     bool clearThinkingLevel = false,
     String? thinkingLevel,
+    bool clearSubSessionProvider = false,
+    String? subSessionProviderId,
+    bool clearSubSessionModel = false,
+    String? subSessionModel,
+    bool clearSubSessionThinkingLevel = false,
+    String? subSessionThinkingLevel,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -2028,6 +2040,18 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'thinkingLevel': null
       else
         'thinkingLevel': ?thinkingLevel,
+      if (clearSubSessionProvider)
+        'subSessionProviderId': null
+      else
+        'subSessionProviderId': ?subSessionProviderId,
+      if (clearSubSessionModel)
+        'subSessionModel': null
+      else
+        'subSessionModel': ?subSessionModel,
+      if (clearSubSessionThinkingLevel)
+        'subSessionThinkingLevel': null
+      else
+        'subSessionThinkingLevel': ?subSessionThinkingLevel,
       'heartbeatMinutes': ?heartbeatMinutes,
       'sessionIdleMinutes': ?sessionIdleMinutes,
       'maxContextTokens': ?maxContextTokens,

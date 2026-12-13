@@ -407,18 +407,20 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                     ),
             ),
 
-            // Composer
-            SafeArea(
-              top: false,
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                decoration: BoxDecoration(
-                  border: Border(top: BorderSide(color: colors.border)),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
+            // Composer — matches regular chat Composer (send/stop inside
+            // TextField suffixIcon so Android padded tap targets never drift
+            // out of vertical alignment with the input border).
+            Material(
+              color: scheme.surfaceContainerLow,
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    Expanded(
+                    const Divider(height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
                       child: Focus(
                         onKeyEvent: (FocusNode _, KeyEvent event) {
                           if (event is KeyDownEvent &&
@@ -436,50 +438,61 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                           enabled: !dormant,
                           minLines: 1,
                           maxLines: 5,
+                          keyboardType: TextInputType.multiline,
+                          textInputAction: TextInputAction.newline,
                           decoration: InputDecoration(
                             hintText: dormant
                                 ? 'Daemon unreachable…'
                                 : 'Message ${buddy.name}…',
-                            border: const OutlineInputBorder(),
-                            isDense: true,
+                            suffixIcon: active
+                                ? Padding(
+                                    padding: const EdgeInsets.all(4),
+                                    child: IconButton(
+                                      key: const Key('buddy-cancel-button'),
+                                      tooltip: 'Cancel turn',
+                                      onPressed: _cancel,
+                                      icon: const Icon(
+                                        Icons.stop_circle_outlined,
+                                      ),
+                                    ),
+                                  )
+                                : ValueListenableBuilder<TextEditingValue>(
+                                    valueListenable: _composerController,
+                                    builder: (
+                                      BuildContext context,
+                                      TextEditingValue value,
+                                      Widget? _,
+                                    ) {
+                                      final bool canSend =
+                                          !dormant &&
+                                          !_sending &&
+                                          value.text.trim().isNotEmpty;
+                                      return Padding(
+                                        padding: const EdgeInsets.all(4),
+                                        child: IconButton(
+                                          key: const Key('buddy-send-button'),
+                                          tooltip: 'Send message',
+                                          onPressed: canSend ? _send : null,
+                                          style: IconButton.styleFrom(
+                                            backgroundColor: scheme.primary,
+                                            foregroundColor: scheme.onPrimary,
+                                            disabledBackgroundColor:
+                                                Colors.transparent,
+                                            disabledForegroundColor:
+                                                scheme.onSurfaceVariant,
+                                          ),
+                                          icon: const Icon(
+                                            Icons.send,
+                                            size: 18,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    if (active)
-                      IconButton.filledTonal(
-                        key: const Key('buddy-cancel-button'),
-                        tooltip: 'Cancel turn',
-                        onPressed: _cancel,
-                        icon: const Icon(Icons.stop, size: 18),
-                      )
-                    else
-                      ValueListenableBuilder<TextEditingValue>(
-                        valueListenable: _composerController,
-                        builder: (
-                          BuildContext context,
-                          TextEditingValue value,
-                          Widget? _,
-                        ) {
-                          final bool canSend =
-                              !dormant &&
-                              !_sending &&
-                              value.text.trim().isNotEmpty;
-                          return IconButton(
-                            key: const Key('buddy-send-button'),
-                            tooltip: 'Send message',
-                            onPressed: canSend ? _send : null,
-                            style: IconButton.styleFrom(
-                              backgroundColor: scheme.primary,
-                              foregroundColor: scheme.onPrimary,
-                              disabledBackgroundColor: Colors.transparent,
-                              disabledForegroundColor: scheme.onSurfaceVariant,
-                            ),
-                            icon: const Icon(Icons.send, size: 18),
-                          );
-                        },
-                      ),
                   ],
                 ),
               ),

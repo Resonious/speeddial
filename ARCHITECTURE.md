@@ -252,7 +252,11 @@ lib/src/buddy/      Multi-Buddy proactive companion engine (`BuddyEngine`, `Budd
                     or a hidden first-turn preamble otherwise, rotate on idle/token/turn
                     limits, support `NO_REPLY` silent heartbeats plus direct `messages`
                     inserts, receive the built-in `speeddial` MCP bridge (daemon-wide
-                    profiles + search/image/explainer), and keep `DaemonAutoUpdate`
+                    profiles + search/image/explainer + Buddy-only `start_session` and
+                    `send_session_message` for spawning and replying to regular SpeedDial
+                    sessions), wake automatically on delegated sub-session turn completion
+                    (`sub_session` turn source) with configurable sub-session harness/model/thinking
+                    defaults (defaulting to Buddy's own setup), and keep `DaemonAutoUpdate`
                     busy while running.
 lib/src/engine/     SessionEngine owns live AgentClient processes per session, maps
                     transport updates to protocol SessionEvents, assigns seq, persists

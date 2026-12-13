@@ -320,6 +320,16 @@ class SessionEngine {
   final ProviderRegistry _providers;
   final Future<void> Function(Session session, String finalText)?
   _onTurnComplete;
+
+  /// Optional listener notified whenever a Buddy-owned session finishes a turn
+  /// (`completed`, `cancelled`, or `error`).
+  void Function(
+    Session session, {
+    required String outcome,
+    String? finalText,
+    String? errorMessage,
+  })?
+  onSessionTurnFinished;
   final Set<Future<void>> _turnNotifications = <Future<void>>{};
 
   /// Git operations for per-session worktrees (`baseBranch` on
@@ -714,6 +724,8 @@ class SessionEngine {
     bool yolo = false,
     bool shortPrompt = false,
     bool prepareInBackground = false,
+    String? createdByBuddyId,
+    String? createdByBuddyName,
   }) => _withSessionOperation(() async {
     final spec = _providers.byId(providerId);
     if (spec == null) {
@@ -811,6 +823,8 @@ class SessionEngine {
       yolo: yolo,
       shortPrompt: shortPrompt,
       preparing: prepareInBackground,
+      createdByBuddyId: createdByBuddyId,
+      createdByBuddyName: createdByBuddyName,
       archived: false,
       createdAt: now,
       lastActivityAt: now,
@@ -3314,7 +3328,11 @@ class SessionEngine {
     bool alreadyPersisted = false,
   }) {
     final sessionId = live.sessionId;
-    live.finalReply = _onTurnComplete == null ? null : FinalReply();
+    live.finalReply =
+        (_onTurnComplete == null &&
+            (onSessionTurnFinished == null || !live.session.isBuddySession))
+        ? null
+        : FinalReply();
     _toolCalls[sessionId] = <String, ToolCall>{};
     _toolCallImages[sessionId] = <String, Attachment>{};
     live.agentResponded = false;
@@ -3384,6 +3402,13 @@ class SessionEngine {
           !_hasPendingQueue(live.sessionId)) {
         _notifyTurnComplete(live.session, finalText);
       }
+      if (live.session.isBuddySession && !_hasPendingQueue(live.sessionId)) {
+        onSessionTurnFinished?.call(
+          live.session,
+          outcome: finished ? 'completed' : 'cancelled',
+          finalText: finalText,
+        );
+      }
       return finished;
     } on Object catch (error) {
       if (!live.closed) {
@@ -3414,6 +3439,14 @@ class SessionEngine {
           ),
         );
         _setStatus(live, SessionStatus.error, activity: true);
+        if (live.session.isBuddySession) {
+          onSessionTurnFinished?.call(
+            live.session,
+            outcome: 'error',
+            finalText: live.finalReply?.text,
+            errorMessage: message,
+          );
+        }
       }
       return false;
     } finally {
@@ -4415,6 +4448,8 @@ class SessionEngine {
       canSleep: canSleep,
       waking: waking,
       backgroundTasks: backgroundTasks,
+      createdByBuddyId: session.createdByBuddyId,
+      createdByBuddyName: session.createdByBuddyName,
       pinned: session.pinned,
       archived: session.archived,
       createdAt: session.createdAt,
@@ -4558,6 +4593,8 @@ class SessionEngine {
           ? session.completionRevision + 1
           : session.completionRevision,
       done: completed ? true : (status == SessionStatus.idle && session.done),
+      createdByBuddyId: session.createdByBuddyId,
+      createdByBuddyName: session.createdByBuddyName,
       archived: session.archived,
       pinned: session.pinned,
       createdAt: session.createdAt,
@@ -4589,6 +4626,8 @@ class SessionEngine {
     preparationStep: session.preparationStep,
     completionRevision: session.completionRevision,
     done: session.done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: session.archived,
     pinned: session.pinned,
     createdAt: session.createdAt,
@@ -4615,6 +4654,8 @@ class SessionEngine {
     preparationStep: session.preparationStep,
     completionRevision: session.completionRevision,
     done: session.done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: session.archived,
     pinned: pinned,
     createdAt: session.createdAt,
@@ -4643,6 +4684,8 @@ class SessionEngine {
     preparationStep: session.preparationStep,
     completionRevision: session.completionRevision,
     done: session.done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: session.archived,
     pinned: session.pinned,
     createdAt: session.createdAt,
@@ -4669,6 +4712,8 @@ class SessionEngine {
     preparationStep: session.preparationStep,
     completionRevision: session.completionRevision,
     done: archived ? false : session.done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: archived,
     pinned: session.pinned,
     createdAt: session.createdAt,
@@ -4697,6 +4742,8 @@ class SessionEngine {
     preparationStep: session.preparationStep,
     completionRevision: session.completionRevision,
     done: session.done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: session.archived,
     pinned: session.pinned,
     createdAt: session.createdAt,
@@ -4724,6 +4771,8 @@ class SessionEngine {
         preparationStep: session.preparationStep,
         completionRevision: session.completionRevision,
         done: session.done,
+        createdByBuddyId: session.createdByBuddyId,
+        createdByBuddyName: session.createdByBuddyName,
         archived: session.archived,
         pinned: session.pinned,
         createdAt: session.createdAt,
@@ -4758,6 +4807,8 @@ class SessionEngine {
     preparationStep: preparing == false ? null : session.preparationStep,
     completionRevision: session.completionRevision,
     done: session.done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: session.archived,
     pinned: session.pinned,
     createdAt: session.createdAt,
@@ -4784,6 +4835,8 @@ class SessionEngine {
     preparationStep: session.preparationStep,
     completionRevision: session.completionRevision,
     done: done,
+    createdByBuddyId: session.createdByBuddyId,
+    createdByBuddyName: session.createdByBuddyName,
     archived: session.archived,
     pinned: session.pinned,
     createdAt: session.createdAt,

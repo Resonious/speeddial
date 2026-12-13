@@ -107,13 +107,14 @@ class BuiltInMcpServer {
   bool get _isBuddySession => _sessionId.startsWith('buddy:');
 
   List<Map<String, Object?>> get _builtInTools => _isBuddySession
-      ? _tools
-            .where(
-              (Map<String, Object?> t) =>
-                  t['name'] != 'set_session_summary' &&
-                  t['name'] != 'new_worktree',
-            )
-            .toList(growable: false)
+      ? <Map<String, Object?>>[
+          ..._tools.where(
+            (Map<String, Object?> t) =>
+                t['name'] != 'set_session_summary' &&
+                t['name'] != 'new_worktree',
+          ),
+          ..._buddyOnlyTools,
+        ]
       : _tools;
 
   Map<String, Object?> _initialize(Map<String, Object?> params) {
@@ -228,6 +229,8 @@ class BuiltInMcpServer {
         'unarchive_session' => await _setSessionArchived(arguments, false),
         'new_worktree' => await _newWorktree(arguments),
         'set_session_summary' => await _setSessionSummary(arguments),
+        'start_session' => await _startSession(arguments),
+        'send_session_message' => await _sendSessionMessage(arguments),
         'display_image' => await _displayImage(arguments),
         'show_explainer' => await _showExplainer(arguments),
         _ => await _callManagedTool(rawName, arguments),
@@ -242,15 +245,77 @@ class BuiltInMcpServer {
     }
   }
 
+  Future<Map<String, Object?>> _startSession(
+    Map<String, Object?> arguments,
+  ) async {
+    if (!_isBuddySession) {
+      throw const _McpRpcError(
+        -32601,
+        'start_session is only available to Buddy sessions',
+      );
+    }
+    final String? projectId = _optionalString(arguments, 'projectId');
+    final String? prompt = _optionalString(arguments, 'prompt');
+    if (projectId == null) {
+      throw ArgumentError('projectId must be a non-empty string');
+    }
+    if (prompt == null) {
+      throw ArgumentError('prompt must be a non-empty string');
+    }
+    final String? title = _optionalString(arguments, 'title');
+    final String? baseBranch = _optionalString(arguments, 'baseBranch');
+    final String? providerId = _optionalString(arguments, 'providerId');
+    final String? model = _optionalString(arguments, 'model');
+    final String? thinkingLevel = _optionalString(arguments, 'thinkingLevel');
+    final Object? result = await _daemonCall(
+      'internal.mcpStartSession',
+      <String, Object?>{
+        'projectId': projectId,
+        'prompt': prompt,
+        'title': ?title,
+        'baseBranch': ?baseBranch,
+        'providerId': ?providerId,
+        'model': ?model,
+        'thinkingLevel': ?thinkingLevel,
+      },
+    );
+    return _textResult(_pretty(result));
+  }
+
+  Future<Map<String, Object?>> _sendSessionMessage(
+    Map<String, Object?> arguments,
+  ) async {
+    if (!_isBuddySession) {
+      throw const _McpRpcError(
+        -32601,
+        'send_session_message is only available to Buddy sessions',
+      );
+    }
+    final String? sessionId = _optionalString(arguments, 'sessionId');
+    final String? text = _optionalString(arguments, 'text');
+    if (sessionId == null) {
+      throw ArgumentError('sessionId must be a non-empty string');
+    }
+    if (text == null) {
+      throw ArgumentError('text must be a non-empty string');
+    }
+    final Object? result = await _daemonCall(
+      'internal.mcpSendSessionMessage',
+      <String, Object?>{'sessionId': sessionId, 'text': text},
+    );
+    return _textResult(_pretty(result));
+  }
+
   Future<Map<String, Object?>> _discoverMcpTools(
     Map<String, Object?> arguments,
   ) async {
     final String query = (_optionalString(arguments, 'query') ?? '')
         .toLowerCase();
     final Map<String, Object?> listed = await _listTools();
-    final Set<Object?> builtInNames = _tools
-        .map((tool) => tool['name'])
-        .toSet();
+    final Set<Object?> builtInNames = <Object?>{
+      ..._tools.map((tool) => tool['name']),
+      ..._buddyOnlyTools.map((tool) => tool['name']),
+    };
     final List<Map<String, Object?>> tools = (listed['tools']! as List)
         .cast<Map<String, Object?>>()
         .where((tool) => !builtInNames.contains(tool['name']))
@@ -589,6 +654,73 @@ class BuiltInMcpServer {
         'id': id,
         'error': <String, Object?>{'code': code, 'message': message},
       };
+
+  static const List<Map<String, Object?>> _buddyOnlyTools =
+      <Map<String, Object?>>[
+        <String, Object?>{
+          'name': 'start_session',
+          'title': 'Start a SpeedDial session',
+          'description':
+              'Start a regular SpeedDial coding/project session in yolo mode and send it an initial prompt. Defaults to Buddy\'s configured sub-session (or own) harness, model, and thinking level. Buddy is automatically notified when the session finishes its turn.',
+          'inputSchema': <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'projectId': <String, Object?>{
+                'type': 'string',
+                'description': 'Target project id (from search_projects).',
+              },
+              'prompt': <String, Object?>{
+                'type': 'string',
+                'description': 'Initial instruction to send to the new session.',
+              },
+              'title': <String, Object?>{
+                'type': 'string',
+                'description': 'Optional concise title for the session.',
+              },
+              'baseBranch': <String, Object?>{
+                'type': 'string',
+                'description':
+                    'Optional git base branch to create an isolated worktree from.',
+              },
+              'providerId': <String, Object?>{
+                'type': 'string',
+                'description': 'Optional harness override.',
+              },
+              'model': <String, Object?>{
+                'type': 'string',
+                'description': 'Optional model id override.',
+              },
+              'thinkingLevel': <String, Object?>{
+                'type': 'string',
+                'description': 'Optional thinking level override.',
+              },
+            },
+            'required': <String>['projectId', 'prompt'],
+            'additionalProperties': false,
+          },
+        },
+        <String, Object?>{
+          'name': 'send_session_message',
+          'title': 'Reply to a SpeedDial session',
+          'description':
+              'Send a follow-up message or reply to an existing SpeedDial session (for example, a sub-session you started that just finished a turn).',
+          'inputSchema': <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'sessionId': <String, Object?>{
+                'type': 'string',
+                'description': 'Target SpeedDial session id.',
+              },
+              'text': <String, Object?>{
+                'type': 'string',
+                'description': 'Message to send to the session.',
+              },
+            },
+            'required': <String>['sessionId', 'text'],
+            'additionalProperties': false,
+          },
+        },
+      ];
 
   static const List<Map<String, Object?>> _tools = <Map<String, Object?>>[
     <String, Object?>{

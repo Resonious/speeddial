@@ -37,8 +37,11 @@ class SettingsStore extends ChangeNotifier {
       'speeddial.projectSessionDefaults.v1';
 
   static const String leftRailTabStorageKey = 'speeddial.leftRailTab.v1';
+  static const String hideBuddySessionsStorageKey =
+      'speeddial.hideBuddySessions.v1';
 
   LeftRailTab _leftRailTab = LeftRailTab.sessions;
+  bool _hideBuddySessions = false;
   ThemeMode _themeMode = ThemeMode.system;
   String? _providerId;
   bool _yolo = false;
@@ -48,6 +51,10 @@ class SettingsStore extends ChangeNotifier {
   Object? _lastError;
 
   LeftRailTab get leftRailTab => _leftRailTab;
+
+  /// When true, Buddy-initiated regular sessions are hidden from the Sessions
+  /// project tree and Inbox list.
+  bool get hideBuddySessions => _hideBuddySessions;
 
   ThemeMode get themeMode => _themeMode;
 
@@ -70,13 +77,17 @@ class SettingsStore extends ChangeNotifier {
             leftRailTabStorageKey,
           )] ??
           LeftRailTab.sessions;
+      final bool hideBuddySessions =
+          prefs.getBool(hideBuddySessionsStorageKey) ?? false;
       final bool changed =
           tab != _leftRailTab ||
+          hideBuddySessions != _hideBuddySessions ||
           (mode != null && mode != _themeMode) ||
           providerId != _providerId;
       if (mode != null) _themeMode = mode;
       _providerId = providerId;
       _leftRailTab = tab;
+      _hideBuddySessions = hideBuddySessions;
       _yolo = prefs.getBool(yoloStorageKey) ?? false;
       _shortPrompt = prefs.getBool(shortPromptStorageKey) ?? false;
       _lastError = null;
@@ -180,6 +191,21 @@ class SettingsStore extends ChangeNotifier {
     try {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       await prefs.setString(leftRailTabStorageKey, tab.name);
+    } catch (error) {
+      _lastError = error;
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> setHideBuddySessions(bool value) async {
+    if (value == _hideBuddySessions) return;
+    _hideBuddySessions = value;
+    _lastError = null;
+    notifyListeners();
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(hideBuddySessionsStorageKey, value);
     } catch (error) {
       _lastError = error;
       notifyListeners();

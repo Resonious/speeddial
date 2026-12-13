@@ -76,7 +76,8 @@ enum BuddyStatus {
 enum BuddyTurnSource {
   user('user'),
   heartbeat('heartbeat'),
-  watcher('watcher');
+  watcher('watcher'),
+  subSession('sub_session');
 
   const BuddyTurnSource(this.wire);
 
@@ -86,6 +87,7 @@ enum BuddyTurnSource {
     'user' => user,
     'heartbeat' => heartbeat,
     'watcher' => watcher,
+    'sub_session' => subSession,
     _ => throw FormatException('Unknown BuddyTurnSource: $value'),
   };
 }
@@ -149,6 +151,9 @@ class Buddy {
     this.models = const <String>[],
     this.thinkingLevel,
     this.thinkingLevels = const <String>[],
+    this.subSessionProviderId,
+    this.subSessionModel,
+    this.subSessionThinkingLevel,
     this.heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     this.sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     this.maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -176,6 +181,12 @@ class Buddy {
   final List<String> models;
   final String? thinkingLevel;
   final List<String> thinkingLevels;
+
+  /// Optional override for regular SpeedDial sessions kicked off by this Buddy.
+  /// Null inherits the Buddy's own `providerId`, `model`, and `thinkingLevel`.
+  final String? subSessionProviderId;
+  final String? subSessionModel;
+  final String? subSessionThinkingLevel;
   final int heartbeatMinutes;
   final int sessionIdleMinutes;
   final int maxContextTokens;
@@ -205,6 +216,9 @@ class Buddy {
     List<String>? models,
     String? Function()? thinkingLevel,
     List<String>? thinkingLevels,
+    String? Function()? subSessionProviderId,
+    String? Function()? subSessionModel,
+    String? Function()? subSessionThinkingLevel,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -233,6 +247,15 @@ class Buddy {
     models: models ?? this.models,
     thinkingLevel: thinkingLevel == null ? this.thinkingLevel : thinkingLevel(),
     thinkingLevels: thinkingLevels ?? this.thinkingLevels,
+    subSessionProviderId: subSessionProviderId == null
+        ? this.subSessionProviderId
+        : subSessionProviderId(),
+    subSessionModel: subSessionModel == null
+        ? this.subSessionModel
+        : subSessionModel(),
+    subSessionThinkingLevel: subSessionThinkingLevel == null
+        ? this.subSessionThinkingLevel
+        : subSessionThinkingLevel(),
     heartbeatMinutes: heartbeatMinutes ?? this.heartbeatMinutes,
     sessionIdleMinutes: sessionIdleMinutes ?? this.sessionIdleMinutes,
     maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -271,6 +294,9 @@ class Buddy {
     models: _parseStringList(json['models']),
     thinkingLevel: json['thinkingLevel'] as String?,
     thinkingLevels: _parseStringList(json['thinkingLevels']),
+    subSessionProviderId: json['subSessionProviderId'] as String?,
+    subSessionModel: json['subSessionModel'] as String?,
+    subSessionThinkingLevel: json['subSessionThinkingLevel'] as String?,
     heartbeatMinutes:
         json['heartbeatMinutes'] as int? ?? kDefaultBuddyHeartbeatMinutes,
     sessionIdleMinutes:
@@ -310,6 +336,9 @@ class Buddy {
     'models': models,
     'thinkingLevel': thinkingLevel,
     'thinkingLevels': thinkingLevels,
+    'subSessionProviderId': subSessionProviderId,
+    'subSessionModel': subSessionModel,
+    'subSessionThinkingLevel': subSessionThinkingLevel,
     'heartbeatMinutes': heartbeatMinutes,
     'sessionIdleMinutes': sessionIdleMinutes,
     'maxContextTokens': maxContextTokens,
@@ -343,6 +372,9 @@ class Buddy {
       _listEquals(other.models, models) &&
       other.thinkingLevel == thinkingLevel &&
       _listEquals(other.thinkingLevels, thinkingLevels) &&
+      other.subSessionProviderId == subSessionProviderId &&
+      other.subSessionModel == subSessionModel &&
+      other.subSessionThinkingLevel == subSessionThinkingLevel &&
       other.heartbeatMinutes == heartbeatMinutes &&
       other.sessionIdleMinutes == sessionIdleMinutes &&
       other.maxContextTokens == maxContextTokens &&
@@ -374,6 +406,9 @@ class Buddy {
     Object.hashAll(models),
     thinkingLevel,
     Object.hashAll(thinkingLevels),
+    subSessionProviderId,
+    subSessionModel,
+    subSessionThinkingLevel,
     heartbeatMinutes,
     sessionIdleMinutes,
     maxContextTokens,
