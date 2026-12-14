@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
+import 'message_timestamp.dart';
+
 /// Messages sent while a turn runs wait above the composer as raw dough on
 /// the counter: a still, pale version of the user's bubble that rises in
 /// once. Each can be steered into the running turn (when the harness can),
@@ -190,13 +192,26 @@ class _QueuedRowState extends State<_QueuedRow>
                         : scheme.onPrimaryContainer,
                   ),
                 ),
-                if (files > 0)
-                  Text(
-                    files == 1 ? '1 file' : '$files files',
+                Tooltip(
+                  message: formatFullMessageTimestamp(
+                    context,
+                    message.createdAt,
+                  ),
+                  child: Text(
+                    files > 0
+                        ? '${files == 1 ? '1 file' : '$files files'} · '
+                              '${formatMessageTimestamp(context, message.createdAt)}'
+                        : formatMessageTimestamp(context, message.createdAt),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: scheme.onSurfaceVariant,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
                     ),
                   ),
+                ),
               ],
             ),
           ),

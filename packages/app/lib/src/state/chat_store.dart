@@ -53,6 +53,7 @@ class OutgoingMessage {
     required this.text,
     this.attachments = const <OutgoingAttachment>[],
     this.upload,
+    this.timestamp,
   });
 
   /// Client-local identity, unique within one [ChatStore].
@@ -63,6 +64,9 @@ class OutgoingMessage {
   /// Fraction (0–1) of [StreamedAttachment] bytes uploaded, when the message
   /// carries any; it reaches 1 before `sessions.send` goes out.
   final ValueListenable<double>? upload;
+
+  /// Local send time shown until the daemon echoes the persisted timestamp.
+  final DateTime? timestamp;
 }
 
 /// Per-session event buffer plus its live subscription state.
@@ -605,6 +609,7 @@ class ChatStore extends StoreBase {
             text: text,
             attachments: attachments,
             upload: upload,
+            timestamp: DateTime.now().toUtc(),
           );
     if (message != null) {
       buffer!.outgoing.add(message);
@@ -1328,7 +1333,7 @@ class ChatStore extends StoreBase {
       run.buffer.write(text);
       run.dirty = true;
       run.seq = seq;
-      run.timestamp = timestamp;
+      run.timestamp = timestamp ?? run.timestamp;
       return;
     }
     // Different event type (or the other chunk family): the run closes, so

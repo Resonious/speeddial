@@ -18,6 +18,7 @@ import 'explainer/explainer_view.dart';
 import 'history_expansion.dart';
 import 'landing_sparks.dart';
 import 'latest_button.dart';
+import 'message_timestamp.dart';
 import 'message_view.dart';
 import 'oven.dart';
 import 'plan_panel.dart';
@@ -45,6 +46,7 @@ class UserMessageItem extends TimelineItem {
     this.attachments = const <Attachment>[],
     this.forkSeq,
     this.notice,
+    this.timestamp,
   });
 
   /// Persisted turn outcome; daemon receipt alone is not agent delivery.
@@ -57,6 +59,9 @@ class UserMessageItem extends TimelineItem {
 
   /// Sequence of this message event; null for unpersisted/test-only items.
   final int? forkSeq;
+
+  /// When the daemon recorded this message; null for unpersisted/test items.
+  final DateTime? timestamp;
 }
 
 /// An image the agent explicitly displayed for the user.
@@ -79,6 +84,7 @@ class AgentMessageItem extends TimelineItem {
     this.forkSeq,
     this.streaming = false,
     this.writing = false,
+    this.timestamp,
   });
   final bool streaming;
 
@@ -89,6 +95,9 @@ class AgentMessageItem extends TimelineItem {
 
   /// Last chunk sequence in this rendered agent message.
   final int? forkSeq;
+
+  /// When the daemon recorded this message; null for unpersisted/test items.
+  final DateTime? timestamp;
 }
 
 /// One logical agent thought assembled from its identified chunks.
@@ -546,6 +555,7 @@ List<TimelineItem> deriveTimelineItems(
             text: e.text,
             forkSeq: e.seq,
             streaming: running,
+            timestamp: e.timestamp,
           ),
         );
       case FoldedAgentThought e:
@@ -620,6 +630,7 @@ List<TimelineItem> deriveTimelineItems(
                 notice: notices[e],
                 attachments: e.attachments,
                 forkSeq: e.seq,
+                timestamp: e.timestamp,
               ),
             );
           case ImageEvent e:
@@ -678,6 +689,7 @@ List<TimelineItem> deriveTimelineItems(
       forkSeq: last.forkSeq,
       streaming: last.streaming,
       writing: true,
+      timestamp: last.timestamp,
     );
   }
   // As for thoughts, the closing event settles the crew even when the
@@ -1673,6 +1685,7 @@ class _TimelineRow extends StatelessWidget {
         isUser: true,
         text: i.text,
         seq: i.forkSeq,
+        timestamp: i.timestamp,
         onFork: onFork,
         onRewind: onRewind,
         child: _deliveredBubble(
@@ -1700,6 +1713,7 @@ class _TimelineRow extends StatelessWidget {
         isUser: false,
         text: i.text,
         seq: i.forkSeq,
+        timestamp: i.timestamp,
         onFork: onFork,
         onRewind: onRewind,
         child: AgentMessageView(
@@ -1883,6 +1897,7 @@ class _PendingMessageRowState extends State<_PendingMessageRow> {
       isUser: true,
       text: widget.message.text,
       seq: null,
+      timestamp: widget.message.upload == null ? widget.message.timestamp : null,
       onFork: null,
       reserveFork: widget.forkable,
       child: BakingBubble(
@@ -1924,8 +1939,8 @@ class _DisplayedImage extends StatelessWidget {
   );
 }
 
-/// Adds compact copy and fork actions to user and agent messages without
-/// making non-message timeline rows actionable.
+/// Adds compact copy and fork actions and a timestamp caption to user and agent
+/// messages without making non-message timeline rows actionable.
 class _MessageWithActions extends StatelessWidget {
   const _MessageWithActions({
     required this.child,
@@ -1935,6 +1950,7 @@ class _MessageWithActions extends StatelessWidget {
     required this.onFork,
     this.onRewind,
     this.reserveFork = false,
+    this.timestamp,
   });
 
   final Widget child;
@@ -1946,6 +1962,9 @@ class _MessageWithActions extends StatelessWidget {
 
   /// Holds the fork button's space while there is nothing to fork yet.
   final bool reserveFork;
+
+  /// Shown beneath the bubble when present.
+  final DateTime? timestamp;
 
   @override
   Widget build(BuildContext context) {
@@ -1995,10 +2014,21 @@ class _MessageWithActions extends StatelessWidget {
         ),
       );
     }
-    if (buttons.isEmpty) return child;
-    return _MessageActionsLayout(
-      isUser: isUser,
-      children: <Widget>[child, ...buttons],
+    final Widget row = buttons.isEmpty
+        ? child
+        : _MessageActionsLayout(
+            isUser: isUser,
+            children: <Widget>[child, ...buttons],
+          );
+    final DateTime? sentAt = timestamp;
+    if (sentAt == null) return row;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        row,
+        MessageTimestamp(timestamp: sentAt, alignRight: isUser),
+      ],
     );
   }
 }

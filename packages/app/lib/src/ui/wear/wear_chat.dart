@@ -8,6 +8,7 @@ import '../../state/chat_store.dart';
 import '../../state/replies_store.dart';
 import '../../state/session_timeline.dart';
 import '../../state/turn_cache.dart';
+import '../chat/message_timestamp.dart';
 import '../chat/question_banner.dart';
 import 'wear_scaffold.dart';
 
@@ -198,10 +199,15 @@ sealed class _WearTimelineItem {
 }
 
 class _WearMessageItem extends _WearTimelineItem {
-  const _WearMessageItem({required this.text, required this.user});
+  const _WearMessageItem({
+    required this.text,
+    required this.user,
+    this.timestamp,
+  });
 
   final String text;
   final bool user;
+  final DateTime? timestamp;
 }
 
 class _WearActivityItem extends _WearTimelineItem {
@@ -221,8 +227,10 @@ List<_WearTimelineItem> _deriveWearTimeline(List<SessionEvent> events) {
   final List<_WearTimelineItem> result = <_WearTimelineItem>[];
   for (final FoldedSessionEntry entry in foldSessionEvents(events)) {
     switch (entry) {
-      case FoldedAgentMessage(:final text):
-        result.add(_WearMessageItem(text: text, user: false));
+      case FoldedAgentMessage(:final text, :final timestamp):
+        result.add(
+          _WearMessageItem(text: text, user: false, timestamp: timestamp),
+        );
       case FoldedAgentThought():
         result.add(
           const _WearActivityItem(
@@ -243,7 +251,7 @@ List<_WearTimelineItem> _deriveWearTimeline(List<SessionEvent> events) {
         switch (event) {
           case HistoryRewoundEvent():
             break;
-          case UserMessageEvent(:final text, :final attachments):
+          case UserMessageEvent(:final text, :final attachments, :final timestamp):
             final ({List<SentReply> replies, String body}) parsed =
                 parseReplies(text);
             final String display = parsed.body.isNotEmpty
@@ -253,7 +261,9 @@ List<_WearTimelineItem> _deriveWearTimeline(List<SessionEvent> events) {
                 : attachments.length == 1
                 ? 'Sent an attachment'
                 : 'Sent ${attachments.length} attachments';
-            result.add(_WearMessageItem(text: display, user: true));
+            result.add(
+              _WearMessageItem(text: display, user: true, timestamp: timestamp),
+            );
           case PlanEvent(:final entries):
             result.add(
               _WearActivityItem(
@@ -416,24 +426,48 @@ class _WearMessageBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ColorScheme colors = Theme.of(context).colorScheme;
-    return Align(
-      alignment: item.user ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 190),
-        margin: const EdgeInsets.only(bottom: 5),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        decoration: BoxDecoration(
-          color: item.user ? colors.primary : colors.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Text(
-          item.text,
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-            color: item.user ? colors.onPrimary : colors.onSurface,
-          ),
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme colors = theme.colorScheme;
+    final DateTime? timestamp = item.timestamp;
+    final Widget bubble = Container(
+      constraints: const BoxConstraints(maxWidth: 190),
+      margin: EdgeInsets.only(bottom: timestamp == null ? 5 : 2),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: item.user ? colors.primary : colors.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Text(
+        item.text,
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: item.user ? colors.onPrimary : colors.onSurface,
         ),
       ),
+    );
+    if (timestamp == null) {
+      return Align(
+        alignment: item.user ? Alignment.centerRight : Alignment.centerLeft,
+        child: bubble,
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: item.user
+          ? CrossAxisAlignment.end
+          : CrossAxisAlignment.start,
+      children: <Widget>[
+        bubble,
+        MessageTimestamp(
+          timestamp: timestamp,
+          alignRight: item.user,
+          padding: const EdgeInsets.fromLTRB(6, 0, 6, 5),
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: colors.onSurfaceVariant.withValues(alpha: 0.78),
+            fontSize: 10,
+            fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
     );
   }
 }

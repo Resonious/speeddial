@@ -574,7 +574,9 @@ lib/src/ui/settings/         daemon-scoped MCP profile list/editor, installed
                              and requires explicit confirmation for permanent deletion.
                              State and errors live in SessionsStore; partial failures
                              update removed-session caches before surfacing the error.
-lib/src/ui/chat/             timeline (virtualized centered CustomScrollView, reversed), message bubbles,
+lib/src/ui/chat/             timeline (virtualized centered CustomScrollView, reversed), message bubbles
+                             with non-selectable localized timestamp captions and full date/time tooltips
+                             (`message_timestamp.dart`, shared with queued messages and Wear chat),
                              a Restore banner for archived sessions (search results also
                              restore and open sessions through SessionsStore),
                              a placeholder conversation while a session's history first loads

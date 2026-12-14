@@ -282,7 +282,7 @@ final class _ChunkBuilder implements _EntryBuilder {
   void append(String delta, int? latestSeq, DateTime? latestTimestamp) {
     text.write(delta);
     seq = latestSeq;
-    timestamp = latestTimestamp;
+    timestamp = latestTimestamp ?? timestamp;
   }
 
   @override
