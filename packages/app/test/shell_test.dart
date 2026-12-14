@@ -8,6 +8,7 @@ import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/ui/chat/chat_pane.dart';
 import 'package:speeddial_app/src/ui/connection_status_indicator.dart';
+import 'package:speeddial_app/src/ui/home/home_pane.dart';
 import 'package:speeddial_app/src/ui/left/left_rail.dart';
 
 void main() {
@@ -82,7 +83,7 @@ void main() {
     expect(find.text('Daemons'), findsOneWidget);
     expect(find.byTooltip('Add daemon'), findsOneWidget);
     // Chat pane.
-    expect(find.text('Select or create a session'), findsOneWidget);
+    expect(find.byType(HomePane), findsOneWidget);
     // Right panel.
     expect(find.text('Notes'), findsOneWidget);
   });
@@ -121,7 +122,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Notes'), findsNothing);
     // Chat and left rail remain visible while the right panel is hidden.
-    expect(find.text('Select or create a session'), findsOneWidget);
+    expect(find.byType(HomePane), findsOneWidget);
     expect(find.text('Daemons'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Toggle notes'));
@@ -220,7 +221,7 @@ void main() {
     await pumpApp(tester, size: const Size(390, 844));
 
     expect(find.byKey(const Key('left-rail-resize-handle')), findsNothing);
-    expect(find.text('Select or create a session'), findsOneWidget);
+    expect(find.byType(HomePane), findsOneWidget);
     expect(find.text('Daemons'), findsNothing);
     expect(find.text('Notes'), findsNothing);
 

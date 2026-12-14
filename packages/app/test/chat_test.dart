@@ -20,6 +20,7 @@ import 'package:speeddial_app/src/ui/chat/tool_call_card.dart';
 import 'package:speeddial_app/src/ui/chat/tool_call_heat.dart';
 import 'package:speeddial_app/src/ui/chat/timeline.dart';
 import 'package:speeddial_app/src/ui/daemon_error_text.dart';
+import 'package:speeddial_app/src/ui/home/home_pane.dart';
 
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
@@ -885,12 +886,12 @@ void main() {
     expect(find.byType(Composer), findsOneWidget);
   });
 
-  testWidgets('empty state shows the select-session placeholder', (
+  testWidgets('with no session selected it shows the home pane', (
     WidgetTester tester,
   ) async {
     await pumpChat(tester, selectSession: false);
 
-    expect(find.text('Select or create a session'), findsOneWidget);
+    expect(find.byType(HomePane), findsOneWidget);
     expect(find.byType(ToolCallCard), findsNothing);
     expect(find.byType(PlanPanel), findsNothing);
   });

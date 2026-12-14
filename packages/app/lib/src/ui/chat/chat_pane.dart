@@ -11,6 +11,7 @@ import '../../state/file_transfer_store.dart';
 import '../../state/replies_store.dart';
 import '../../state/turn_cache.dart';
 import '../daemon_error_text.dart';
+import '../home/home_pane.dart';
 import '../session_restored_notice.dart';
 import '../toast.dart';
 import 'ante_controls.dart';
@@ -163,10 +164,15 @@ class _ChatPaneState extends State<ChatPane> {
         final String? daemonId = data.selection.selectedDaemonId;
         final String? sessionId = data.selection.selectedSessionId;
         if (daemonId == null || sessionId == null) {
-          return const Column(
+          return Column(
             children: <Widget>[
-              FileTransferBanner(),
-              Expanded(child: _EmptyState()),
+              const FileTransferBanner(),
+              Expanded(
+                child: HomePane(
+                  onSessionCreated: () =>
+                      widget.composerFocusNode?.requestFocus(),
+                ),
+              ),
             ],
           );
         }
@@ -1100,22 +1106,6 @@ class _AsleepSessionBanner extends StatelessWidget {
       curve: Curves.easeOutCubic,
       alignment: Alignment.topCenter,
       child: child,
-    );
-  }
-}
-
-class _EmptyState extends StatelessWidget {
-  const _EmptyState();
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
-    return Center(
-      child: Text(
-        'Select or create a session',
-        style: Theme.of(context).textTheme.bodyMedium
-            ?.copyWith(color: scheme.onSurfaceVariant),
-      ),
     );
   }
 }

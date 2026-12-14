@@ -551,6 +551,14 @@ lib/src/ui/left/             tabbed rail: Sessions keeps the selected daemon's p
                              and short prompt —
                              model/thinking are picked in the
                              composer on the live session), pin/unpin/rename/archive/delete menus
+lib/src/ui/home/             the center pane when nothing is selected (`HomePane`, shown by
+                             ChatPane): greeting and summary, daemons still connecting
+                             (with Retry), every Buddy across active daemons, and Unread —
+                             sessions whose completion is unacknowledged (`done`) or that wait
+                             on permission, honouring the hide-Buddy-sessions setting. Loads
+                             projects, sessions and Buddies once per reachable daemon; the
+                             stores keep them live. Unread rows reuse SessionRow; ones that
+                             arrive while it shows rise in through FreshArrival.
 lib/src/ui/settings/         daemon-scoped MCP profile list/editor, installed
                              harness/version list with update actions, write-only
                              daemon environment editor, per-daemon mobile push

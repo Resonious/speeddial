@@ -397,10 +397,14 @@ class SessionRow extends StatelessWidget {
     this.daemonName,
     this.excerpt,
     this.highlight,
+    this.contentPadding,
   });
 
   final Session session;
   final bool selected;
+
+  /// Overrides the rail's nested indent, e.g. for a row inside a card.
+  final EdgeInsets? contentPadding;
   final String daemonId;
   final String projectId;
   final String? projectName;
@@ -622,7 +626,9 @@ class SessionRow extends StatelessWidget {
             : null,
         child: ListTile(
           dense: true,
-          contentPadding: EdgeInsets.only(left: isBuddy ? 21.5 : 24, right: 4),
+          contentPadding:
+              contentPadding ??
+              EdgeInsets.only(left: isBuddy ? 21.5 : 24, right: 4),
         selected: selected,
         selectedTileColor: scheme.surfaceContainerHighest,
         leading: Tooltip(
