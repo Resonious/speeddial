@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
+import 'package:speeddial_app/src/state/buddies_store.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
@@ -572,4 +574,99 @@ void main() {
       findsWidgets,
     );
   });
+
+  test(
+    'BuddiesStore paginates chunked history without duplicating or looping',
+    () async {
+      final List<SessionEvent> fullHistory = <SessionEvent>[
+        UserMessageEvent(text: 'Reconcile 2026', seq: 1),
+        for (int i = 0; i < 10; i++)
+          AgentMessageChunkEvent(
+            text: '[chunk-$i]',
+            messageId: 'm-long',
+            seq: i + 2,
+          ),
+      ];
+      final _PagedHistoryBuddyClient client = _PagedHistoryBuddyClient(
+        fullHistory,
+      );
+      final Buddy buddy = (await client.listBuddies()).first;
+      final BuddiesStore store = BuddiesStore(
+        clientFor: (_) => client,
+        historyPageSize: 4,
+      );
+      addTearDown(store.dispose);
+
+      await store.loadBuddyDetails('test', buddy.id);
+      expect(store.hasMoreHistoryFor('test', buddy.id), isTrue);
+      expect(store.eventsFor('test', buddy.id), hasLength(1));
+      expect(
+        (store.eventsFor('test', buddy.id).single as AgentMessageChunkEvent)
+            .text,
+        equals('[chunk-6][chunk-7][chunk-8][chunk-9]'),
+      );
+
+      // Concurrent loadMoreHistory calls must coalesce into one RPC with
+      // beforeSeq = 8 (the oldest raw seq from page 1, NOT the newest seq 11).
+      await Future.wait<void>(<Future<void>>[
+        store.loadMoreHistory('test', buddy.id),
+        store.loadMoreHistory('test', buddy.id),
+      ]);
+      expect(client.beforeSeqCalls, equals(<int?>[null, 8]));
+      expect(store.hasMoreHistoryFor('test', buddy.id), isTrue);
+      expect(store.eventsFor('test', buddy.id), hasLength(1));
+      expect(
+        (store.eventsFor('test', buddy.id).single as AgentMessageChunkEvent)
+            .text,
+        equals(
+          '[chunk-2][chunk-3][chunk-4][chunk-5][chunk-6][chunk-7][chunk-8][chunk-9]',
+        ),
+      );
+
+      // Final page reaches seq 1 and terminates pagination cleanly.
+      await store.loadMoreHistory('test', buddy.id);
+      expect(client.beforeSeqCalls, equals(<int?>[null, 8, 4]));
+      expect(store.hasMoreHistoryFor('test', buddy.id), isFalse);
+      final List<SessionEvent> events = store.eventsFor('test', buddy.id);
+      expect(events, hasLength(2));
+      expect((events[0] as UserMessageEvent).text, equals('Reconcile 2026'));
+      expect(
+        (events[1] as AgentMessageChunkEvent).text,
+        equals(
+          '[chunk-0][chunk-1][chunk-2][chunk-3][chunk-4][chunk-5][chunk-6][chunk-7][chunk-8][chunk-9]',
+        ),
+      );
+
+      // Calling loadMoreHistory again after reaching the top is a no-op.
+      await store.loadMoreHistory('test', buddy.id);
+      expect(client.beforeSeqCalls, equals(<int?>[null, 8, 4]));
+    },
+  );
+}
+
+class _PagedHistoryBuddyClient extends FakeDaemonClient {
+  _PagedHistoryBuddyClient(this._allEvents);
+
+  final List<SessionEvent> _allEvents;
+  final List<int?> beforeSeqCalls = <int?>[];
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    beforeSeqCalls.add(beforeSeq);
+    // Yield a microtask so concurrent loadMoreHistory calls overlap.
+    await Future<void>.delayed(Duration.zero);
+    final List<SessionEvent> eligible = _allEvents
+        .where((SessionEvent e) => beforeSeq == null || (e.seq ?? 0) < beforeSeq)
+        .toList();
+    final bool hasMore = eligible.length > limit;
+    final List<SessionEvent> page = hasMore
+        ? eligible.sublist(eligible.length - limit)
+        : eligible;
+    return BuddyHistoryPage(events: page, hasMore: hasMore);
+  }
 }

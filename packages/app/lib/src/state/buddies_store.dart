@@ -37,10 +37,14 @@ class _DaemonSubs {
 /// Manages Buddy state across configured daemons: Buddy lists, chat histories,
 /// live event streams, memos, watchers, and turn audit logs.
 class BuddiesStore extends ChangeNotifier {
-  BuddiesStore({required DaemonClient Function(String daemonId) clientFor})
-    : _clientFor = clientFor; // ignore: prefer_initializing_formals
+  BuddiesStore({
+    required DaemonClient Function(String daemonId) clientFor,
+    this.historyPageSize = 500,
+  }) : assert(historyPageSize > 0),
+       _clientFor = clientFor; // ignore: prefer_initializing_formals
 
   final DaemonClient Function(String daemonId) _clientFor;
+  final int historyPageSize;
 
   final Map<String, List<Buddy>> _buddiesByDaemon = <String, List<Buddy>>{};
   final Map<String, bool> _loadingByDaemon = <String, bool>{};
@@ -49,6 +53,8 @@ class BuddiesStore extends ChangeNotifier {
 
   final Map<_BuddyKey, List<SessionEvent>> _events =
       <_BuddyKey, List<SessionEvent>>{};
+  final Map<_BuddyKey, int> _oldestSeq = <_BuddyKey, int>{};
+  final Map<_BuddyKey, int> _maxSeq = <_BuddyKey, int>{};
   final Map<_BuddyKey, bool> _hasMoreHistory = <_BuddyKey, bool>{};
   final Map<_BuddyKey, bool> _loadingHistory = <_BuddyKey, bool>{};
   final Map<_BuddyKey, bool> _showQuietChecks = <_BuddyKey, bool>{};
@@ -180,10 +186,14 @@ class BuddiesStore extends ChangeNotifier {
       if (_disposed) return;
       final bool includeSilent = _showQuietChecks[key] ?? false;
       if (!entry.visible && !includeSilent) return;
-      final List<SessionEvent> list = _events[key] ??= <SessionEvent>[];
       // Avoid duplicates if a buffered proactive event is flushed or replayed.
-      if (entry.seq > 0 && list.any((SessionEvent e) => e.seq == entry.seq)) {
+      if (entry.seq > 0 && entry.seq <= (_maxSeq[key] ?? 0)) {
         return;
+      }
+      final List<SessionEvent> list = _events[key] ??= <SessionEvent>[];
+      if (entry.seq > 0) {
+        _maxSeq[key] = entry.seq;
+        _oldestSeq.putIfAbsent(key, () => entry.seq);
       }
       _appendOrMerge(list, entry.event);
       notifyListeners();
@@ -200,8 +210,8 @@ class BuddiesStore extends ChangeNotifier {
         list[list.length - 1] = AgentMessageChunkEvent(
           text: '${last.text}${event.text}',
           messageId: last.messageId,
-          seq: event.seq ?? last.seq,
-          timestamp: event.timestamp ?? last.timestamp,
+          seq: last.seq ?? event.seq,
+          timestamp: last.timestamp ?? event.timestamp,
         );
         return;
       }
@@ -212,8 +222,8 @@ class BuddiesStore extends ChangeNotifier {
         list[list.length - 1] = AgentThoughtChunkEvent(
           text: '${last.text}${event.text}',
           messageId: last.messageId,
-          seq: event.seq ?? last.seq,
-          timestamp: event.timestamp ?? last.timestamp,
+          seq: last.seq ?? event.seq,
+          timestamp: last.timestamp ?? event.timestamp,
         );
         return;
       }
@@ -255,7 +265,11 @@ class BuddiesStore extends ChangeNotifier {
       final DaemonClient client = _clientFor(daemonId);
       final bool includeSilent = _showQuietChecks[key] ?? false;
       final List<Object> results = await Future.wait<Object>(<Future<Object>>[
-        client.buddyHistory(buddyId, includeSilent: includeSilent),
+        client.buddyHistory(
+          buddyId,
+          limit: historyPageSize,
+          includeSilent: includeSilent,
+        ),
         client.listBuddyMemos(buddyId),
         client.listBuddyWatchers(buddyId),
         client.listBuddyTurns(buddyId),
@@ -267,6 +281,18 @@ class BuddiesStore extends ChangeNotifier {
         _appendOrMerge(merged, event);
       }
       _events[key] = merged;
+      final int? firstSeq = page.events.isEmpty ? null : page.events.first.seq;
+      final int? lastSeq = page.events.isEmpty ? null : page.events.last.seq;
+      if (firstSeq != null) {
+        _oldestSeq[key] = firstSeq;
+      } else {
+        _oldestSeq.remove(key);
+      }
+      if (lastSeq != null) {
+        _maxSeq[key] = lastSeq;
+      } else {
+        _maxSeq.remove(key);
+      }
       _hasMoreHistory[key] = page.hasMore;
       _memos[key] = List<BuddyMemo>.of(results[1] as List<BuddyMemo>);
       _watchers[key] = List<BuddyWatcher>.of(results[2] as List<BuddyWatcher>);
@@ -293,23 +319,44 @@ class BuddiesStore extends ChangeNotifier {
 
   Future<void> loadMoreHistory(String daemonId, String buddyId) async {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
-    final List<SessionEvent> existing = _events[key] ?? const <SessionEvent>[];
-    final int? oldestSeq = existing.isEmpty ? null : existing.first.seq;
-    if (oldestSeq == null || !(_hasMoreHistory[key] ?? false)) return;
+    if ((_loadingHistory[key] ?? false) || !(_hasMoreHistory[key] ?? false)) {
+      return;
+    }
+    final int? beforeSeq = _oldestSeq[key];
+    if (beforeSeq == null) {
+      _hasMoreHistory[key] = false;
+      notifyListeners();
+      return;
+    }
     _loadingHistory[key] = true;
     notifyListeners();
     try {
       final BuddyHistoryPage page = await _clientFor(daemonId).buddyHistory(
         buddyId,
-        beforeSeq: oldestSeq,
+        beforeSeq: beforeSeq,
+        limit: historyPageSize,
         includeSilent: _showQuietChecks[key] ?? false,
       );
       if (_disposed) return;
-      final List<SessionEvent> older = <SessionEvent>[];
-      for (final SessionEvent event in page.events) {
-        _appendOrMerge(older, event);
+      if (page.events.isEmpty) {
+        _hasMoreHistory[key] = false;
+        return;
       }
-      _events[key] = <SessionEvent>[...older, ...existing];
+      final int? pageOldest = page.events.first.seq;
+      if (pageOldest == null || pageOldest >= beforeSeq) {
+        _hasMoreHistory[key] = false;
+        return;
+      }
+      _oldestSeq[key] = pageOldest;
+      final List<SessionEvent> current = _events[key] ?? const <SessionEvent>[];
+      final List<SessionEvent> combined = <SessionEvent>[];
+      for (final SessionEvent event in page.events) {
+        _appendOrMerge(combined, event);
+      }
+      for (final SessionEvent event in current) {
+        _appendOrMerge(combined, event);
+      }
+      _events[key] = combined;
       _hasMoreHistory[key] = page.hasMore;
     } on Object catch (error) {
       if (_disposed) return;
@@ -735,6 +782,8 @@ class BuddiesStore extends ChangeNotifier {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
     unawaited(_eventSubs.remove(key)?.cancel());
     _events.remove(key);
+    _oldestSeq.remove(key);
+    _maxSeq.remove(key);
     _hasMoreHistory.remove(key);
     _loadingHistory.remove(key);
     _showQuietChecks.remove(key);
