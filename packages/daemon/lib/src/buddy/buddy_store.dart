@@ -893,7 +893,12 @@ class BuddyStore {
       'SELECT * FROM turns ORDER BY started_at DESC, rowid DESC LIMIT ?',
       <Object?>[clamped],
     );
-    return <BuddyTurn>[for (final Row row in rows) _turnFromRow(row)];
+    final List<BuddyTurn> out = <BuddyTurn>[];
+    for (final Row row in rows) {
+      final BuddyTurn? parsed = _tryTurnFromRow(row);
+      if (parsed != null) out.add(parsed);
+    }
+    return out;
   }
 
   DateTime? lastTurnStartedAt() {
@@ -1081,9 +1086,16 @@ class BuddyStore {
       for (final Row row in rows) {
         final int seq = row['seq']! as int;
         cursor = seq;
-        final SessionEvent event = SessionEvent.fromJson(
-          (jsonDecode(row['json']! as String) as Map).cast<String, Object?>(),
-        );
+        final SessionEvent event;
+        try {
+          event = SessionEvent.fromJson(
+            (jsonDecode(row['json']! as String) as Map).cast<String, Object?>(),
+          );
+        } on Object {
+          // buddy.db is agent-writable; skip corrupt rows rather than breaking
+          // the entire Buddy timeline.
+          continue;
+        }
         if (newestFirst.isNotEmpty && newestFirst.last.tryPrepend(event, seq)) {
           continue;
         }
@@ -1314,24 +1326,31 @@ class BuddyStore {
     }
   }
 
-  static BuddyTurn _turnFromRow(Row row) => BuddyTurn(
-    id: row['id']! as String,
-    providerSessionId: row['provider_session_id'] as String?,
-    providerId: row['provider_id']! as String,
-    model: row['model'] as String?,
-    source: BuddyTurnSource.parse(row['source']! as String),
-    watcherId: row['watcher_id'] as String?,
-    watcherName: row['watcher_name'] as String?,
-    spoke: (row['spoke'] as int? ?? 0) != 0,
-    status: row['status']! as String,
-    inputTokens: row['input_tokens'] as int?,
-    outputTokens: row['output_tokens'] as int?,
-    cacheReadTokens: row['cache_read_tokens'] as int?,
-    cost: row['cost'] as String?,
-    startedAt:
-        _tryParseDate(row['started_at'] as String?) ?? DateTime.now().toUtc(),
-    finishedAt: _tryParseDate(row['finished_at'] as String?),
-  );
+  static BuddyTurn? _tryTurnFromRow(Row row) {
+    try {
+      return BuddyTurn(
+        id: row['id']! as String,
+        providerSessionId: row['provider_session_id'] as String?,
+        providerId: row['provider_id']! as String,
+        model: row['model'] as String?,
+        source: BuddyTurnSource.parse(row['source']! as String),
+        watcherId: row['watcher_id'] as String?,
+        watcherName: row['watcher_name'] as String?,
+        spoke: (row['spoke'] as int? ?? 0) != 0,
+        status: row['status']! as String,
+        inputTokens: row['input_tokens'] as int?,
+        outputTokens: row['output_tokens'] as int?,
+        cacheReadTokens: row['cache_read_tokens'] as int?,
+        cost: row['cost'] as String?,
+        startedAt:
+            _tryParseDate(row['started_at'] as String?) ??
+            DateTime.now().toUtc(),
+        finishedAt: _tryParseDate(row['finished_at'] as String?),
+      );
+    } on Object {
+      return null;
+    }
+  }
 
   static String _iso(DateTime dt) => dt.toUtc().toIso8601String();
 

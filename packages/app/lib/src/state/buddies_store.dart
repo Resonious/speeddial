@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../api/daemon_client.dart';
+import 'chat_store.dart';
 import 'streamed_attachment.dart';
 
 typedef _BuddyKey = ({String daemonId, String buddyId});
@@ -57,6 +58,11 @@ class BuddiesStore extends ChangeNotifier {
   final Map<_BuddyKey, int> _maxSeq = <_BuddyKey, int>{};
   final Map<_BuddyKey, bool> _hasMoreHistory = <_BuddyKey, bool>{};
   final Map<_BuddyKey, bool> _loadingHistory = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, bool> _historyLoaded = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, Object?> _historyError = <_BuddyKey, Object?>{};
+  final Map<_BuddyKey, int> _loadGeneration = <_BuddyKey, int>{};
+  final Map<_BuddyKey, List<({int seq, SessionEvent event})>> _pendingLive =
+      <_BuddyKey, List<({int seq, SessionEvent event})>>{};
   final Map<_BuddyKey, bool> _showQuietChecks = <_BuddyKey, bool>{};
   final Map<_BuddyKey, List<BuddyMemo>> _memos = <_BuddyKey, List<BuddyMemo>>{};
   final Map<_BuddyKey, List<BuddyWatcher>> _watchers =
@@ -107,6 +113,21 @@ class BuddiesStore extends ChangeNotifier {
 
   bool isLoadingHistoryFor(String daemonId, String buddyId) =>
       _loadingHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+
+  bool hasLoadedHistoryFor(String daemonId, String buddyId) =>
+      _historyLoaded[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+
+  HistoryStatus historyStatusFor(String daemonId, String buddyId) {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    if (_loadingHistory[key] == true && !(_historyLoaded[key] ?? false)) {
+      return HistoryStatus.loading;
+    }
+    if (_historyError[key] != null) return HistoryStatus.failed;
+    return HistoryStatus.ready;
+  }
+
+  Object? historyErrorFor(String daemonId, String buddyId) =>
+      _historyError[(daemonId: daemonId, buddyId: buddyId)];
 
   bool showQuietChecksFor(String daemonId, String buddyId) =>
       _showQuietChecks[(daemonId: daemonId, buddyId: buddyId)] ?? false;
@@ -186,6 +207,10 @@ class BuddiesStore extends ChangeNotifier {
       if (_disposed) return;
       final bool includeSilent = _showQuietChecks[key] ?? false;
       if (!entry.visible && !includeSilent) return;
+      final List<({int seq, SessionEvent event})>? inflight = _pendingLive[key];
+      if (inflight != null) {
+        inflight.add((seq: entry.seq, event: entry.event));
+      }
       // Avoid duplicates if a buffered proactive event is flushed or replayed.
       if (entry.seq > 0 && entry.seq <= (_maxSeq[key] ?? 0)) {
         return;
@@ -254,63 +279,152 @@ class BuddiesStore extends ChangeNotifier {
     }
   }
 
+  static Future<({T? value, Object? error, StackTrace? stack})> _capture<T>(
+    Future<T> future,
+  ) async {
+    try {
+      return (value: await future, error: null, stack: null);
+    } on Object catch (error, stack) {
+      return (value: null, error: error, stack: stack);
+    }
+  }
+
   /// Loads timeline history, memos, watchers, and recent turns for one Buddy.
+  ///
+  /// Each endpoint settles independently so a failure in a secondary panel
+  /// (for example `buddies.turns` failing to decode a newer turn source) never
+  /// discards the chat timeline or skips `markRead`.
   Future<void> loadBuddyDetails(String daemonId, String buddyId) async {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    final int generation = (_loadGeneration[key] ?? 0) + 1;
+    _loadGeneration[key] = generation;
     _ensureDaemonSubscribed(daemonId);
     _ensureEventSubscribed(daemonId, buddyId);
     _loadingHistory[key] = true;
+    _historyError.remove(key);
+    _pendingLive[key] = <({int seq, SessionEvent event})>[];
     notifyListeners();
     try {
       final DaemonClient client = _clientFor(daemonId);
       final bool includeSilent = _showQuietChecks[key] ?? false;
-      final List<Object> results = await Future.wait<Object>(<Future<Object>>[
+      final Future<({BuddyHistoryPage? value, Object? error, StackTrace? stack})>
+      historyFuture = _capture(
         client.buddyHistory(
           buddyId,
           limit: historyPageSize,
           includeSilent: includeSilent,
         ),
-        client.listBuddyMemos(buddyId),
-        client.listBuddyWatchers(buddyId),
-        client.listBuddyTurns(buddyId),
-      ]);
-      if (_disposed) return;
-      final BuddyHistoryPage page = results[0] as BuddyHistoryPage;
-      final List<SessionEvent> merged = <SessionEvent>[];
-      for (final SessionEvent event in page.events) {
-        _appendOrMerge(merged, event);
-      }
-      _events[key] = merged;
-      final int? firstSeq = page.events.isEmpty ? null : page.events.first.seq;
-      final int? lastSeq = page.events.isEmpty ? null : page.events.last.seq;
-      if (firstSeq != null) {
-        _oldestSeq[key] = firstSeq;
-      } else {
-        _oldestSeq.remove(key);
-      }
-      if (lastSeq != null) {
-        _maxSeq[key] = lastSeq;
-      } else {
-        _maxSeq.remove(key);
-      }
-      _hasMoreHistory[key] = page.hasMore;
-      _memos[key] = List<BuddyMemo>.of(results[1] as List<BuddyMemo>);
-      _watchers[key] = List<BuddyWatcher>.of(results[2] as List<BuddyWatcher>);
-      _turns[key] = List<BuddyTurn>.of(results[3] as List<BuddyTurn>);
+      );
+      final Future<({List<BuddyMemo>? value, Object? error, StackTrace? stack})>
+      memosFuture = _capture(client.listBuddyMemos(buddyId));
+      final Future<
+        ({List<BuddyWatcher>? value, Object? error, StackTrace? stack})
+      >
+      watchersFuture = _capture(client.listBuddyWatchers(buddyId));
+      final Future<({List<BuddyTurn>? value, Object? error, StackTrace? stack})>
+      turnsFuture = _capture(client.listBuddyTurns(buddyId));
 
-      final Buddy? current = buddyById(daemonId, buddyId);
-      if (current != null && current.unreadCount > 0) {
-        unawaited(
-          markRead(daemonId, buddyId).then<void>((_) {}, onError: (Object _) {}),
-        );
+      final ({BuddyHistoryPage? value, Object? error, StackTrace? stack})
+      historyRes = await historyFuture;
+      final ({List<BuddyMemo>? value, Object? error, StackTrace? stack})
+      memosRes = await memosFuture;
+      final ({List<BuddyWatcher>? value, Object? error, StackTrace? stack})
+      watchersRes = await watchersFuture;
+      final ({List<BuddyTurn>? value, Object? error, StackTrace? stack})
+      turnsRes = await turnsFuture;
+
+      if (_disposed || _loadGeneration[key] != generation) return;
+
+      final List<({int seq, SessionEvent event})> inflightLive =
+          _pendingLive.remove(key) ?? const <({int seq, SessionEvent event})>[];
+
+      if (historyRes.error == null) {
+        final BuddyHistoryPage page = historyRes.value!;
+        final List<SessionEvent> merged = <SessionEvent>[];
+        for (final SessionEvent event in page.events) {
+          _appendOrMerge(merged, event);
+        }
+        int? firstSeq = page.events.isEmpty ? null : page.events.first.seq;
+        int? lastSeq = page.events.isEmpty ? null : page.events.last.seq;
+        for (final ({int seq, SessionEvent event}) live in inflightLive) {
+          if (live.seq > 0 && live.seq <= (lastSeq ?? 0)) continue;
+          _appendOrMerge(merged, live.event);
+          if (live.seq > 0) {
+            firstSeq ??= live.seq;
+            lastSeq = live.seq;
+          }
+        }
+        _events[key] = merged;
+        if (firstSeq != null) {
+          _oldestSeq[key] = firstSeq;
+        } else {
+          _oldestSeq.remove(key);
+        }
+        if (lastSeq != null) {
+          _maxSeq[key] = lastSeq;
+        } else {
+          _maxSeq.remove(key);
+        }
+        _hasMoreHistory[key] = page.hasMore;
+        _historyLoaded[key] = true;
+        _historyError.remove(key);
+
+        final Buddy? current = buddyById(daemonId, buddyId);
+        if (current != null && current.unreadCount > 0) {
+          unawaited(
+            markRead(
+              daemonId,
+              buddyId,
+            ).then<void>((_) {}, onError: (Object _) {}),
+          );
+        }
+      } else {
+        _historyError[key] = historyRes.error;
+      }
+
+      if (memosRes.error == null) {
+        _memos[key] = List<BuddyMemo>.of(memosRes.value!);
+      }
+      if (watchersRes.error == null) {
+        _watchers[key] = List<BuddyWatcher>.of(watchersRes.value!);
+      }
+      if (turnsRes.error == null) {
+        _turns[key] = List<BuddyTurn>.of(turnsRes.value!);
+      }
+
+      final Object? firstError =
+          historyRes.error ??
+          memosRes.error ??
+          watchersRes.error ??
+          turnsRes.error;
+      if (firstError != null) {
+        final StackTrace? firstStack = historyRes.error != null
+            ? historyRes.stack
+            : memosRes.error != null
+            ? memosRes.stack
+            : watchersRes.error != null
+            ? watchersRes.stack
+            : turnsRes.stack;
+        _lastError = firstError;
+        _errorByDaemon[daemonId] = firstError;
+        if (firstStack != null) {
+          Error.throwWithStackTrace(firstError, firstStack);
+        }
+        throw firstError;
       }
     } on Object catch (error) {
       if (_disposed) return;
+      if (_loadGeneration[key] == generation) {
+        _pendingLive.remove(key);
+        if (!(_historyLoaded[key] ?? false) && _historyError[key] == null) {
+          _historyError[key] = error;
+        }
+      }
       _lastError = error;
       _errorByDaemon[daemonId] = error;
       rethrow;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && _loadGeneration[key] == generation) {
         _loadingHistory[key] = false;
         notifyListeners();
       }
@@ -786,6 +900,10 @@ class BuddiesStore extends ChangeNotifier {
     _maxSeq.remove(key);
     _hasMoreHistory.remove(key);
     _loadingHistory.remove(key);
+    _historyLoaded.remove(key);
+    _historyError.remove(key);
+    _loadGeneration.remove(key);
+    _pendingLive.remove(key);
     _showQuietChecks.remove(key);
     _memos.remove(key);
     _watchers.remove(key);

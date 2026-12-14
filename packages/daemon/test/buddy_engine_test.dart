@@ -1826,6 +1826,51 @@ void main() {
         buddyStore.dispose();
       }
     });
+
+    test('BuddyStore.listHistory skips corrupt event rows instead of failing', () {
+      final Directory tmp = Directory.systemTemp.createTempSync(
+        'speeddial-buddy-corrupt-',
+      );
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final String dbPath = '${tmp.path}/buddy.db';
+      final BuddyStore buddyStore = BuddyStore(dbPath);
+      try {
+        buddyStore.appendEvent(
+          't1',
+          const UserMessageEvent(text: 'Before'),
+          visible: true,
+        );
+        // Simulate an agent-corrupted event row written directly to buddy.db.
+        final Database raw = sqlite3.open(dbPath);
+        try {
+          raw.execute(
+            "INSERT INTO events (turn_id, visible, timestamp, json) "
+            "VALUES ('t1', 1, '2026-12-15T00:00:00.000Z', '{\"type\":\"unknownType\"}')",
+          );
+          raw.execute(
+            "INSERT INTO events (turn_id, visible, timestamp, json) "
+            "VALUES ('t1', 1, '2026-12-15T00:00:01.000Z', 'not-json')",
+          );
+        } finally {
+          raw.close();
+        }
+        buddyStore.appendEvent(
+          't1',
+          const AgentMessageChunkEvent(text: 'After', messageId: 'm1'),
+          visible: true,
+        );
+
+        final BuddyHistoryPage page = buddyStore.listHistory();
+        expect(page.events, hasLength(2));
+        expect((page.events[0] as UserMessageEvent).text, equals('Before'));
+        expect(
+          (page.events[1] as AgentMessageChunkEvent).text,
+          equals('After'),
+        );
+      } finally {
+        buddyStore.dispose();
+      }
+    });
   });
 }
 

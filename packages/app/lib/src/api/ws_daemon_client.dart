@@ -913,19 +913,22 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         final Object? buddyId = params['buddyId'];
         final Object? rawWatchers = params['watchers'];
         if (buddyId is String && rawWatchers is List) {
-          try {
-            final List<BuddyWatcher> watchers = <BuddyWatcher>[
-              for (final Object? item in rawWatchers)
-                if (item is Map)
-                  BuddyWatcher.fromJson(Map<String, Object?>.from(item)),
-            ];
-            _notifications.buddyWatchers.add((
-              buddyId: buddyId,
-              watchers: watchers,
-            ));
-          } on Object {
-            // Malformed watcher update: drop.
+          final List<BuddyWatcher> watchers = <BuddyWatcher>[];
+          for (final Object? item in rawWatchers) {
+            if (item is! Map) continue;
+            try {
+              watchers.add(
+                BuddyWatcher.fromJson(Map<String, Object?>.from(item)),
+              );
+            } on Object {
+              // Skip individual unrecognized/malformed watchers rather than
+              // dropping the whole list.
+            }
           }
+          _notifications.buddyWatchers.add((
+            buddyId: buddyId,
+            watchers: watchers,
+          ));
         }
     }
   }
@@ -2185,7 +2188,16 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'includeSilent': includeSilent,
       },
     );
-    return BuddyHistoryPage.fromJson(_resultMap(result));
+    final Map<String, Object?> map = _resultMap(result);
+    return BuddyHistoryPage(
+      events: List<SessionEvent>.unmodifiable(
+        _decodeTolerantList(
+          map['events'] ?? const <Object?>[],
+          SessionEvent.fromJson,
+        ),
+      ),
+      hasMore: map['hasMore'] as bool? ?? false,
+    );
   }
 
   @override
@@ -2251,7 +2263,10 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       'buddies.turns',
       <String, Object?>{'buddyId': buddyId, 'limit': limit},
     );
-    return _decodeList(_resultField(result, 'turns'), BuddyTurn.fromJson);
+    return _decodeTolerantList(
+      _resultField(result, 'turns'),
+      BuddyTurn.fromJson,
+    );
   }
 
   @override
@@ -2298,7 +2313,10 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       'buddies.watchers.list',
       <String, Object?>{'buddyId': buddyId},
     );
-    return _decodeList(_resultField(result, 'watchers'), BuddyWatcher.fromJson);
+    return _decodeTolerantList(
+      _resultField(result, 'watchers'),
+      BuddyWatcher.fromJson,
+    );
   }
 
   @override
@@ -2390,5 +2408,27 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       throw DaemonError(kErrInternal, 'malformed result: expected a list');
     }
     return <T>[for (final Object? item in raw) fromJson(_resultMap(item))];
+  }
+
+  /// Decodes a JSON list while skipping individual entries whose enum/union
+  /// tag is unrecognized by this client (e.g. a newer auto-updated daemon
+  /// emitting a newly added `BuddyTurnSource` or `SessionEvent` type).
+  static List<T> _decodeTolerantList<T>(
+    Object? raw,
+    T Function(Map<String, Object?>) fromJson,
+  ) {
+    if (raw is! List) {
+      throw DaemonError(kErrInternal, 'malformed result: expected a list');
+    }
+    final List<T> out = <T>[];
+    for (final Object? item in raw) {
+      final Map<String, Object?> map = _resultMap(item);
+      try {
+        out.add(fromJson(map));
+      } on FormatException {
+        // Skip forward-incompatible entries rather than failing the whole page.
+      }
+    }
+    return out;
   }
 }

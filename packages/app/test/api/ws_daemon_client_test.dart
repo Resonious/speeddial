@@ -1591,6 +1591,125 @@ void main() {
       expect(attempts, 2);
     },
   );
+
+  test(
+    'Buddy list decoders skip entries with unrecognized future enum or event tags',
+    () async {
+      final HttpServer http = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => http.close(force: true));
+
+      final List<WebSocket> sockets = <WebSocket>[];
+      final List<RpcPeer> peers = <RpcPeer>[];
+      addTearDown(() async {
+        for (final RpcPeer p in peers) {
+          await p.close();
+        }
+        for (final WebSocket s in sockets) {
+          await s.close();
+        }
+      });
+
+      http.listen((HttpRequest request) async {
+        final WebSocket socket = await WebSocketTransformer.upgrade(request);
+        sockets.add(socket);
+        final RpcPeer peer = RpcPeer(
+          incoming: socket.map((Object? m) => jsonDecode(m as String)),
+          send: (Object? m) => socket.add(jsonEncode(m)),
+        );
+        peers.add(peer);
+        peer.registerHandler('buddies.turns', (Map<String, Object?> _) {
+          return <String, Object?>{
+            'turns': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 't-future',
+                'providerId': 'claude',
+                'source': 'future_source_v99',
+                'spoke': false,
+                'status': 'completed',
+                'startedAt': '2026-12-15T00:00:00.000Z',
+              },
+              <String, Object?>{
+                'id': 't-known',
+                'providerId': 'claude',
+                'source': 'heartbeat',
+                'spoke': true,
+                'status': 'completed',
+                'startedAt': '2026-12-15T00:01:00.000Z',
+              },
+            ],
+          };
+        });
+        peer.registerHandler('buddies.watchers.list', (
+          Map<String, Object?> _,
+        ) {
+          return <String, Object?>{
+            'watchers': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'w-future',
+                'name': 'Future',
+                'script': 'echo hi',
+                'matchKind': 'future_matcher_v99',
+                'createdAt': '2026-12-15T00:00:00.000Z',
+                'updatedAt': '2026-12-15T00:00:00.000Z',
+              },
+              <String, Object?>{
+                'id': 'w-known',
+                'name': 'Known',
+                'script': 'echo ok',
+                'matchKind': 'non_empty',
+                'createdAt': '2026-12-15T00:00:00.000Z',
+                'updatedAt': '2026-12-15T00:00:00.000Z',
+              },
+            ],
+          };
+        });
+        peer.registerHandler('buddies.history', (Map<String, Object?> _) {
+          return <String, Object?>{
+            'events': <Map<String, Object?>>[
+              <String, Object?>{
+                'type': 'futureEventV99',
+                'seq': 1,
+                'timestamp': '2026-12-15T00:00:00.000Z',
+              },
+              <String, Object?>{
+                'type': 'agentMessageChunk',
+                'text': 'Visible reply',
+                'messageId': 'm1',
+                'seq': 2,
+                'timestamp': '2026-12-15T00:01:00.000Z',
+              },
+            ],
+            'hasMore': false,
+          };
+        });
+      });
+
+      final WsDaemonClient client = WsDaemonClient(
+        url: 'ws://127.0.0.1:${http.port}/ws',
+      );
+      addTearDown(client.dispose);
+      await client.connect();
+
+      final List<BuddyTurn> turns = await client.listBuddyTurns('b1');
+      expect(turns.map((BuddyTurn t) => t.id), equals(<String>['t-known']));
+
+      final List<BuddyWatcher> watchers = await client.listBuddyWatchers('b1');
+      expect(
+        watchers.map((BuddyWatcher w) => w.id),
+        equals(<String>['w-known']),
+      );
+
+      final BuddyHistoryPage page = await client.buddyHistory('b1');
+      expect(page.events, hasLength(1));
+      expect(
+        (page.events.single as AgentMessageChunkEvent).text,
+        equals('Visible reply'),
+      );
+    },
+  );
 }
 
 class _StalledFrameChannel implements DaemonFrameChannel {

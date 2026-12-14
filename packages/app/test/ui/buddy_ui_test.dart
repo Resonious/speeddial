@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/state/buddies_store.dart';
+import 'package:speeddial_app/src/state/chat_store.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_right_panel.dart';
@@ -920,6 +921,282 @@ void main() {
       expect(find.text('Cancelled'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'BuddyChatPane still displays history and clears unread when listBuddyTurns fails',
+    (WidgetTester tester) async {
+      final _FailingTurnsBuddyClient client = _FailingTurnsBuddyClient(
+        historyEvents: <SessionEvent>[
+          AgentMessageChunkEvent(
+            text: 'Morning digest: deploy succeeded.',
+            messageId: 'm-proactive',
+            seq: 1,
+          ),
+          const TurnCompleteEvent(stopReason: 'end_turn', seq: 2),
+        ],
+      );
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', client);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+      expect(buddy.unreadCount, equals(1));
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialLightTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Messages render despite the secondary listBuddyTurns failure.
+      expect(
+        find.textContaining('Morning digest: deploy succeeded.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Say hi to'), findsNothing);
+      expect(
+        data.buddies.historyStatusFor('test', buddy.id),
+        equals(HistoryStatus.ready),
+      );
+      // Unread count is cleared because history succeeded.
+      expect(data.buddies.buddyById('test', buddy.id)!.unreadCount, equals(0));
+      // Secondary failure is still recorded on the store (never swallowed).
+      expect(data.buddies.errorFor('test'), isA<FormatException>());
+    },
+  );
+
+  testWidgets(
+    'BuddyChatPane shows history error with Retry instead of empty state and recovers on retry',
+    (WidgetTester tester) async {
+      final _FlakyHistoryBuddyClient client = _FlakyHistoryBuddyClient(
+        historyEvents: <SessionEvent>[
+          AgentMessageChunkEvent(
+            text: 'Recovered Buddy message',
+            messageId: 'm-recovered',
+            seq: 1,
+          ),
+          const TurnCompleteEvent(stopReason: 'end_turn', seq: 2),
+        ],
+      );
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', client);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(412, 915),
+            disableAnimations: true,
+          ),
+          child: AppScope(
+            data: data,
+            child: MaterialApp(
+              theme: buildSpeedDialLightTheme(),
+              home: Scaffold(
+                body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Failed history never masquerades as an empty Buddy chat.
+      expect(find.text('Could not load history'), findsOneWidget);
+      expect(find.byKey(const Key('buddy-history-retry')), findsOneWidget);
+      expect(find.textContaining('Say hi to'), findsNothing);
+      expect(
+        data.buddies.historyStatusFor('test', buddy.id),
+        equals(HistoryStatus.failed),
+      );
+
+      // Tap Retry once the daemon responds again -> messages appear.
+      client.failHistory = false;
+      await tester.tap(find.byKey(const Key('buddy-history-retry')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Could not load history'), findsNothing);
+      expect(find.textContaining('Recovered Buddy message'), findsOneWidget);
+      expect(
+        data.buddies.historyStatusFor('test', buddy.id),
+        equals(HistoryStatus.ready),
+      );
+    },
+  );
+
+  test(
+    'BuddiesStore preserves live events arriving while loadBuddyDetails is in flight',
+    () async {
+      final Completer<BuddyHistoryPage> historyGate =
+          Completer<BuddyHistoryPage>();
+      final _GatedHistoryBuddyClient client = _GatedHistoryBuddyClient(
+        historyGate,
+      );
+      final Buddy buddy = (await client.listBuddies()).first;
+      final BuddiesStore store = BuddiesStore(clientFor: (_) => client);
+      addTearDown(store.dispose);
+
+      final Future<void> loadFuture = store.loadBuddyDetails('test', buddy.id);
+      // Emit a live event (seq 2) before the older history snapshot (seq 1)
+      // resolves.
+      client.emitLiveBuddyEvent(
+        buddy.id,
+        seq: 2,
+        visible: true,
+        event: const AgentMessageChunkEvent(
+          text: 'Live proactive ping',
+          messageId: 'm-live',
+          seq: 2,
+        ),
+      );
+      historyGate.complete(
+        BuddyHistoryPage(
+          events: const <SessionEvent>[
+            UserMessageEvent(text: 'Earlier prompt', seq: 1),
+          ],
+          hasMore: false,
+        ),
+      );
+      await loadFuture;
+
+      final List<SessionEvent> events = store.eventsFor('test', buddy.id);
+      expect(events, hasLength(2));
+      expect((events[0] as UserMessageEvent).text, equals('Earlier prompt'));
+      expect(
+        (events[1] as AgentMessageChunkEvent).text,
+        equals('Live proactive ping'),
+      );
+    },
+  );
+}
+
+class _FailingTurnsBuddyClient extends FakeDaemonClient {
+  _FailingTurnsBuddyClient({required this.historyEvents}) {
+    _unread = 1;
+  }
+
+  final List<SessionEvent> historyEvents;
+  int _unread = 1;
+
+  @override
+  Future<List<Buddy>> listBuddies() async {
+    final List<Buddy> base = await super.listBuddies();
+    return <Buddy>[
+      for (final Buddy b in base) b.copyWith(unreadCount: _unread),
+    ];
+  }
+
+  @override
+  Future<Buddy> markBuddyRead(String buddyId) async {
+    _unread = 0;
+    return super.markBuddyRead(buddyId);
+  }
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async => BuddyHistoryPage(events: historyEvents, hasMore: false);
+
+  @override
+  Future<List<BuddyTurn>> listBuddyTurns(
+    String buddyId, {
+    int limit = 50,
+  }) async => throw const FormatException('Unknown BuddyTurnSource: future');
+}
+
+class _FlakyHistoryBuddyClient extends FakeDaemonClient {
+  _FlakyHistoryBuddyClient({required this.historyEvents});
+
+  final List<SessionEvent> historyEvents;
+  bool failHistory = true;
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    if (failHistory) {
+      throw const DaemonConnectionError('transient history error');
+    }
+    return BuddyHistoryPage(events: historyEvents, hasMore: false);
+  }
+}
+
+class _GatedHistoryBuddyClient extends FakeDaemonClient {
+  _GatedHistoryBuddyClient(this._historyGate);
+
+  final Completer<BuddyHistoryPage> _historyGate;
+  final StreamController<
+    ({String buddyId, int seq, bool visible, SessionEvent event})
+  >
+  _liveEvents = StreamController.broadcast();
+
+  void emitLiveBuddyEvent(
+    String buddyId, {
+    required int seq,
+    required bool visible,
+    required SessionEvent event,
+  }) {
+    _liveEvents.add((
+      buddyId: buddyId,
+      seq: seq,
+      visible: visible,
+      event: event,
+    ));
+  }
+
+  @override
+  Stream<({int seq, bool visible, SessionEvent event})> buddyEvents(
+    String buddyId,
+  ) => _liveEvents.stream
+      .where((entry) => entry.buddyId == buddyId)
+      .map(
+        (entry) => (seq: entry.seq, visible: entry.visible, event: entry.event),
+      );
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) => _historyGate.future;
+
+  @override
+  Future<void> dispose() async {
+    await _liveEvents.close();
+    await super.dispose();
+  }
 }
 
 class _CustomTurnsBuddyClient extends FakeDaemonClient {

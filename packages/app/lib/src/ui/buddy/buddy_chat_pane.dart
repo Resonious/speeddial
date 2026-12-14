@@ -7,11 +7,13 @@ import 'package:pasteboard/pasteboard.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
+import '../../state/chat_store.dart';
 import '../../state/replies_store.dart';
 import '../../theme.dart';
 import '../chat/composer.dart';
 import '../chat/file_action_dialog.dart';
 import '../chat/file_transfer_banner.dart';
+import '../chat/history_skeleton.dart';
 import '../chat/oven.dart';
 import '../chat/replies.dart';
 import '../chat/timeline.dart';
@@ -57,7 +59,11 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
   bool _sending = false;
   bool _uploading = false;
   bool _choosingFile = false;
+  bool _markingRead = false;
+  int _lastMarkReadAttemptedUnread = 0;
   String? _loadedKey;
+  AppData? _data;
+  ConnectionStatus? _lastConnStatus;
 
   String get _buddySessionKey => 'buddy:${widget.buddyId}';
 
@@ -70,6 +76,13 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final AppData data = AppScope.of(context);
+    if (!identical(_data, data)) {
+      _data?.connections.removeListener(_onConnectionsChanged);
+      _data = data;
+      _lastConnStatus = data.connections.statusOf(widget.daemonId);
+      data.connections.addListener(_onConnectionsChanged);
+    }
     _ensureLoaded();
   }
 
@@ -82,8 +95,66 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
       _pastedImageCount = 0;
       _openReply = null;
       _settledReplies.clear();
+      _markingRead = false;
+      _lastMarkReadAttemptedUnread = 0;
+      _lastConnStatus = _data?.connections.statusOf(widget.daemonId);
       _ensureLoaded();
     }
+  }
+
+  void _onConnectionsChanged() {
+    final AppData? data = _data;
+    if (data == null || !mounted) return;
+    final ConnectionStatus next = data.connections.statusOf(widget.daemonId);
+    final ConnectionStatus? prev = _lastConnStatus;
+    _lastConnStatus = next;
+    if (next == ConnectionStatus.connected &&
+        prev != ConnectionStatus.connected &&
+        (!data.buddies.hasLoadedHistoryFor(widget.daemonId, widget.buddyId) ||
+            data.buddies.historyStatusFor(widget.daemonId, widget.buddyId) ==
+                HistoryStatus.failed) &&
+        !data.buddies.isLoadingHistoryFor(widget.daemonId, widget.buddyId)) {
+      _retryLoadHistory();
+    }
+  }
+
+  void _retryLoadHistory() {
+    final AppData? data = _data;
+    if (data == null || !mounted) return;
+    _lastMarkReadAttemptedUnread = 0;
+    final String daemonId = widget.daemonId;
+    final String buddyId = widget.buddyId;
+    unawaited(
+      data.buddies
+          .loadBuddyDetails(daemonId, buddyId)
+          .catchError((Object _) {}),
+    );
+  }
+
+  void _scheduleMarkReadIfNeeded(AppData data, Buddy buddy, bool dormant) {
+    if (dormant ||
+        _markingRead ||
+        buddy.unreadCount <= 0 ||
+        buddy.unreadCount == _lastMarkReadAttemptedUnread ||
+        !data.buddies.hasLoadedHistoryFor(widget.daemonId, widget.buddyId)) {
+      return;
+    }
+    _markingRead = true;
+    _lastMarkReadAttemptedUnread = buddy.unreadCount;
+    final String daemonId = widget.daemonId;
+    final String buddyId = widget.buddyId;
+    Future<void>.microtask(() async {
+      try {
+        if (!mounted || widget.daemonId != daemonId || widget.buddyId != buddyId) {
+          return;
+        }
+        await data.buddies.markRead(daemonId, buddyId);
+      } on Object {
+        // Keep _lastMarkReadAttemptedUnread so a failing markRead never loops.
+      } finally {
+        _markingRead = false;
+      }
+    });
   }
 
   void _ensureLoaded() {
@@ -112,6 +183,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 
   @override
   void dispose() {
+    _data?.connections.removeListener(_onConnectionsChanged);
     _uploadProgress.dispose();
     _composerController.dispose();
     _composerFocus.dispose();
@@ -395,6 +467,28 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
           widget.daemonId,
           widget.buddyId,
         );
+        final HistoryStatus historyStatus = data.buddies.historyStatusFor(
+          widget.daemonId,
+          widget.buddyId,
+        );
+        final Object? historyError = data.buddies.historyErrorFor(
+          widget.daemonId,
+          widget.buddyId,
+        );
+        final bool hasLoadedHistory = data.buddies.hasLoadedHistoryFor(
+          widget.daemonId,
+          widget.buddyId,
+        );
+        if (buddy.unreadCount == 0) {
+          _lastMarkReadAttemptedUnread = 0;
+        } else {
+          _scheduleMarkReadIfNeeded(data, buddy, dormant);
+        }
+        final bool bare = items.isEmpty && !active;
+        final bool historyFailed = historyStatus == HistoryStatus.failed;
+        final bool loadingHistory =
+            historyStatus == HistoryStatus.loading ||
+            (!hasLoadedHistory && !historyFailed);
 
         return Column(
           children: <Widget>[
@@ -554,7 +648,28 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 
             // Timeline
             Expanded(
-              child: items.isEmpty && !active
+              child: bare && (loadingHistory || historyFailed)
+                  ? Stack(
+                      key: const ValueKey<String>('buddy-history-placeholder'),
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        HistorySkeleton(
+                          failed: historyFailed || dormant,
+                          caption: historyFailed || dormant
+                              ? null
+                              : 'Loading history…',
+                        ),
+                        if (historyFailed)
+                          Align(
+                            alignment: Alignment.bottomCenter,
+                            child: _BuddyHistoryError(
+                              error: historyError,
+                              onRetry: _retryLoadHistory,
+                            ),
+                          ),
+                      ],
+                    )
+                  : bare
                   ? Center(
                       child: Padding(
                         padding: const EdgeInsets.all(24),
@@ -585,38 +700,51 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                         ),
                       ),
                     )
-                  : Timeline(
-                      items: items,
-                      heat: heat,
-                      turnSeed: latestTurnSeed(items),
-                      activity: events.length,
-                      followLatestRequest: _followLatestRequest,
-                      hasOlder: data.buddies.hasMoreHistoryFor(
-                        widget.daemonId,
-                        widget.buddyId,
-                      ),
-                      loadingOlder: data.buddies.isLoadingHistoryFor(
-                        widget.daemonId,
-                        widget.buddyId,
-                      ),
-                      onLoadOlder: () => data.buddies.loadMoreHistory(
-                        widget.daemonId,
-                        widget.buddyId,
-                      ),
-                      unreachable: dormant ? 'Daemon unreachable' : null,
-                      openLocalFile: _openLocalFile,
-                      onReply: (String quote, String reply) => data.replies.add(
-                        widget.daemonId,
-                        _buddySessionKey,
-                        quote,
-                        reply,
-                      ),
-                      stagedQuotes: <String>[
-                        for (final ReplyDraft reply in replies) reply.quote,
+                  : Column(
+                      children: <Widget>[
+                        if (historyFailed && !dormant)
+                          _BuddyHistoryError(
+                            error: historyError,
+                            onRetry: _retryLoadHistory,
+                          ),
+                        Expanded(
+                          child: Timeline(
+                            items: items,
+                            heat: heat,
+                            turnSeed: latestTurnSeed(items),
+                            activity: events.length,
+                            followLatestRequest: _followLatestRequest,
+                            hasOlder: data.buddies.hasMoreHistoryFor(
+                              widget.daemonId,
+                              widget.buddyId,
+                            ),
+                            loadingOlder: data.buddies.isLoadingHistoryFor(
+                              widget.daemonId,
+                              widget.buddyId,
+                            ),
+                            onLoadOlder: () => data.buddies.loadMoreHistory(
+                              widget.daemonId,
+                              widget.buddyId,
+                            ),
+                            unreachable: dormant ? 'Daemon unreachable' : null,
+                            openLocalFile: _openLocalFile,
+                            onReply: (String quote, String reply) =>
+                                data.replies.add(
+                                  widget.daemonId,
+                                  _buddySessionKey,
+                                  quote,
+                                  reply,
+                                ),
+                            stagedQuotes: <String>[
+                              for (final ReplyDraft reply in replies)
+                                reply.quote,
+                            ],
+                            attachmentLoader: (String attachmentId) => data
+                                .clientFor(widget.daemonId)
+                                .readAttachment(_buddySessionKey, attachmentId),
+                          ),
+                        ),
                       ],
-                      attachmentLoader: (String attachmentId) => data
-                          .clientFor(widget.daemonId)
-                          .readAttachment(_buddySessionKey, attachmentId),
                     ),
             ),
 
@@ -872,3 +1000,65 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 }
 
 enum _BuddyMenuAction { nudge, togglePause, toggleSilent }
+
+class _BuddyHistoryError extends StatelessWidget {
+  const _BuddyHistoryError({required this.error, required this.onRetry});
+
+  final Object? error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+          child: Row(
+            children: <Widget>[
+              Icon(Icons.cloud_off_outlined, size: 20, color: scheme.error),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      'Could not load history',
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          '$error',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonalIcon(
+                key: const Key('buddy-history-retry'),
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
