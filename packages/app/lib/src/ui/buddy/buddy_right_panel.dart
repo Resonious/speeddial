@@ -590,6 +590,7 @@ class _ActivityTab extends StatelessWidget {
             'Watcher · ${t.watcherName ?? t.watcherId ?? ''}',
           BuddyTurnSource.subSession =>
             'Sub-session · ${t.watcherName ?? t.watcherId ?? ''}',
+          BuddyTurnSource.reflection => 'Reflection',
         };
         final String outcome = t.status == 'error'
             ? 'Error'

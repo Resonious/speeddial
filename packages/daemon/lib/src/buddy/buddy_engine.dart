@@ -26,6 +26,7 @@ import '../providers/provider_registry.dart';
 import '../store/daemon_store.dart';
 import '../store/upload_store.dart';
 import 'buddy_prompt.dart';
+import 'buddy_reflection.dart';
 import 'buddy_store.dart';
 import 'watcher_runner.dart';
 
@@ -118,6 +119,7 @@ class _BuddyRuntime {
       <SubSessionFinishedEvent>[];
   final List<FiredWatcherEvent> pendingWatchers = <FiredWatcherEvent>[];
   bool pendingHeartbeat = false;
+  BuddyRedundancyReport? pendingReflection;
 
   /// Active tool-call snapshots for merging `tool_call_update` deltas.
   final Map<String, ToolCall> toolCalls = <String, ToolCall>{};
@@ -132,6 +134,8 @@ class BuddyEngine {
     WatcherScriptExecutor? watcherExecutor,
     BuddyAgentSpawner? agentSpawner,
     Duration watcherPollInterval = const Duration(seconds: 15),
+    Duration reflectionCooldown = kDefaultReflectionCooldown,
+    int reflectionHeavyToolThreshold = kDefaultReflectionHeavyToolThreshold,
     this.uploads,
     this.mcpServersForBuddy,
     this.onBuddyCreated,
@@ -149,7 +153,9 @@ class BuddyEngine {
        _now = now ?? DateTime.now,
        _watcherExecutor = watcherExecutor ?? runWatcherScript,
        _agentSpawner = agentSpawner, // ignore: prefer_initializing_formals — public API name
-       _watcherPollInterval = watcherPollInterval; // ignore: prefer_initializing_formals — public API name
+       _watcherPollInterval = watcherPollInterval, // ignore: prefer_initializing_formals — public API name
+       _reflectionCooldown = reflectionCooldown, // ignore: prefer_initializing_formals — public API name
+       _reflectionHeavyToolThreshold = reflectionHeavyToolThreshold; // ignore: prefer_initializing_formals — public API name
 
   final DaemonStore _store;
   final ProviderRegistry _providers;
@@ -157,6 +163,8 @@ class BuddyEngine {
   final WatcherScriptExecutor _watcherExecutor;
   final BuddyAgentSpawner? _agentSpawner;
   final Duration _watcherPollInterval;
+  final Duration _reflectionCooldown;
+  final int _reflectionHeavyToolThreshold;
 
   UploadStore? uploads;
   BuddyMcpServersProvider? mcpServersForBuddy;
@@ -1059,6 +1067,29 @@ class BuddyEngine {
       if (!_disposed && _runtimes.containsKey(buddyId)) {
         unawaited(_drainQueue(buddyId));
       }
+      return;
+    }
+
+    if (runtime.pendingReflection != null) {
+      final BuddyRedundancyReport report = runtime.pendingReflection!;
+      runtime.pendingReflection = null;
+      // Only run efficiency reflection on an already-warm session; never spin
+      // up a cold session just to reflect.
+      if (config.paused ||
+          runtime.client == null ||
+          runtime.client!.isClosed ||
+          _needsRotation(runtime, config, _now().toUtc())) {
+        return;
+      }
+      await _runTurn(
+        runtime,
+        config,
+        source: BuddyTurnSource.reflection,
+        reflectionReport: report,
+      );
+      if (!_disposed && _runtimes.containsKey(buddyId)) {
+        unawaited(_drainQueue(buddyId));
+      }
     }
   }
 
@@ -1070,10 +1101,12 @@ class BuddyEngine {
     List<FiredWatcherEvent> firedWatchers = const <FiredWatcherEvent>[],
     List<SubSessionFinishedEvent> finishedSubSessions =
         const <SubSessionFinishedEvent>[],
+    BuddyRedundancyReport? reflectionReport,
   }) async {
     final DateTime startedAt = _now().toUtc();
     final String turnId = _uuid.v4().replaceAll('-', '').substring(0, 16);
     final bool isProactive = source != BuddyTurnSource.user;
+    final bool alwaysSilent = source == BuddyTurnSource.reflection;
     final int preTurnMaxMessageId = runtime.store.maxMessageId();
     final int preTurnDataVersion = runtime.store.dataVersion();
 
@@ -1131,12 +1164,14 @@ class BuddyEngine {
           'Watcher · ${primaryWatcherName ?? 'trigger'}',
         BuddyTurnSource.subSession =>
           'Sub-session · ${primaryWatcherName ?? 'finished'}',
+        BuddyTurnSource.reflection => 'Efficiency reflection',
         BuddyTurnSource.user => 'User',
       };
       final String originKind = switch (source) {
         BuddyTurnSource.heartbeat => 'buddy_heartbeat',
         BuddyTurnSource.watcher => 'buddy_watcher',
         BuddyTurnSource.subSession => 'buddy_sub_session',
+        BuddyTurnSource.reflection => 'buddy_reflection',
         BuddyTurnSource.user => 'buddy_user',
       };
       final ({int seq, DateTime timestamp, SessionEvent event}) originEvt =
@@ -1245,6 +1280,11 @@ class BuddyEngine {
           finished: finishedSubSessions,
           now: startedAt,
         ),
+        BuddyTurnSource.reflection => buildReflectionPrompt(
+          report: reflectionReport!,
+          dbPath: runtime.store.dbPath,
+          now: startedAt,
+        ),
       };
 
       final String promptText;
@@ -1296,7 +1336,12 @@ class BuddyEngine {
             }
             lastAssistantMessageId = resolvedId;
             assistantText.write(text);
-            if (!flushedProactive) {
+            if (alwaysSilent) {
+              recordAndEmit(
+                AgentMessageChunkEvent(text: text, messageId: resolvedId),
+                forceBuffer: true,
+              );
+            } else if (!flushedProactive) {
               final String candidate = assistantText.toString().trimLeft();
               if (candidate.isNotEmpty &&
                   !_couldBeNoReplyPrefix(candidate)) {
@@ -1411,6 +1456,7 @@ class BuddyEngine {
 
       final String trimmedReply = assistantText.toString().trim();
       final bool nativeSpoke =
+          !alwaysSilent &&
           trimmedReply.isNotEmpty &&
           (!isProactive || trimmedReply != kBuddyNoReplySentinel);
 
@@ -1439,8 +1485,12 @@ class BuddyEngine {
       }
 
       // Detect any rows Buddy inserted directly via SQL into `messages`.
-      final List<BuddyMessageRecord> directMessages = runtime.store
-          .directBuddyMessagesAfter(preTurnMaxMessageId, daemonTurnId: turnId);
+      final List<BuddyMessageRecord> directMessages = alwaysSilent
+          ? const <BuddyMessageRecord>[]
+          : runtime.store.directBuddyMessagesAfter(
+              preTurnMaxMessageId,
+              daemonTurnId: turnId,
+            );
       final List<String> spokenTexts = <String>[
         if (nativeSpoke) trimmedReply,
       ];
@@ -1461,7 +1511,7 @@ class BuddyEngine {
         onBuddyEvent?.call(runtime.id, directEvt.seq, true, directEvt.event);
       }
 
-      final bool spoke = runtime.activeTurnSpoke;
+      final bool spoke = !alwaysSilent && runtime.activeTurnSpoke;
       if (isProactive) {
         final String doneTitle = switch (source) {
           BuddyTurnSource.heartbeat =>
@@ -1470,12 +1520,14 @@ class BuddyEngine {
             'Watcher · ${primaryWatcherName ?? 'trigger'}',
           BuddyTurnSource.subSession =>
             'Sub-session · ${primaryWatcherName ?? 'finished'}',
+          BuddyTurnSource.reflection => 'Efficiency reflection',
           BuddyTurnSource.user => 'User',
         };
         final String doneKind = switch (source) {
           BuddyTurnSource.heartbeat => 'buddy_heartbeat',
           BuddyTurnSource.watcher => 'buddy_watcher',
           BuddyTurnSource.subSession => 'buddy_sub_session',
+          BuddyTurnSource.reflection => 'buddy_reflection',
           BuddyTurnSource.user => 'buddy_user',
         };
         final ({int seq, DateTime timestamp, SessionEvent event}) doneOrigin =
@@ -1540,6 +1592,37 @@ class BuddyEngine {
         cost: lastUsage?.cost,
         finishedAt: _now(),
       );
+
+      // Queue a warm-cache efficiency reflection if this completed turn showed
+      // cross-session tool repetition or heavy unattended proactive work.
+      if (source != BuddyTurnSource.reflection &&
+          finalStatus == 'completed' &&
+          !liveConfig.paused &&
+          runtime.pendingReflection == null &&
+          runtime.client != null &&
+          !runtime.client!.isClosed &&
+          !_needsRotation(runtime, liveConfig, _now().toUtc())) {
+        final DateTime nowUtc = _now().toUtc();
+        final DateTime? lastReflection = runtime.store
+            .lastTurnStartedAtForSource(BuddyTurnSource.reflection);
+        final bool cooldownElapsed =
+            lastReflection == null ||
+            nowUtc.difference(lastReflection) >= _reflectionCooldown;
+        if (cooldownElapsed) {
+          final List<RecordedBuddyToolCall> recentCalls = runtime.store
+              .listRecentToolCalls(
+                maxSessions: 10,
+                since: nowUtc.subtract(const Duration(days: 7)),
+              );
+          runtime.pendingReflection = analyzeBuddyRedundancy(
+            recentToolCalls: recentCalls,
+            currentSessionId: providerSessionId,
+            currentTurnId: turnId,
+            triggerSource: source,
+            heavyProactiveToolThreshold: _reflectionHeavyToolThreshold,
+          );
+        }
+      }
     } on Object catch (error) {
       finalStatus = runtime.cancelling ? 'cancelled' : 'error';
       final String message = error.toString();
@@ -1985,6 +2068,7 @@ class BuddyEngine {
     runtime.sessionTurnCount = 0;
     runtime.sessionContextTokens = 0;
     runtime.sessionContextLimit = null;
+    runtime.pendingReflection = null;
     if (client != null) {
       try {
         await client.dispose();

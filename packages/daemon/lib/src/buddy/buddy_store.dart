@@ -42,6 +42,28 @@ class BuddyMessageRecord {
   final DateTime createdAt;
 }
 
+/// Deduplicated tool-call record reconstructed from `events` + `turns` for
+/// cross-session redundancy analysis.
+class RecordedBuddyToolCall {
+  const RecordedBuddyToolCall({
+    required this.providerSessionId,
+    required this.turnId,
+    required this.source,
+    required this.toolCallId,
+    required this.title,
+    this.kind,
+    this.rawInput,
+  });
+
+  final String providerSessionId;
+  final String turnId;
+  final BuddyTurnSource source;
+  final String toolCallId;
+  final String title;
+  final String? kind;
+  final Map<String, Object?>? rawInput;
+}
+
 /// Raw watcher row from `buddy.db` before overlaying daemon-trusted approval.
 class RawBuddyWatcher {
   const RawBuddyWatcher({
@@ -163,7 +185,7 @@ class BuddyStore {
         role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
         content TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'buddy'
-          CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'buddy')),
+          CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'buddy')),
         watcher_id TEXT,
         turn_id TEXT NOT NULL DEFAULT '',
         attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -246,7 +268,7 @@ class BuddyStore {
         provider_session_id TEXT,
         provider_id TEXT NOT NULL,
         model TEXT,
-        source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session')),
+        source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection')),
         watcher_id TEXT,
         watcher_name TEXT,
         spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
@@ -313,14 +335,14 @@ class BuddyStore {
   }
 
   /// Migrates pre-existing `buddy.db` files whose `turns`/`messages` CHECK
-  /// constraints did not yet include `'sub_session'`.
+  /// constraints did not yet include `'sub_session'` or `'reflection'`.
   void _migrateSourceConstraints() {
     final ResultSet turnSchema = _db.select(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turns'",
     );
     if (turnSchema.isNotEmpty) {
       final String sql = turnSchema.first['sql'] as String? ?? '';
-      if (!sql.contains('sub_session')) {
+      if (!sql.contains('sub_session') || !sql.contains('reflection')) {
         _db.execute('BEGIN');
         try {
           _db.execute('''
@@ -330,7 +352,7 @@ class BuddyStore {
               provider_id TEXT NOT NULL,
               model TEXT,
               source TEXT NOT NULL
-                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session')),
+                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection')),
               watcher_id TEXT,
               watcher_name TEXT,
               spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
@@ -358,7 +380,7 @@ class BuddyStore {
     );
     if (msgSchema.isNotEmpty) {
       final String sql = msgSchema.first['sql'] as String? ?? '';
-      if (!sql.contains('sub_session')) {
+      if (!sql.contains('sub_session') || !sql.contains('reflection')) {
         _db.execute('BEGIN');
         try {
           _db.execute('DROP TRIGGER IF EXISTS messages_ai;');
@@ -370,7 +392,7 @@ class BuddyStore {
               role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
               content TEXT NOT NULL,
               source TEXT NOT NULL DEFAULT 'buddy'
-                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'buddy')),
+                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'buddy')),
               watcher_id TEXT,
               turn_id TEXT NOT NULL DEFAULT '',
               attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -880,6 +902,117 @@ class BuddyStore {
     );
     if (rows.isEmpty) return null;
     return _tryParseDate(rows.first['started_at'] as String?);
+  }
+
+  DateTime? lastTurnStartedAtForSource(BuddyTurnSource source) {
+    final ResultSet rows = _db.select(
+      '''
+      SELECT started_at FROM turns
+      WHERE source = ?
+      ORDER BY started_at DESC, rowid DESC
+      LIMIT 1
+      ''',
+      <Object?>[source.wire],
+    );
+    if (rows.isEmpty) return null;
+    return _tryParseDate(rows.first['started_at'] as String?);
+  }
+
+  /// Returns deduplicated tool calls recorded across the most recent distinct
+  /// non-reflection provider sessions, ordered chronologically.
+  List<RecordedBuddyToolCall> listRecentToolCalls({
+    int maxSessions = 10,
+    DateTime? since,
+  }) {
+    final String? sinceIso = since == null ? null : _iso(since);
+    final ResultSet sessionRows = _db.select(
+      '''
+      SELECT provider_session_id, MAX(started_at) AS latest
+      FROM turns
+      WHERE provider_session_id IS NOT NULL
+        AND provider_session_id != ''
+        AND source != 'reflection'
+        AND (? IS NULL OR started_at >= ?)
+      GROUP BY provider_session_id
+      ORDER BY latest DESC
+      LIMIT ?
+      ''',
+      <Object?>[sinceIso, sinceIso, maxSessions.clamp(1, 50)],
+    );
+    if (sessionRows.isEmpty) return const <RecordedBuddyToolCall>[];
+    final List<String> sessionIds = <String>[
+      for (final Row row in sessionRows) row['provider_session_id']! as String,
+    ];
+    final String placeholders = List<String>.filled(
+      sessionIds.length,
+      '?',
+    ).join(', ');
+    final ResultSet rows = _db.select(
+      '''
+      SELECT t.provider_session_id, t.id AS turn_id, t.source, e.json
+      FROM events e
+      JOIN turns t ON t.id = e.turn_id
+      WHERE t.provider_session_id IN ($placeholders)
+        AND t.source != 'reflection'
+        AND e.json LIKE '%"toolCall"%'
+      ORDER BY e.seq ASC
+      ''',
+      sessionIds,
+    );
+
+    final Map<String, RecordedBuddyToolCall> deduped =
+        <String, RecordedBuddyToolCall>{};
+    final List<String> order = <String>[];
+    for (final Row row in rows) {
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(row['json']! as String);
+      } on FormatException {
+        continue;
+      }
+      if (decoded is! Map) continue;
+      final Map<String, Object?> map = decoded.cast<String, Object?>();
+      if (map['type'] != 'toolCall') continue;
+      final Object? rawCall = map['toolCall'];
+      if (rawCall is! Map) continue;
+      final Map<String, Object?> call = rawCall.cast<String, Object?>();
+      final String callId = call['id'] as String? ?? '';
+      if (callId.isEmpty) continue;
+      final String turnId = row['turn_id']! as String;
+      final String key = '$turnId:$callId';
+      final String title = (call['title'] as String? ?? '').trim();
+      final String? kind = call['kind'] as String?;
+      final Object? rawInputObj = call['rawInput'];
+      final Map<String, Object?>? rawInput = rawInputObj is Map
+          ? rawInputObj.cast<String, Object?>()
+          : null;
+      final RecordedBuddyToolCall? existing = deduped[key];
+      if (existing == null) {
+        order.add(key);
+        deduped[key] = RecordedBuddyToolCall(
+          providerSessionId: row['provider_session_id']! as String,
+          turnId: turnId,
+          source: BuddyTurnSource.parse(row['source']! as String),
+          toolCallId: callId,
+          title: title,
+          kind: kind,
+          rawInput: rawInput,
+        );
+      } else if ((existing.rawInput == null || existing.rawInput!.isEmpty) &&
+          rawInput != null &&
+          rawInput.isNotEmpty) {
+        deduped[key] = RecordedBuddyToolCall(
+          providerSessionId: existing.providerSessionId,
+          turnId: existing.turnId,
+          source: existing.source,
+          toolCallId: existing.toolCallId,
+          title: title.isNotEmpty ? title : existing.title,
+          kind: kind ?? existing.kind,
+          rawInput: rawInput,
+        );
+      }
+    }
+    return <RecordedBuddyToolCall>[for (final String k in order) deduped[k]!];
   }
 
   // -------------------------------------------------------------------------

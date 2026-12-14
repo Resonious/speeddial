@@ -6,8 +6,8 @@ import 'events.dart';
 /// Minimum nonzero heartbeat interval, in minutes.
 const int kMinBuddyHeartbeatMinutes = 60;
 
-/// Default heartbeat interval, in minutes.
-const int kDefaultBuddyHeartbeatMinutes = 60;
+/// Default heartbeat interval, in minutes (12 hours).
+const int kDefaultBuddyHeartbeatMinutes = 720;
 
 /// Default idle window before rotating to a fresh underlying agent session.
 const int kDefaultBuddySessionIdleMinutes = 30;
@@ -77,7 +77,8 @@ enum BuddyTurnSource {
   user('user'),
   heartbeat('heartbeat'),
   watcher('watcher'),
-  subSession('sub_session');
+  subSession('sub_session'),
+  reflection('reflection');
 
   const BuddyTurnSource(this.wire);
 
@@ -88,6 +89,7 @@ enum BuddyTurnSource {
     'heartbeat' => heartbeat,
     'watcher' => watcher,
     'sub_session' => subSession,
+    'reflection' => reflection,
     _ => throw FormatException('Unknown BuddyTurnSource: $value'),
   };
 }

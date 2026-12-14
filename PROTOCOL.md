@@ -1168,7 +1168,7 @@ visible Buddy messages.
 
 ```ts
 BuddyStatus = "idle" | "running" | "checking" | "waking" | "paused" | "error"
-BuddyTurnSource = "user" | "heartbeat" | "watcher" | "sub_session"
+BuddyTurnSource = "user" | "heartbeat" | "watcher" | "sub_session" | "reflection"
 BuddyWatcherMatchKind =
   | "exit_zero" | "exit_code" | "non_empty"
   | "stdout_equals" | "stdout_contains" | "stdout_regex" | "on_change"
@@ -1185,7 +1185,7 @@ Buddy = {
   subSessionProviderId: string | null,    // optional harness override for Buddy-started sessions (null = same as Buddy)
   subSessionModel: string | null,         // optional model override for Buddy-started sessions
   subSessionThinkingLevel: string | null, // optional thinking-level override for Buddy-started sessions
-  heartbeatMinutes: int,         // 0 disables heartbeats; nonzero must be >= 60
+  heartbeatMinutes: int,         // 0 disables heartbeats; nonzero must be >= 60 (default 720)
   sessionIdleMinutes: int,       // default 30, >= 1
   maxContextTokens: int,         // default 100000; 0 disables token cap
   maxSessionTurns: int,          // default 20; 0 disables turn cap

@@ -173,6 +173,8 @@ void main() {
       expect(decoded.createdByBuddyId, equals('buddy-1'));
       expect(decoded.createdByBuddyName, equals('Ops Buddy'));
       expect(BuddyTurnSource.parse('sub_session'), equals(BuddyTurnSource.subSession));
+      expect(BuddyTurnSource.parse('reflection'), equals(BuddyTurnSource.reflection));
+      expect(kDefaultBuddyHeartbeatMinutes, equals(720));
     });
   });
 }

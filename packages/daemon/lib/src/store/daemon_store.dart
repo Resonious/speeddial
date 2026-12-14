@@ -523,7 +523,7 @@ class DaemonStore {
         sub_session_provider_id TEXT,
         sub_session_model TEXT,
         sub_session_thinking_level TEXT,
-        heartbeat_minutes INTEGER NOT NULL DEFAULT 60,
+        heartbeat_minutes INTEGER NOT NULL DEFAULT 720,
         session_idle_minutes INTEGER NOT NULL DEFAULT 30,
         max_context_tokens INTEGER NOT NULL DEFAULT 100000,
         max_session_turns INTEGER NOT NULL DEFAULT 20,

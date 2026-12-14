@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
+import 'buddy_reflection.dart';
 import 'buddy_store.dart';
 
 /// Describes a watcher firing batched into a Buddy activation turn.
@@ -262,6 +263,53 @@ String buildSubSessionPrompt({
     'Review the update above. You may reply to a session with `send_session_message`, '
     'report to the user, or reply $kBuddyNoReplySentinel if no message to the user is needed.',
   );
+  return out.toString();
+}
+
+/// Builds a concise internal reflection prompt run on the warm session cache
+/// after observed cross-session tool repetition or a heavy proactive turn.
+String buildReflectionPrompt({
+  required BuddyRedundancyReport report,
+  required String dbPath,
+  required DateTime now,
+}) {
+  final StringBuffer out = StringBuffer()
+    ..writeln('[Efficiency Reflection · UTC ${_shortIso(now)}]');
+  if (report.isHeavyProactiveTurn) {
+    out.writeln(
+      'Your previous ${report.triggerSource.wire} turn ran '
+      '${report.turnToolCallCount} tool calls.',
+    );
+  }
+  if (report.repeatedPatterns.isNotEmpty) {
+    out.writeln(
+      'Repeated lookups/commands observed across recent fresh sessions:',
+    );
+    for (final RepeatedToolPattern p in report.repeatedPatterns) {
+      out.writeln(
+        '- (${p.sessionCount} sessions, ${p.totalCount}x) ${p.sample}',
+      );
+    }
+  }
+  out
+    ..writeln()
+    ..writeln(
+      'You can inspect recent tool calls in `$dbPath` if needed '
+      '(`SELECT t.provider_session_id, json_extract(e.json, \'\$.toolCall.title\'), '
+      'json_extract(e.json, \'\$.toolCall.rawInput\') FROM events e JOIN turns t '
+      'ON t.id = e.turn_id WHERE e.json LIKE \'%"toolCall"%\' ORDER BY e.seq DESC LIMIT 30`).',
+    )
+    ..writeln(
+      'If any of the above will recur on future fresh sessions, consolidate '
+      'only what actually saves future work — e.g. a compact memo (exact CLI '
+      'flags, schema, or MCP arg shape), a reusable helper script in your '
+      'workspace, or a watcher script for mechanical polling. Avoid adding '
+      'speculative or one-off notes to memos.',
+    )
+    ..write(
+      'This is internal maintenance (do not message the user). '
+      'Reply $kBuddyNoReplySentinel when done or if nothing needs consolidating.',
+    );
   return out.toString();
 }
 
