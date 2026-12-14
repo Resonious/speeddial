@@ -1154,6 +1154,8 @@ class BuddyEngine {
       ),
     );
 
+    final List<({int seq, SessionEvent event})> bufferedProactiveEvents =
+        <({int seq, SessionEvent event})>[];
     // For proactive turns, record an activity header (initially hidden until
     // Buddy decides to speak, or shown when user enables quiet-checks view).
     final String originActivityId = 'buddy-origin-$turnId';
@@ -1188,13 +1190,14 @@ class BuddyEngine {
             visible: false,
             timestamp: startedAt,
           );
+      bufferedProactiveEvents.add((seq: originEvt.seq, event: originEvt.event));
       onBuddyEvent?.call(runtime.id, originEvt.seq, false, originEvt.event);
     }
 
-    final List<({int seq, SessionEvent event})> bufferedProactiveEvents =
-        <({int seq, SessionEvent event})>[];
     bool flushedProactive = !isProactive;
     final StringBuffer assistantText = StringBuffer();
+    final Map<String, StringBuffer> messagesById = <String, StringBuffer>{};
+    final List<String> messageOrder = <String>[];
     String? syntheticMessageId;
     String? syntheticThoughtId;
     String? lastAssistantMessageId;
@@ -1225,10 +1228,6 @@ class BuddyEngine {
       flushedProactive = true;
       runtime.activeTurnSpoke = true;
       runtime.store.markTurnEventsVisible(turnId, true);
-      if (runtime.status != BuddyStatus.running) {
-        runtime.status = BuddyStatus.running;
-        onBuddyUpdated?.call(_decorate(_requireConfig(runtime.id)));
-      }
       for (final ({int seq, SessionEvent event}) buffered
           in bufferedProactiveEvents) {
         onBuddyEvent?.call(runtime.id, buffered.seq, true, buffered.event);
@@ -1336,28 +1335,17 @@ class BuddyEngine {
             }
             lastAssistantMessageId = resolvedId;
             assistantText.write(text);
-            if (alwaysSilent) {
-              recordAndEmit(
-                AgentMessageChunkEvent(text: text, messageId: resolvedId),
-                forceBuffer: true,
-              );
-            } else if (!flushedProactive) {
-              final String candidate = assistantText.toString().trimLeft();
-              if (candidate.isNotEmpty &&
-                  !_couldBeNoReplyPrefix(candidate)) {
-                flushProactiveNow();
-                recordAndEmit(
-                  AgentMessageChunkEvent(
-                    text: assistantText.toString(),
-                    messageId: resolvedId,
-                  ),
-                );
-              }
-            } else {
-              recordAndEmit(
-                AgentMessageChunkEvent(text: text, messageId: resolvedId),
-              );
-            }
+            messagesById.putIfAbsent(resolvedId, () {
+              messageOrder.add(resolvedId);
+              return StringBuffer();
+            }).write(text);
+            // Buffer proactive turns (heartbeat, watcher, sub_session,
+            // reflection) until completion so pre-tool commentary never leaks
+            // into visible chat when the final reply is NO_REPLY.
+            recordAndEmit(
+              AgentMessageChunkEvent(text: text, messageId: resolvedId),
+              forceBuffer: alwaysSilent || !flushedProactive,
+            );
           case AcpAgentThoughtChunk(:final text, :final messageId):
             recordAndEmit(
               AgentThoughtChunkEvent(
@@ -1455,28 +1443,38 @@ class BuddyEngine {
       );
 
       final String trimmedReply = assistantText.toString().trim();
+      String finalMessageText = '';
+      for (int i = messageOrder.length - 1; i >= 0; i--) {
+        final String candidate = messagesById[messageOrder[i]]!
+            .toString()
+            .trim();
+        if (candidate.isNotEmpty) {
+          finalMessageText = candidate;
+          break;
+        }
+      }
+      final bool cancelled =
+          runtime.cancelling || result.stopReason == 'cancelled';
       final bool nativeSpoke =
           !alwaysSilent &&
-          trimmedReply.isNotEmpty &&
-          (!isProactive || trimmedReply != kBuddyNoReplySentinel);
+          !(isProactive && cancelled) &&
+          (isProactive
+              ? !isNoReplyReply(finalMessageText)
+              : trimmedReply.isNotEmpty);
 
-      // If proactive text started with a prefix of NO_REPLY (e.g. "Note: ..."),
-      // flush it now that we know the complete text is not NO_REPLY.
       if (nativeSpoke && !flushedProactive) {
         flushProactiveNow();
-        recordAndEmit(
-          AgentMessageChunkEvent(
-            text: assistantText.toString(),
-            messageId: lastAssistantMessageId ?? 'msg-$turnId',
-          ),
-        );
       }
+
+      final String spokenNativeText = finalMessageText.isNotEmpty
+          ? finalMessageText
+          : trimmedReply;
 
       if (nativeSpoke) {
         runtime.activeTurnSpoke = true;
         runtime.store.insertMessage(
           role: 'buddy',
-          content: trimmedReply,
+          content: isProactive ? finalMessageText : trimmedReply,
           source: source.wire,
           watcherId: primaryWatcherId,
           turnId: turnId,
@@ -1492,7 +1490,7 @@ class BuddyEngine {
               daemonTurnId: turnId,
             );
       final List<String> spokenTexts = <String>[
-        if (nativeSpoke) trimmedReply,
+        if (nativeSpoke && spokenNativeText.isNotEmpty) spokenNativeText,
       ];
       for (final BuddyMessageRecord direct in directMessages) {
         runtime.store.claimDirectMessage(direct.id, turnId);
@@ -1562,13 +1560,13 @@ class BuddyEngine {
       );
 
       final String pushBody = spokenTexts.join('\n\n').trim();
-      if (isProactive && spoke) {
+      if (isProactive && spoke && !cancelled) {
         _store.incrementBuddyUnread(runtime.id);
         if (pushBody.isNotEmpty) {
           onProactiveReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
         }
       }
-      if (spoke && result.stopReason != 'cancelled' && pushBody.isNotEmpty) {
+      if (spoke && !cancelled && pushBody.isNotEmpty) {
         onReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
       }
 
@@ -1763,12 +1761,27 @@ class BuddyEngine {
     return blocks;
   }
 
-  /// Checks whether [candidate] (already `trimLeft`ed) could still become the
-  /// exact sentinel `NO_REPLY` as more streaming chunks arrive.
-  static bool _couldBeNoReplyPrefix(String candidate) {
-    final String trimmedRight = candidate.trimRight();
-    if (trimmedRight.length > kBuddyNoReplySentinel.length) return false;
-    return kBuddyNoReplySentinel.startsWith(trimmedRight);
+  static final RegExp _noReplyLinePattern = RegExp(
+    r'''^[`*_"'\s]*'''
+    '$kBuddyNoReplySentinel'
+    r'''[`*_"'\s.!]*$''',
+  );
+
+  /// Returns true when a proactive turn's final assistant message is empty,
+  /// equals `NO_REPLY` (optionally wrapped in light punctuation/markdown such
+  /// as `` `NO_REPLY` `` or `NO_REPLY.`), or ends with a standalone `NO_REPLY`
+  /// sentinel line.
+  static bool isNoReplyReply(String text) {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty) return true;
+    if (_noReplyLinePattern.hasMatch(trimmed)) return true;
+    final List<String> lines = trimmed.split('\n');
+    for (int i = lines.length - 1; i >= 0; i--) {
+      final String line = lines[i].trim();
+      if (line.isEmpty) continue;
+      return _noReplyLinePattern.hasMatch(line);
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------

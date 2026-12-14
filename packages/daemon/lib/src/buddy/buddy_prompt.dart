@@ -103,7 +103,7 @@ String buildBuddySystemPrompt({
       'SpeedDial sessions: use the speeddial MCP tools `search_projects`, `start_session`, `send_session_message`, and `read_session_transcript` to delegate project work into regular SpeedDial sessions. You will automatically be notified when a session you started finishes a turn.',
     )
     ..writeln(
-      'On heartbeat, watcher, or sub-session notifications, if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
+      'On heartbeat, watcher, or sub-session notifications, skip pre-tool commentary; if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
     )
     ..writeln()
     ..writeln(

@@ -489,6 +489,259 @@ void main() {
       expect(turnList[1].spoke, isFalse);
     });
 
+    test('suppresses proactive turns with pre-tool commentary followed by NO_REPLY from chat and push notifications', () async {
+      final List<String> proactivePushes = <String>[];
+      final List<String> allReplies = <String>[];
+      final List<({int seq, bool visible, SessionEvent event})> liveEvents =
+          <({int seq, bool visible, SessionEvent event})>[];
+      engine.onProactiveReply = (Buddy b, String text) {
+        proactivePushes.add(text);
+      };
+      engine.onReply = (Buddy b, String text) {
+        allReplies.add(text);
+      };
+      engine.onBuddyEvent =
+          (String buddyId, int seq, bool visible, SessionEvent event) {
+            liveEvents.add((seq: seq, visible: visible, event: event));
+          };
+
+      final Buddy buddy = await engine.createBuddy(
+        name: 'Slack Buddy',
+        providerId: 'codex',
+      );
+
+      // 1) Heartbeat with pre-tool narration, tool calls, and final NO_REPLY
+      // (separate provider messageIds, matching Codex/Claude tool-use turns).
+      turns.add(
+        _ScriptedTurn(
+          reply: '',
+          updates: const <AcpSessionUpdate>[
+            AcpAgentMessageChunk(
+              text: "I'll check for new Slack requests and any pending follow-ups.",
+              messageId: 'msg-pre-1',
+            ),
+            AcpToolCall(
+              toolCall: AcpToolCallData(
+                id: 'tc-scan',
+                title: 'Scan Slack channels',
+                kind: 'execute',
+                status: 'completed',
+                content: <AcpToolCallContent>[],
+                locations: <AcpToolCallLocation>[],
+                rawInput: <String, Object?>{},
+                rawOutput: <String, Object?>{},
+              ),
+            ),
+            AcpToolCall(
+              toolCall: AcpToolCallData(
+                id: 'tc-checkpoint',
+                title: 'Record completed scan with no actionable engineering requests',
+                kind: 'execute',
+                status: 'completed',
+                content: <AcpToolCallContent>[],
+                locations: <AcpToolCallLocation>[],
+                rawInput: <String, Object?>{},
+                rawOutput: <String, Object?>{},
+              ),
+            ),
+            AcpAgentMessageChunk(
+              text: 'NO_REPLY',
+              messageId: 'msg-final-1',
+            ),
+          ],
+        ),
+      );
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+
+      expect(proactivePushes, isEmpty);
+      expect(allReplies, isEmpty);
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(0));
+      expect(
+        liveEvents.where((e) => e.visible),
+        isEmpty,
+        reason: 'Silent proactive turn must not emit any visible live events',
+      );
+      expect(engine.history(buddy.id).events, isEmpty);
+      final BuddyHistoryPage silentHistory = engine.history(
+        buddy.id,
+        includeSilent: true,
+      );
+      expect(
+        silentHistory.events.whereType<AgentMessageChunkEvent>().map(
+          (AgentMessageChunkEvent e) => e.text,
+        ),
+        containsAll(<String>[
+          "I'll check for new Slack requests and any pending follow-ups.",
+          'NO_REPLY',
+        ]),
+      );
+      expect(engine.listTurns(buddy.id).first.spoke, isFalse);
+
+      // 2) Heartbeat where a single message narrates and ends with a standalone
+      // formatted NO_REPLY line -> also silent.
+      turns.add(
+        _ScriptedTurn(
+          reply: 'Checked Slack and saved checkpoint.\n\n`NO_REPLY`',
+        ),
+      );
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+
+      expect(proactivePushes, isEmpty);
+      expect(allReplies, isEmpty);
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(0));
+      expect(engine.history(buddy.id).events, isEmpty);
+      expect(engine.listTurns(buddy.id).first.spoke, isFalse);
+
+      // 3) Heartbeat with pre-tool narration + direct SQLite message + NO_REPLY
+      // -> emits ONLY the direct message, never leaking commentary or NO_REPLY.
+      turns.add(
+        _ScriptedTurn(
+          reply: '',
+          onPrompt: (_) {
+            final Database ext = sqlite3.open(buddy.dbPath);
+            try {
+              ext.execute(
+                "INSERT INTO messages (role, content) VALUES ('buddy', 'Urgent Slack ping from Alice')",
+              );
+            } finally {
+              ext.close();
+            }
+          },
+          updates: const <AcpSessionUpdate>[
+            AcpAgentMessageChunk(
+              text: "I'll check Slack now.",
+              messageId: 'msg-pre-direct',
+            ),
+            AcpToolCall(
+              toolCall: AcpToolCallData(
+                id: 'tc-direct',
+                title: 'Insert message',
+                kind: 'execute',
+                status: 'completed',
+                content: <AcpToolCallContent>[],
+                locations: <AcpToolCallLocation>[],
+                rawInput: <String, Object?>{},
+                rawOutput: <String, Object?>{},
+              ),
+            ),
+            AcpAgentMessageChunk(
+              text: 'NO_REPLY',
+              messageId: 'msg-final-direct',
+            ),
+          ],
+        ),
+      );
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 3);
+
+      expect(proactivePushes, equals(<String>['Urgent Slack ping from Alice']));
+      expect(allReplies, equals(<String>['Urgent Slack ping from Alice']));
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(1));
+      final List<String> visibleAfterDirect = engine
+          .history(buddy.id)
+          .events
+          .whereType<AgentMessageChunkEvent>()
+          .map((AgentMessageChunkEvent e) => e.text)
+          .toList();
+      expect(visibleAfterDirect, equals(<String>['Urgent Slack ping from Alice']));
+
+      // 4) Heartbeat with pre-tool narration + tool call + real final reply
+      // -> flushes visibly, and push/messages record only the clean final reply.
+      liveEvents.clear();
+      turns.add(
+        _ScriptedTurn(
+          reply: '',
+          updates: const <AcpSessionUpdate>[
+            AcpAgentMessageChunk(
+              text: "I'll check for new Slack requests.",
+              messageId: 'msg-pre-2',
+            ),
+            AcpToolCall(
+              toolCall: AcpToolCallData(
+                id: 'tc-scan-2',
+                title: 'Scan Slack channels',
+                kind: 'execute',
+                status: 'completed',
+                content: <AcpToolCallContent>[],
+                locations: <AcpToolCallLocation>[],
+                rawInput: <String, Object?>{},
+                rawOutput: <String, Object?>{},
+              ),
+            ),
+            AcpAgentMessageChunk(
+              text: 'Bob asked for a review on PR #42.',
+              messageId: 'msg-final-2',
+            ),
+          ],
+        ),
+      );
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 4);
+
+      expect(
+        proactivePushes.last,
+        equals('Bob asked for a review on PR #42.'),
+      );
+      expect(allReplies.last, equals('Bob asked for a review on PR #42.'));
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(2));
+      expect(engine.listTurns(buddy.id).first.spoke, isTrue);
+      // Visible live flush includes the origin activity before message/tool events.
+      final List<SessionEvent> visibleFlushed = liveEvents
+          .where((e) => e.visible)
+          .map((e) => e.event)
+          .toList();
+      expect(visibleFlushed.first, isA<AgentActivityEvent>());
+      expect(
+        visibleFlushed
+            .whereType<AgentMessageChunkEvent>()
+            .map((AgentMessageChunkEvent e) => e.text),
+        contains('Bob asked for a review on PR #42.'),
+      );
+      final BuddyStore buddyDb = BuddyStore(buddy.dbPath);
+      try {
+        expect(
+          buddyDb.latestBuddyMessage()?.content,
+          equals('Bob asked for a review on PR #42.'),
+        );
+      } finally {
+        buddyDb.dispose();
+      }
+
+      // 5) Explicit user turn replying NO_REPLY is never suppressed.
+      turns.add(_ScriptedTurn(reply: 'NO_REPLY'));
+      await engine.sendMessage(buddy.id, text: 'What is your silent sentinel?');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 5);
+      expect(allReplies.last, equals('NO_REPLY'));
+      expect(engine.listTurns(buddy.id).first.spoke, isTrue);
+    });
+
+    test('isNoReplyReply recognizes sentinel variants without false positives', () {
+      expect(BuddyEngine.isNoReplyReply(''), isTrue);
+      expect(BuddyEngine.isNoReplyReply('   \n  '), isTrue);
+      expect(BuddyEngine.isNoReplyReply('NO_REPLY'), isTrue);
+      expect(BuddyEngine.isNoReplyReply('  NO_REPLY\n'), isTrue);
+      expect(BuddyEngine.isNoReplyReply('`NO_REPLY`'), isTrue);
+      expect(BuddyEngine.isNoReplyReply('**NO_REPLY**'), isTrue);
+      expect(BuddyEngine.isNoReplyReply('NO_REPLY.'), isTrue);
+      expect(BuddyEngine.isNoReplyReply('Checked Slack.\n\nNO_REPLY'), isTrue);
+      expect(
+        BuddyEngine.isNoReplyReply('Checked Slack.\n`NO_REPLY`\n'),
+        isTrue,
+      );
+
+      expect(BuddyEngine.isNoReplyReply('Note: disk at 92%'), isFalse);
+      expect(
+        BuddyEngine.isNoReplyReply('Fixed the NO_REPLY handling bug.'),
+        isFalse,
+      );
+      expect(
+        BuddyEngine.isNoReplyReply('NO_REPLY was returned by the watcher.'),
+        isFalse,
+      );
+    });
+
     test('watcher requires daemon-trusted approval and invalidates approval if script is edited in buddy.db', () async {
       int execCalls = 0;
       String nextStdout = 'ready';

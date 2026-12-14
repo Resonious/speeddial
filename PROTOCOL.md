@@ -1160,11 +1160,12 @@ persona, and active memo pad there; other harnesses receive them as a hidden
 first-turn preamble. Fresh sessions automatically receive the latest visible
 Buddy message plus any unseen user messages.
 
-On proactive turns (`heartbeat` or `watcher`), a final assistant reply of
-`NO_REPLY` (or empty) is recorded as a silent turn and suppressed from the
-visible chat timeline and `ntfy` notifications. Rows inserted directly by the
-agent into `messages` with `role = 'buddy'` are also detected and broadcast as
-visible Buddy messages.
+On proactive turns (`heartbeat`, `watcher`, or `sub_session`), turn events are
+buffered until completion; a final assistant reply of `NO_REPLY` (or empty) is
+recorded as a silent turn and suppressed from the visible chat timeline and
+`ntfy`/mobile push notifications (even if earlier pre-tool commentary was
+emitted during the turn). Rows inserted directly by the agent into `messages`
+with `role = 'buddy'` are also detected and broadcast as visible Buddy messages.
 
 ```ts
 BuddyStatus = "idle" | "running" | "checking" | "waking" | "paused" | "error"
