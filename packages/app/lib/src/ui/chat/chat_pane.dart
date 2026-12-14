@@ -7,7 +7,6 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
 import '../../state/chat_store.dart';
-import '../../state/file_transfer_store.dart';
 import '../../state/replies_store.dart';
 import '../../state/turn_cache.dart';
 import '../daemon_error_text.dart';
@@ -769,21 +768,15 @@ class _SessionSurfaceState extends State<_SessionSurface> {
   }
 
   Future<void> _openLocalFile(String path) async {
-    final FileTransferStore transfers = widget.data.fileTransfers;
-    if (_choosingFile || transfers.busy) return;
+    if (_choosingFile) return;
     _choosingFile = true;
     try {
-      final FileAction? action = await chooseFileAction(context, path);
-      if (action == null || !mounted) return;
-      await transfers.start(
-        widget.data.clientFor(widget.daemonId),
-        widget.sessionId,
-        path,
-        action,
+      await openSessionLocalFile(
+        context,
+        client: widget.data.clientFor(widget.daemonId),
+        sessionId: widget.sessionId,
+        path: path,
       );
-    } on Object {
-      // The transfer store records the failure in its persistent banner.
-      if (transfers.lastError == null) rethrow;
     } finally {
       _choosingFile = false;
     }

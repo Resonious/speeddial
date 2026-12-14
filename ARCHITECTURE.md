@@ -612,8 +612,16 @@ lib/src/ui/chat/             timeline (virtualized centered CustomScrollView, re
                              desktop saves replace the chosen destination only after transfer success,
                              Android stages in the cache directory returned by the native
                              downloads channel (`getCacheDirectory`) and exports through the
-                             system picker without whole-file buffers,
+                             system picker without whole-file buffers (returning the SAF content URI),
                              and web hands browser Blobs to the browser with an explicit handoff receipt.
+                             Completed native receipts carry their saved path or Android content URI
+                             and offer an Open action (`file_transfer_banner.dart`, `openDownloadedFile`):
+                             desktop opens via the host launcher, Android via `ACTION_VIEW` with read-URI
+                             permission, and iOS via `UIDocumentInteractionController`. On mobile
+                             (Android and iOS), `.html`/`.htm` chat links and downloaded HTML receipts
+                             open inline in a sandboxed native WebView viewer (`chat/html_viewer.dart`,
+                             backed by `HtmlWebViewFactory` / `WKWebView` over `sh.speeddial/html_view`,
+                             bounded to 16 MiB) with Download/Float (reusing staged bytes) or Open externally.
                              Floated files use ShareStore and the protocol’s 8 MiB attachment cap,
                              compact collapsible tool-call rows (kind icon; the agent's own words
                              for the call — a shell tool's `description`, Codex `commandActions`,

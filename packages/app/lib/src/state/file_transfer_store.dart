@@ -19,12 +19,23 @@ class FileTransferNotice {
     this.detail, {
     this.error = false,
     this.complete = false,
+    this.fileName,
+    this.savedPath,
+    this.savedUri,
   });
 
   final String title;
   final String detail;
   final bool error;
   final bool complete;
+  final String? fileName;
+  final String? savedPath;
+  final String? savedUri;
+
+  bool get canOpen =>
+      complete &&
+      ((savedPath != null && savedPath!.isNotEmpty) ||
+          (savedUri != null && savedUri!.isNotEmpty));
 }
 
 /// Transfers and their receipts outlive the session that initiated them.
@@ -128,6 +139,9 @@ class FileTransferStore extends ChangeNotifier {
                     ? '${transfer.name} · Saved to your chosen location'
                     : '${transfer.name}\nSaved to ${result.path}',
                 complete: true,
+                fileName: transfer.name,
+                savedPath: result.path,
+                savedUri: result.uri,
               ),
             );
           case DownloadedFileStatus.browserDownload:

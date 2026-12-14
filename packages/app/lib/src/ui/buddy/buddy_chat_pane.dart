@@ -7,7 +7,6 @@ import 'package:pasteboard/pasteboard.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
-import '../../state/file_transfer_store.dart';
 import '../../state/replies_store.dart';
 import '../../theme.dart';
 import '../chat/composer.dart';
@@ -209,21 +208,16 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
   }
 
   Future<void> _openLocalFile(String path) async {
-    final AppData data = AppScope.of(context);
-    final FileTransferStore transfers = data.fileTransfers;
-    if (_choosingFile || transfers.busy) return;
+    if (_choosingFile) return;
     _choosingFile = true;
     try {
-      final FileAction? action = await chooseFileAction(context, path);
-      if (action == null || !mounted) return;
-      await transfers.start(
-        data.clientFor(widget.daemonId),
-        _buddySessionKey,
-        path,
-        action,
+      final AppData data = AppScope.of(context);
+      await openSessionLocalFile(
+        context,
+        client: data.clientFor(widget.daemonId),
+        sessionId: _buddySessionKey,
+        path: path,
       );
-    } on Object {
-      if (transfers.lastError == null) rethrow;
     } finally {
       _choosingFile = false;
     }

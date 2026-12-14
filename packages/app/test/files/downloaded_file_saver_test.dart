@@ -188,4 +188,153 @@ void main() {
       expect(await directory.list().length, 1);
     },
   );
+
+  test('Android save preserves the returned SAF content URI', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const MethodChannel channel = MethodChannel('sh.speeddial/downloads');
+    const String savedUri =
+        'content://com.android.externalstorage.documents/document/primary%3ADownload%2Freport.html';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getCacheDirectory') return directory.path;
+          expect(call.method, 'save');
+          return savedUri;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+    final DownloadedFileResult result = await saveDownloadedStream(
+      'report.html',
+      Stream<Uint8List>.value(Uint8List.fromList(<int>[60, 104, 49, 62])),
+    );
+    expect(result.status, DownloadedFileStatus.saved);
+    expect(result.uri, savedUri);
+    expect(result.hasLocation, isTrue);
+    expect(await directory.list().isEmpty, isTrue);
+  });
+
+  test('openDownloadedFile invokes native open on Android and iOS', () async {
+    const MethodChannel channel = MethodChannel('sh.speeddial/downloads');
+    final List<MethodCall> calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          return true;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(
+      await openDownloadedFile(
+        uri: 'content://downloads/1',
+        name: 'expense-review-2026.html',
+      ),
+      isTrue,
+    );
+    expect(calls.last.method, 'open');
+    expect(calls.last.arguments, <String, Object?>{
+      'uri': 'content://downloads/1',
+      'mimeType': 'text/html',
+    });
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(
+      await openDownloadedFile(path: '/tmp/report.pdf', name: 'report.pdf'),
+      isTrue,
+    );
+    expect(calls.last.method, 'open');
+    expect(calls.last.arguments, <String, Object?>{
+      'path': '/tmp/report.pdf',
+      'mimeType': 'application/pdf',
+    });
+  });
+
+  test('desktop openDownloadedFile verifies existence and launches file URI', () async {
+    final File saved = File('${directory.path}/summary.html');
+    await saved.writeAsString('<h1>ok</h1>');
+    Uri? launched;
+    expect(
+      await openDownloadedFile(
+        path: saved.path,
+        name: 'summary.html',
+        desktopLauncher: (Uri uri) async {
+          launched = uri;
+          return true;
+        },
+      ),
+      isTrue,
+    );
+    expect(launched, Uri.file(saved.path));
+
+    await saved.delete();
+    await expectLater(
+      openDownloadedFile(
+        path: saved.path,
+        name: 'summary.html',
+        desktopLauncher: (_) async => true,
+      ),
+      throwsA(isA<FileSystemException>()),
+    );
+  });
+
+  test('stageHtmlStream writes, enforces size limit, and cleans up', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const MethodChannel channel = MethodChannel('sh.speeddial/downloads');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'getCacheDirectory');
+          return directory.path;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+
+    final StagedHtmlFile staged = await stageHtmlStream(
+      '../expense-review-2026.html',
+      Stream<Uint8List>.fromIterable(<Uint8List>[
+        Uint8List.fromList('<h1>'.codeUnits),
+        Uint8List.fromList('Hello</h1>'.codeUnits),
+      ]),
+    );
+    expect(File(staged.path).parent.parent.path, directory.path);
+    expect(staged.size, 14);
+    expect(String.fromCharCodes(await staged.readAsBytes()), '<h1>Hello</h1>');
+    final List<int> streamed = <int>[];
+    await for (final Uint8List chunk in staged.openRead()) {
+      streamed.addAll(chunk);
+    }
+    expect(String.fromCharCodes(streamed), '<h1>Hello</h1>');
+    await staged.dispose();
+    expect(await File(staged.path).parent.exists(), isFalse);
+
+    await expectLater(
+      stageHtmlStream(
+        'big.html',
+        Stream<Uint8List>.value(Uint8List(10)),
+        maxBytes: 8,
+      ),
+      throwsA(isA<InlineHtmlTooLargeException>()),
+    );
+    expect(await directory.list().isEmpty, isTrue);
+  });
+
+  test('HTML detection and mobile preview gating', () {
+    expect(isHtmlFileName('expense-review-2026.html'), isTrue);
+    expect(isHtmlFileName('/tmp/REPORT.HTM'), isTrue);
+    expect(isHtmlFileName('archive.zip'), isFalse);
+    expect(isHtmlFileName(null), isFalse);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    expect(canPreviewHtmlInline('index.html'), isFalse);
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(canPreviewHtmlInline('index.html'), isTrue);
+    expect(canPreviewHtmlInline('archive.zip'), isFalse);
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(canPreviewHtmlInline('index.htm'), isTrue);
+  });
 }

@@ -98,9 +98,14 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "getCacheDirectory" -> result.success(cacheDir.absolutePath)
                     "save" -> downloadSaver.save(call.argument<String>("path"), call.argument<String>("name"), result)
+                    "open" -> downloadSaver.open(call.argument<String>("uri"), call.argument<String>("mimeType"), result)
                     else -> result.notImplemented()
                 }
             }
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            HtmlWebViewFactory.VIEW_TYPE,
+            HtmlWebViewFactory(this, flutterEngine.dartExecutor.binaryMessenger),
+        )
         shareChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SHARE_CHANNEL)
         shareChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
