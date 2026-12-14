@@ -1248,6 +1248,54 @@ void main() {
       );
     });
 
+    testWidgets('a parent laying it out at two widths settles on one', (
+      WidgetTester tester,
+    ) async {
+      // Like the message row choosing between inline and stacked actions:
+      // the typed height at one width must not steer the other's layout.
+      const String text =
+          'Waiting for the re-run of session engine test dart task to complete.';
+      final List<double> widths = <double>[];
+      final List<double> heights = <double>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildSpeedDialTheme(),
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: _TwoWidths(
+                wide: 560,
+                narrow: 440,
+                // Two lines fit under it wide; three narrow do not.
+                column: 74,
+                onLayout: (Size size) {
+                  widths.add(size.width);
+                  heights.add(size.height);
+                },
+                child: const AgentMessageView(
+                  text: text,
+                  streaming: true,
+                  writing: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await frames(tester, 90);
+      widths.clear();
+      heights.clear();
+      // Caught up, the ember waits at the end: frames keep coming, and the
+      // layout they lay out must hold still.
+      await frames(tester, 10);
+      expect(widths.toSet(), hasLength(lessThanOrEqualTo(1)));
+      expect(heights.toSet(), hasLength(lessThanOrEqualTo(1)));
+      // Three lines narrow outgrow the actions, so the wide layout wins,
+      // with all of the text inside it.
+      expect(tester.getSize(find.byType(AgentMessageView)).width, 560);
+      expect(typed(tester), whole(tester));
+    });
+
     testWidgets('reduced motion shows the message whole', (
       WidgetTester tester,
     ) async {
@@ -1295,4 +1343,50 @@ void main() {
       expect(typed(tester), whole(tester));
     });
   });
+}
+
+/// Chooses a width for its child the way the message row places its
+/// actions: wide (actions stacked beside it) unless that leaves the child
+/// shorter than [column], then narrow (actions in a row) unless that makes
+/// it as tall as [column] after all.
+class _TwoWidths extends SingleChildRenderObjectWidget {
+  const _TwoWidths({
+    required this.wide,
+    required this.narrow,
+    required this.column,
+    required this.onLayout,
+    required super.child,
+  });
+
+  final double wide;
+  final double narrow;
+  final double column;
+  final void Function(Size size) onLayout;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderTwoWidths(wide, narrow, column, onLayout);
+}
+
+class _RenderTwoWidths extends RenderProxyBox {
+  _RenderTwoWidths(this.wide, this.narrow, this.column, this.onLayout);
+
+  final double wide;
+  final double narrow;
+  final double column;
+  final void Function(Size size) onLayout;
+
+  @override
+  void performLayout() {
+    final RenderBox child = this.child!;
+    child.layout(BoxConstraints(maxWidth: wide), parentUsesSize: true);
+    if (child.size.height < column) {
+      child.layout(BoxConstraints(maxWidth: narrow), parentUsesSize: true);
+      if (child.size.height >= column) {
+        child.layout(BoxConstraints(maxWidth: wide), parentUsesSize: true);
+      }
+    }
+    size = constraints.constrain(child.size);
+    onLayout(child.size);
+  }
 }

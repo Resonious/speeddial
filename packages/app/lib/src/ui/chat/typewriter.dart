@@ -414,8 +414,9 @@ class _RenderTypewriter extends RenderProxyBox {
   int _total = 0;
 
   /// Whether [_lines] match the child as last laid out. Measuring reads
-  /// paint geometry, so it happens in paint; layout goes by the last one,
-  /// which streaming (appending text) leaves right for the typed part.
+  /// paint geometry, so it happens in paint; layout at the same constraints
+  /// ([_measuredFor]) goes by the last one, which streaming (appending text)
+  /// leaves right for the typed part.
   bool _measured = false;
   bool _everMeasured = false;
   BoxConstraints? _measuredFor;
@@ -664,8 +665,12 @@ class _RenderTypewriter extends RenderProxyBox {
       return;
     }
     child.layout(constraints, parentUsesSize: true);
-    if (constraints != _measuredFor) _measured = false;
-    _line = _lineFor(_shown);
+    // Lines measured at another width say nothing about this one. A parent
+    // may try several widths in one layout (the message row does, to place
+    // its actions); going by the last paint's lines at all of them made the
+    // two layouts steer each other, flipping every frame. Paint measures
+    // again at whichever width is kept.
+    _line = constraints == _measuredFor ? _lineFor(_shown) : -1;
     size = constraints.constrain(
       Size(child.size.width, _heightFor(_line, child.size)),
     );
@@ -782,7 +787,7 @@ class _RenderTypewriter extends RenderProxyBox {
   void paint(PaintingContext context, Offset offset) {
     final RenderBox? child = this.child;
     if (child == null) return;
-    if (_shown.isFinite && !_measured) {
+    if (_shown.isFinite && (!_measured || constraints != _measuredFor)) {
       // The child's paint geometry is settled only now; if it calls for a
       // different height, layout catches up on the next frame.
       _measure();
