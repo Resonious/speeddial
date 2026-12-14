@@ -4,11 +4,17 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import '../theme.dart';
+import 'flame_face.dart';
+
+export 'flame_face.dart' show FlameFace;
 
 /// How hard a [Flame] burns.
 enum FlameIntensity {
   /// A full, licking flame: the agent is working.
   blaze,
+
+  /// A small, warm flame: lit and ready, but not working.
+  ember,
 
   /// A low blue pilot light: the turn is paused on the user.
   pilot,
@@ -28,6 +34,9 @@ class Flame extends StatefulWidget {
     this.phase = 0,
     this.glow = false,
     this.dormant = false,
+    this.steady = false,
+    this.face,
+    this.color,
   });
 
   /// Height of the glyph; it is three quarters as wide.
@@ -46,6 +55,17 @@ class Flame extends StatefulWidget {
   /// Grey and still: what the flame stands for cannot be vouched for right
   /// now (its daemon is out of reach). Fades in and out of grey.
   final bool dormant;
+
+  /// Lit but still: holds one frame with no ticker, for a flame that only
+  /// says something is on rather than working. Intensity changes still ease.
+  final bool steady;
+
+  /// Gives the flame a face (see [FlameFace]); it blinks and talks only
+  /// while the flame flickers.
+  final FlameFace? face;
+
+  /// Burns this colour instead of the theme's ember, e.g. the error red.
+  final Color? color;
 
   @override
   State<Flame> createState() => _FlameState();
@@ -66,6 +86,17 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
     curve: Curves.easeInOut,
   );
 
+  /// 1 for the blue of a pilot light.
+  late final AnimationController _chill = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 450),
+    value: _chillFor(widget.intensity),
+  );
+  late final Animation<double> _chillCurve = CurvedAnimation(
+    parent: _chill,
+    curve: Curves.easeInOut,
+  );
+
   /// 1 when fully grey.
   late final AnimationController _dormancy = AnimationController(
     vsync: this,
@@ -74,8 +105,14 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
   );
   bool _still = false;
 
-  static double _heatFor(FlameIntensity intensity) =>
-      intensity == FlameIntensity.blaze ? 1 : 0;
+  static double _heatFor(FlameIntensity intensity) => switch (intensity) {
+    FlameIntensity.blaze => 1,
+    FlameIntensity.ember => 0.5,
+    FlameIntensity.pilot => 0,
+  };
+
+  static double _chillFor(FlameIntensity intensity) =>
+      intensity == FlameIntensity.pilot ? 1 : 0;
 
   @override
   void didChangeDependencies() {
@@ -88,11 +125,14 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
   void didUpdateWidget(Flame oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.intensity != oldWidget.intensity) {
-      final double target = _heatFor(widget.intensity);
+      final double heat = _heatFor(widget.intensity);
+      final double chill = _chillFor(widget.intensity);
       if (_still) {
-        _heat.value = target;
+        _heat.value = heat;
+        _chill.value = chill;
       } else {
-        _heat.animateTo(target);
+        _heat.animateTo(heat);
+        _chill.animateTo(chill);
       }
     }
     if (widget.dormant != oldWidget.dormant) {
@@ -103,11 +143,15 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
         _dormancy.animateTo(target);
       }
       _syncFlicker();
+    } else if (widget.steady != oldWidget.steady) {
+      _syncFlicker();
     }
   }
 
+  bool get _live => !_still && !widget.steady && !widget.dormant;
+
   void _syncFlicker() {
-    if (_still) {
+    if (_still || widget.steady) {
       // Setting the value also stops a running loop.
       _flicker.value = 0.2;
     } else if (widget.dormant) {
@@ -121,6 +165,7 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
   void dispose() {
     _flicker.dispose();
     _heat.dispose();
+    _chill.dispose();
     _dormancy.dispose();
     super.dispose();
   }
@@ -129,20 +174,37 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final SpeedDialColors colors = theme.speedDialColors;
+    final Color? color = widget.color;
+    final Color root = color == null
+        ? colors.flameRoot
+        : Color.lerp(color, colors.flameRoot, 0.35)!;
     return RepaintBoundary(
       child: CustomPaint(
         size: Size(widget.size * 0.75, widget.size),
         painter: _FlamePainter(
           flicker: _flicker,
           heat: _heatCurve,
+          chill: _chillCurve,
           dormancy: _dormancy,
           phase: widget.phase,
           glow: widget.glow,
           glowStrength: theme.brightness == Brightness.dark ? 1 : 0.45,
-          body: theme.colorScheme.primary,
-          root: colors.flameRoot,
-          tip: colors.flameTip,
-          core: colors.flameCore,
+          body: color ?? theme.colorScheme.primary,
+          root: root,
+          tip: color == null
+              ? colors.flameTip
+              : Color.lerp(color, colors.flameTip, 0.45)!,
+          core: color == null
+              ? colors.flameCore
+              : Color.lerp(color, colors.flameCore, 0.75)!,
+          face: widget.face,
+          live: _live,
+          // Burnt umber: dark against every warm or blue core.
+          ink: Color.lerp(root, const Color(0xFF000000), 0.75)!,
+          // A grey core darkens toward the ink on light themes, so a grey
+          // face is drawn toward the canvas instead.
+          ashInk: Color.lerp(colors.idle, theme.colorScheme.surface, 0.8)!,
+          faceLight: colors.flameCore,
           pilot: colors.running,
           // Greys on either side of the idle grey: toward the canvas at the
           // root, toward the ink in the core.
@@ -166,6 +228,7 @@ class _FlamePainter extends CustomPainter {
   _FlamePainter({
     required this.flicker,
     required this.heat,
+    required this.chill,
     required this.dormancy,
     required this.phase,
     required this.glow,
@@ -174,16 +237,39 @@ class _FlamePainter extends CustomPainter {
     required this.root,
     required this.tip,
     required this.core,
+    required this.face,
+    required this.live,
+    required this.ink,
+    required this.ashInk,
+    required this.faceLight,
     required this.pilot,
     required this.ash,
     required this.soot,
     required this.cinder,
-  }) : super(repaint: Listenable.merge(<Listenable>[flicker, heat, dormancy]));
+  }) : super(
+         repaint: Listenable.merge(<Listenable>[
+           flicker,
+           heat,
+           chill,
+           dormancy,
+         ]),
+       );
 
   final Animation<double> flicker;
 
-  /// 1 for a full blaze, 0 for the pilot light.
+  /// 1 for a full blaze, 0 for the pilot light; sets size and motion.
   final Animation<double> heat;
+
+  /// 1 for the pilot light's blue; sets colour.
+  final Animation<double> chill;
+
+  final FlameFace? face;
+
+  /// Whether the flicker loop is running, so the face may blink and talk.
+  final bool live;
+  final Color ink;
+  final Color ashInk;
+  final Color faceLight;
 
   /// 1 when the flame has gone fully grey.
   final Animation<double> dormancy;
@@ -207,9 +293,11 @@ class _FlamePainter extends CustomPainter {
   final Path _core = Path();
   final Paint _fill = Paint();
   final Paint _spot = Paint();
+  final FlameFacePainter _face = FlameFacePainter();
 
   // Gradients live in the normalized space and depend only on heat and
   // dormancy, so they survive the flicker (and any resize).
+  double? _shadedChill;
   double? _shadedHeat;
   double? _shadedDormancy;
   late ui.Shader _bodyShader;
@@ -242,7 +330,8 @@ class _FlamePainter extends CustomPainter {
         motion * (0.6 * math.sin(3 * a + 2.2) + 0.4 * math.sin(8 * a + 0.9));
 
     final double dormancy = this.dormancy.value;
-    _shade(heat, dormancy);
+    final double chill = this.chill.value;
+    _shade(heat, chill, dormancy);
 
     final double halfWidth = w * 0.5 * ui.lerpDouble(0.62, 0.94, heat)!;
     final double height = h * ui.lerpDouble(0.55, 0.97, heat)!;
@@ -278,6 +367,26 @@ class _FlamePainter extends CustomPainter {
       ..drawPath(_core, _fill)
       ..restore();
 
+    final FlameFace? face = this.face;
+    if (face != null) {
+      // Rides the core's sway, between its widest point and its waist.
+      final double unit = halfWidth;
+      _face.paint(
+        canvas,
+        face,
+        center: Offset(
+          w / 2 + halfWidth * (0.03 + 0.1 * coreSway),
+          h * 0.99 - height * 0.3,
+        ),
+        unit: unit,
+        loop: flicker.value + phase,
+        live: live,
+        ink: Color.lerp(ink, ashInk, dormancy)!,
+        light: faceLight.withValues(alpha: 0.9 * (1 - dormancy)),
+        blush: root.withValues(alpha: 0.45 * (1 - chill) * (1 - dormancy)),
+      );
+    }
+
     if (glow && heat > 0.5 && dormancy < 0.5) {
       _paintEmbers(canvas, w, h, h * 0.99 - height * tipY, heat);
     }
@@ -306,11 +415,16 @@ class _FlamePainter extends CustomPainter {
     }
   }
 
-  void _shade(double heat, double dormancy) {
-    if (heat == _shadedHeat && dormancy == _shadedDormancy) return;
+  void _shade(double heat, double chill, double dormancy) {
+    if (heat == _shadedHeat &&
+        chill == _shadedChill &&
+        dormancy == _shadedDormancy) {
+      return;
+    }
     _shadedHeat = heat;
+    _shadedChill = chill;
     _shadedDormancy = dormancy;
-    final double cool = 1 - heat;
+    final double cool = chill;
     Color grey(Color color, Color to) => Color.lerp(color, to, dormancy)!;
     final Color pilotCore = Color.lerp(pilot, const Color(0xFFFFFFFF), 0.6)!;
     _bodyShader = ui.Gradient.linear(
@@ -341,7 +455,8 @@ class _FlamePainter extends CustomPainter {
     final Color light = Color.lerp(body, pilot, cool)!;
     _glowShader = ui.Gradient.radial(Offset.zero, 1, <Color>[
       light.withValues(
-        alpha: glowStrength * (0.32 * heat + 0.14 * cool) * (1 - dormancy),
+        alpha:
+            glowStrength * (0.32 * heat + 0.14 * (1 - heat)) * (1 - dormancy),
       ),
       light.withValues(alpha: 0),
     ]);
@@ -404,6 +519,12 @@ class _FlamePainter extends CustomPainter {
   bool shouldRepaint(_FlamePainter oldDelegate) =>
       oldDelegate.flicker != flicker ||
       oldDelegate.heat != heat ||
+      oldDelegate.chill != chill ||
+      oldDelegate.face != face ||
+      oldDelegate.live != live ||
+      oldDelegate.ink != ink ||
+      oldDelegate.ashInk != ashInk ||
+      oldDelegate.faceLight != faceLight ||
       oldDelegate.dormancy != dormancy ||
       oldDelegate.ash != ash ||
       oldDelegate.soot != soot ||

@@ -9,6 +9,7 @@ import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
+import 'package:speeddial_app/src/ui/flame.dart';
 import 'package:speeddial_app/src/ui/shell.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
@@ -349,6 +350,52 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     expect(tester.hasRunningAnimations, isFalse);
   });
+
+  testWidgets(
+    'BuddyStatusGlyph is a flame character that only moves while working',
+    (WidgetTester tester) async {
+      Widget glyph(BuddyStatus status) => MaterialApp(
+        theme: buildSpeedDialTheme(),
+        home: Scaffold(body: BuddyStatusGlyph(status: status, size: 64)),
+      );
+
+      // Idle: a steady warm flame with a face (eyes and cheeks are ovals; a
+      // bare flame paints only paths), and no ticker.
+      await tester.pumpWidget(glyph(BuddyStatus.idle));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.hasRunningAnimations, isFalse);
+      int ovals = 0;
+      expect(
+        find.byType(Flame),
+        paints..everything((Symbol method, List<dynamic> arguments) {
+          if (method == #drawOval) ovals++;
+          return true;
+        }),
+      );
+      // Two eyes and two blushing cheeks.
+      expect(ovals, 4);
+
+      // Running: the flame flares and flickers.
+      await tester.pumpWidget(glyph(BuddyStatus.running));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.hasRunningAnimations, isTrue);
+
+      // Back to idle: eases down, then holds still again.
+      await tester.pumpWidget(glyph(BuddyStatus.idle));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Paused and error hold still too.
+      for (final BuddyStatus status in <BuddyStatus>[
+        BuddyStatus.paused,
+        BuddyStatus.error,
+      ]) {
+        await tester.pumpWidget(glyph(status));
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(tester.hasRunningAnimations, isFalse, reason: '$status');
+      }
+    },
+  );
 
   testWidgets('attaches files in BuddyChatPane and sends with empty text', (
     WidgetTester tester,

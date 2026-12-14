@@ -1501,7 +1501,7 @@ class _BuddiesSectionState extends State<_BuddiesSection> {
                             children: <Widget>[
                               BuddyStatusGlyph(
                                 status: buddy.status,
-                                size: 15,
+                                size: 18,
                                 dormant: dormant,
                               ),
                               const SizedBox(width: 10),

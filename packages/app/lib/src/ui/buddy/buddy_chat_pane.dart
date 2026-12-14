@@ -388,7 +388,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                 children: <Widget>[
                   BuddyStatusGlyph(
                     status: buddy.status,
-                    size: 14,
+                    size: 17,
                     dormant: dormant,
                   ),
                   const SizedBox(width: 8),
@@ -541,10 +541,11 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                           children: <Widget>[
                             BuddyStatusGlyph(
                               status: buddy.status,
-                              size: 28,
+                              size: 64,
                               dormant: dormant,
+                              glow: true,
                             ),
-                            const SizedBox(height: 12),
+                            const SizedBox(height: 14),
                             Text(
                               'Say hi to ${buddy.name}',
                               style: Theme.of(context).textTheme.titleMedium,

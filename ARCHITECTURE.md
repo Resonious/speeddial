@@ -518,8 +518,11 @@ lib/src/ui/shell.dart        responsive shell: >=1000px → three columns (left 
                              reveal the left drawer using its native drag transition.
                              The chat gets a shorter touch slop than the drawer so
                              wide tables and code blocks win sideways drags.
-lib/src/ui/flame.dart        hand-painted flame glyph (flickering seamless loop, blaze or
-                             blue pilot light) marking agent work in the rail and chat
+lib/src/ui/flame.dart        hand-painted flame glyph (flickering seamless loop, blaze, small
+                             warm ember or blue pilot light; `steady` holds it lit but still)
+                             marking agent work in the rail and chat. An optional
+                             `FlameFace` (`flame_face.dart`) turns it into the Buddy
+                             character (`buddy/buddy_status_glyph.dart`)
 lib/src/ui/toast.dart        showToast/showToastOn: app notices and failures (info, success,
                              error tones) stacked below the top bar in the root overlay so
                              they never cover the composer; close button, hover holds the
