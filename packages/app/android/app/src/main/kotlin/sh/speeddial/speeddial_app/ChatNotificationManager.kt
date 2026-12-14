@@ -38,6 +38,7 @@ object ChatNotificationManager {
     const val ACTION_CONTINUE = "sh.speeddial.action.NOTIFICATION_CONTINUE"
     const val ACTION_MARK_READ = "sh.speeddial.action.NOTIFICATION_MARK_READ"
     const val ACTION_CLEAR_HISTORY = "sh.speeddial.action.NOTIFICATION_CLEAR"
+    const val ACTION_OPEN_NOTIFICATION = "sh.speeddial.action.OPEN_NOTIFICATION"
 
     const val EXTRA_CONV_KEY = "conv_key"
     const val EXTRA_EVENT = "event"
@@ -272,8 +273,10 @@ object ChatNotificationManager {
         val notificationId = notificationIdForKey(meta.convKey)
         val deepLink = buildDeepLink(meta.sessionId, meta.projectId, meta.buddyId)
         val tapIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_NOTIFICATION
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (deepLink != null) {
+                data = Uri.parse(deepLink)
                 putExtra(PushBridge.EXTRA_NOTIFICATION_LINK, deepLink)
             }
         }

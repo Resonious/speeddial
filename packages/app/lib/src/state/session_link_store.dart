@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../api/daemon_client.dart';
@@ -43,9 +45,9 @@ class SessionLinkStore extends StoreBase {
             if (isDisposed || _data.isDisposed || request != _request) {
               return (daemonId: endpoint.id, session: null, error: null);
             }
-            final List<Session> listed = await client.listSessions(
+            final List<Session> listed = await _listSessionsWithRetry(
+              client,
               projectId: link.projectId,
-              includeArchived: true,
             );
             Session? session;
             for (final Session candidate in listed) {
@@ -101,6 +103,34 @@ class SessionLinkStore extends StoreBase {
     _lastError = null;
     notifyListeners();
     try {
+      // Fast path: if this Buddy is already cached on exactly one active
+      // daemon, switch to it immediately without waiting on a stale
+      // background WebSocket to reconnect.
+      final List<({String daemonId, Buddy buddy})> cached =
+          <({String daemonId, Buddy buddy})>[];
+      for (final DaemonEndpoint endpoint in _data.connections.activeEndpoints) {
+        final Buddy? existing = _data.buddies.buddyById(
+          endpoint.id,
+          link.buddyId,
+        );
+        if (existing != null) {
+          cached.add((daemonId: endpoint.id, buddy: existing));
+        }
+      }
+      if (cached.length == 1) {
+        final ({String daemonId, Buddy buddy}) match = cached.single;
+        _data.selection.selectBuddy(
+          daemonId: match.daemonId,
+          buddyId: link.buddyId,
+        );
+        unawaited(
+          _data.buddies
+              .loadBuddyDetails(match.daemonId, link.buddyId)
+              .catchError((Object _) {}),
+        );
+        return true;
+      }
+
       final List<({String daemonId, Buddy? buddy, Object? error})> results =
           await Future.wait(
             _data.connections.activeEndpoints.map((
@@ -108,11 +138,10 @@ class SessionLinkStore extends StoreBase {
             ) async {
               try {
                 final DaemonClient client = _data.clientFor(endpoint.id);
-                if (client is WsDaemonClient) await client.connect();
+                final List<Buddy> listed = await _listBuddiesWithRetry(client);
                 if (isDisposed || _data.isDisposed || request != _request) {
                   return (daemonId: endpoint.id, buddy: null, error: null);
                 }
-                final List<Buddy> listed = await client.listBuddies();
                 Buddy? match;
                 for (final Buddy candidate in listed) {
                   if (candidate.id == link.buddyId) {
@@ -142,9 +171,15 @@ class SessionLinkStore extends StoreBase {
         );
       }
       final match = matches.single;
+      _data.buddies.rememberBuddy(match.daemonId, match.buddy!);
       _data.selection.selectBuddy(
         daemonId: match.daemonId,
         buddyId: link.buddyId,
+      );
+      unawaited(
+        _data.buddies
+            .loadBuddyDetails(match.daemonId, link.buddyId)
+            .catchError((Object _) {}),
       );
       return true;
     } on Object catch (error) {
@@ -152,6 +187,36 @@ class SessionLinkStore extends StoreBase {
       _lastError = error;
       notifyListeners();
       rethrow;
+    }
+  }
+
+  Future<List<Session>> _listSessionsWithRetry(
+    DaemonClient client, {
+    required String projectId,
+  }) async {
+    if (client is WsDaemonClient) await client.connect();
+    try {
+      return await client.listSessions(
+        projectId: projectId,
+        includeArchived: true,
+      );
+    } on Object {
+      if (client is! WsDaemonClient) rethrow;
+      client.retryNow();
+      await client.connect();
+      return client.listSessions(projectId: projectId, includeArchived: true);
+    }
+  }
+
+  Future<List<Buddy>> _listBuddiesWithRetry(DaemonClient client) async {
+    if (client is WsDaemonClient) await client.connect();
+    try {
+      return await client.listBuddies();
+    } on Object {
+      if (client is! WsDaemonClient) rethrow;
+      client.retryNow();
+      await client.connect();
+      return client.listBuddies();
     }
   }
 }

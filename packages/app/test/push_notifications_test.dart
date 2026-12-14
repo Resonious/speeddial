@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:speeddial_app/main.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/push/push_platform.dart';
 import 'package:speeddial_app/src/scope.dart';
@@ -304,6 +305,43 @@ void main() {
       expect(opened, isTrue);
       expect(data.selection.selectedDaemonId, 'd1');
       expect(data.selection.selectedBuddyId, created.id);
+      expect(data.buddies.buddyById('d1', created.id)?.name, 'Chef');
+    });
+
+    testWidgets('notification tap opens BuddyChatPane even on cold start', (
+      WidgetTester tester,
+    ) async {
+      final FakeDaemonClient client = FakeDaemonClient();
+      final Buddy created = await client.createBuddy(
+        name: 'Chef',
+        providerId: 'fake',
+      );
+      final _FakePushBridge bridge = _FakePushBridge()
+        ..initialLink = BuddyLink(buddyId: created.id).toUri().toString();
+      final ConnectionsStore connections = ConnectionsStore();
+      await connections.addEndpoint(
+        id: 'd1',
+        name: 'Demo',
+        url: 'ws://127.0.0.1:1/ws',
+        token: '',
+        persist: false,
+      );
+      final AppData data = AppData(
+        connections: connections,
+        pushBridge: bridge,
+      )..registerClient('d1', client);
+      addTearDown(() async {
+        data.dispose();
+        await client.dispose();
+      });
+
+      await tester.pumpWidget(SpeedDialApp(data: data));
+      await tester.pumpAndSettle();
+
+      expect(data.selection.selectedDaemonId, 'd1');
+      expect(data.selection.selectedBuddyId, created.id);
+      expect(find.text('Select a Buddy to start chatting.'), findsNothing);
+      expect(find.text('Chef'), findsWidgets);
     });
   });
 }

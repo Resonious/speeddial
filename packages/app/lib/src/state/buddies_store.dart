@@ -81,6 +81,15 @@ class BuddiesStore extends ChangeNotifier {
     return null;
   }
 
+  /// Caches a Buddy resolved directly (e.g. from a notification deep link) so
+  /// [BuddyChatPane] can render immediately even before [refresh] finishes.
+  void rememberBuddy(String daemonId, Buddy buddy) {
+    if (_disposed) return;
+    _ensureDaemonSubscribed(daemonId);
+    _upsertBuddyLocal(daemonId, buddy);
+    notifyListeners();
+  }
+
   List<SessionEvent> eventsFor(String daemonId, String buddyId) =>
       UnmodifiableListView<SessionEvent>(
         _events[(daemonId: daemonId, buddyId: buddyId)] ??

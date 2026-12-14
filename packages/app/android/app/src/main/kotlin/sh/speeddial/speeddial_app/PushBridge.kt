@@ -53,8 +53,17 @@ class PushBridge(private val activity: Activity) {
     }
 
     fun readNotificationIntent(intent: Intent?) {
-        val link = intent?.getStringExtra(EXTRA_NOTIFICATION_LINK) ?: return
+        if (intent == null) return
+        val link = intent.getStringExtra(EXTRA_NOTIFICATION_LINK)
+            ?: intent.dataString?.takeIf {
+                it.startsWith("speeddial://session") ||
+                    it.startsWith("speeddial://buddy")
+            }
+            ?: return
         intent.removeExtra(EXTRA_NOTIFICATION_LINK)
+        if (intent.action == ChatNotificationManager.ACTION_OPEN_NOTIFICATION) {
+            intent.data = null
+        }
         if (ready) {
             channel?.invokeMethod("onNotificationLink", link)
         } else {
