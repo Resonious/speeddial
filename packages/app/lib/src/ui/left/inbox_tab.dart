@@ -222,6 +222,9 @@ class _InboxTabState extends State<InboxTab> {
       final ConnectionStatus status = data.connections.statusOf(daemonId);
       if (status != ConnectionStatus.connected &&
           status != ConnectionStatus.disconnected) {
+        if (_errors.remove(daemonId) != null || _loading.contains(daemonId)) {
+          _requested.remove(daemonId);
+        }
         continue;
       }
       _refreshNewSummaries(data, daemonId);

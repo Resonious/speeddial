@@ -16,6 +16,9 @@ import 'package:speeddial_app/src/ui/chat/chat_pane.dart';
 
 /// In-memory wire peer so endpoint edits exercise real client subscriptions.
 class _EndpointChannel implements DaemonFrameChannel {
+  _EndpointChannel({this.readyGate});
+
+  final Completer<void>? readyGate;
   final StreamController<Object?> incoming = StreamController<Object?>();
   Session session = Session(
     id: 'session',
@@ -36,7 +39,7 @@ class _EndpointChannel implements DaemonFrameChannel {
   bool closed = false;
 
   @override
-  Future<void> get ready async {}
+  Future<void> get ready => readyGate?.future ?? Future<void>.value();
   @override
   Stream<Object?> get stream => incoming.stream;
   @override
@@ -458,6 +461,65 @@ void main() {
     final ConnectionsStore afterRemove = ConnectionsStore();
     await afterRemove.init();
     expect(afterRemove.isDisabled('ep-b'), isFalse);
+  });
+
+  test('connectAll, addEndpoint and updateEndpoint report connecting while '
+      'handshake is pending', () async {
+    final List<Completer<void>> gates = <Completer<void>>[];
+    final ConnectionsStore connections = ConnectionsStore();
+    await connections.addEndpoint(
+      id: 'ep-a',
+      name: 'A',
+      url: 'ws://a/ws',
+      token: 't1',
+    );
+    final AppData data = AppData(
+      connections: connections,
+      selection: SelectionStore(),
+      daemonChannelFactory: (_) {
+        final Completer<void> gate = Completer<void>();
+        gates.add(gate);
+        return _EndpointChannel(readyGate: gate);
+      },
+    );
+    addTearDown(data.dispose);
+
+    unawaited(data.connectAll());
+    expect(data.connections.statusOf('ep-a'), ConnectionStatus.connecting);
+    expect(gates, hasLength(1));
+
+    gates.first.complete();
+    await waitFor(
+      () => data.connections.statusOf('ep-a') == ConnectionStatus.connected,
+    );
+
+    await data.connections.addEndpoint(
+      id: 'ep-b',
+      name: 'B',
+      url: 'ws://b/ws',
+      token: 't2',
+    );
+    expect(data.connections.statusOf('ep-b'), ConnectionStatus.connecting);
+    expect(gates, hasLength(2));
+
+    gates.last.complete();
+    await waitFor(
+      () => data.connections.statusOf('ep-b') == ConnectionStatus.connected,
+    );
+
+    await data.connections.updateEndpoint(
+      id: 'ep-a',
+      name: 'A',
+      url: 'ws://a2/ws',
+      token: 't3',
+    );
+    expect(data.connections.statusOf('ep-a'), ConnectionStatus.connecting);
+    expect(gates, hasLength(3));
+
+    gates.last.complete();
+    await waitFor(
+      () => data.connections.statusOf('ep-a') == ConnectionStatus.connected,
+    );
   });
 
   test('buildDemoAppData wires the fake under the demo endpoint', () {

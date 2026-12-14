@@ -601,12 +601,17 @@ class AppData {
   /// returning rather than treating "started" as "ready".
   Future<void> connectAll() async {
     if (_fallbackClientFor != null) return;
-    final List<Future<void>> pending = <Future<void>>[];
-    for (final DaemonEndpoint endpoint in connections.activeEndpoints) {
-      if (_clients.containsKey(endpoint.id)) continue;
+    final List<DaemonEndpoint> targets = <DaemonEndpoint>[
+      for (final DaemonEndpoint endpoint in connections.activeEndpoints)
+        if (!_clients.containsKey(endpoint.id)) endpoint,
+    ];
+    for (final DaemonEndpoint endpoint in targets) {
       _connectedEndpointIds.add(endpoint.id);
-      pending.add(_connectQuietly(endpoint.id));
     }
+    final List<Future<void>> pending = <Future<void>>[
+      for (final DaemonEndpoint endpoint in targets)
+        _connectQuietly(endpoint.id),
+    ];
     await Future.wait<void>(pending);
   }
 
@@ -679,13 +684,16 @@ class AppData {
       if (live != null) {
         final DaemonEndpoint endpoint = _endpointFor(id)!;
         if (live.url != endpoint.url || (live.token ?? '') != endpoint.token) {
-          _connectedEndpointIds.remove(id);
           final VoidCallback? listener = _statusListeners.remove(id);
           if (listener != null) live.connState.removeListener(listener);
-          _registerWebSocketClient(
-            id,
-            live.reconfigured(url: endpoint.url, token: endpoint.token),
+          final WsDaemonClient replacement = live.reconfigured(
+            url: endpoint.url,
+            token: endpoint.token,
           );
+          _connectedEndpointIds.add(id);
+          _registerWebSocketClient(id, replacement);
+          unawaited(_connectQuietly(id));
+          continue;
         }
       }
       if (!_connectedEndpointIds.add(id)) continue; // already connecting
@@ -735,6 +743,11 @@ class AppData {
     client.connState.addListener(listener);
     _websocketClients[daemonId] = client;
     _statusListeners[daemonId] = listener;
+    // `WsDaemonClient.connState` starts at `connecting`, so its initial
+    // `connect()` sets the same value and notifies no listeners. Sync the
+    // store immediately so consumers see `connecting` instead of the initial
+    // `disconnected` placeholder while the handshake is in flight.
+    listener();
     return client;
   }
 

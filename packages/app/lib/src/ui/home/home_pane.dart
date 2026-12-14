@@ -40,9 +40,11 @@ class HomePane extends StatefulWidget {
 class _HomePaneState extends State<HomePane> {
   AppData? _data;
 
-  /// Daemons whose first load has been started / has finished (either way).
+  /// Daemons whose first load has been started / has succeeded.
   final Set<String> _requested = <String>{};
   final Set<String> _loaded = <String>{};
+  final Set<String> _inFlight = <String>{};
+  final Map<String, int> _loadGen = <String, int>{};
   final Map<String, Object> _errors = <String, Object>{};
 
   /// Unread rows already shown (or present before their daemon loaded); only
@@ -55,11 +57,13 @@ class _HomePaneState extends State<HomePane> {
     super.didChangeDependencies();
     final AppData data = AppScope.of(context);
     if (!identical(_data, data)) {
-      _data?.connections.removeListener(_scheduleRefresh);
+      _data?.connections.removeListener(_onConnectionsChanged);
       _data = data;
-      data.connections.addListener(_scheduleRefresh);
+      data.connections.addListener(_onConnectionsChanged);
       _requested.clear();
       _loaded.clear();
+      _inFlight.clear();
+      _loadGen.clear();
       _errors.clear();
       _seenUnread.clear();
     }
@@ -68,8 +72,34 @@ class _HomePaneState extends State<HomePane> {
 
   @override
   void dispose() {
-    _data?.connections.removeListener(_scheduleRefresh);
+    _data?.connections.removeListener(_onConnectionsChanged);
     super.dispose();
+  }
+
+  void _onConnectionsChanged() {
+    final AppData? data = _data;
+    if (data != null) {
+      for (final DaemonEndpoint endpoint in data.connections.activeEndpoints) {
+        final String id = endpoint.id;
+        if (data.connections.statusOf(id).outOfReach) {
+          _invalidatePendingLoad(id);
+        }
+      }
+    }
+    _scheduleRefresh();
+  }
+
+  /// Clears a failed or still-pending initial load when a daemon goes out of
+  /// reach so the pane retries automatically once the connection returns.
+  void _invalidatePendingLoad(String daemonId) {
+    if (!_loaded.contains(daemonId) ||
+        _errors.containsKey(daemonId) ||
+        _inFlight.contains(daemonId)) {
+      _requested.remove(daemonId);
+      _errors.remove(daemonId);
+      _inFlight.remove(daemonId);
+      _loadGen[daemonId] = (_loadGen[daemonId] ?? 0) + 1;
+    }
   }
 
   void _scheduleRefresh() {
@@ -93,39 +123,64 @@ class _HomePaneState extends State<HomePane> {
     };
     _requested.removeWhere((String id) => !active.contains(id));
     _loaded.removeWhere((String id) => !active.contains(id));
+    _inFlight.removeWhere((String id) => !active.contains(id));
+    _loadGen.removeWhere((String id, int _) => !active.contains(id));
     _errors.removeWhere((String id, Object _) => !active.contains(id));
     for (final String daemonId in active) {
+      data.clientFor(daemonId);
       final ConnectionStatus status = data.connections.statusOf(daemonId);
-      if (status.outOfReach) continue;
+      if (status.outOfReach) {
+        _invalidatePendingLoad(daemonId);
+        continue;
+      }
       if (!_requested.add(daemonId)) continue;
       unawaited(_load(data, daemonId));
     }
   }
 
   Future<void> _load(AppData data, String daemonId) async {
+    final int gen = (_loadGen[daemonId] ?? 0) + 1;
+    _loadGen[daemonId] = gen;
+    _inFlight.add(daemonId);
     try {
       await Future.wait<void>(<Future<void>>[
         data.projects.refresh(daemonId),
         data.sessions.refresh(daemonId),
         data.buddies.refresh(daemonId),
       ]);
+      if (!mounted || !identical(_data, data) || _loadGen[daemonId] != gen) {
+        return;
+      }
       _errors.remove(daemonId);
-    } on Object catch (error) {
-      // The stores record the failure too; this keeps a Retry on screen.
-      _errors[daemonId] = error;
-    } finally {
       // What the load brought was waiting already; it is not a new moment.
       for (final RecentSession recent in _unread(data, <String>{daemonId})) {
         _seenUnread.add(_unreadKey(recent));
       }
       _loaded.add(daemonId);
-      if (mounted) setState(() {});
+    } on Object catch (error) {
+      if (!mounted || !identical(_data, data) || _loadGen[daemonId] != gen) {
+        return;
+      }
+      if (data.connections.statusOf(daemonId).outOfReach) {
+        _requested.remove(daemonId);
+        _errors.remove(daemonId);
+      } else {
+        // The stores record the failure too; this keeps a Retry on screen.
+        _errors[daemonId] = error;
+      }
+    } finally {
+      if (identical(_data, data) && _loadGen[daemonId] == gen) {
+        _inFlight.remove(daemonId);
+        if (mounted) setState(() {});
+      }
     }
   }
 
   void _retry(String daemonId) {
     _requested.remove(daemonId);
     _errors.remove(daemonId);
+    _inFlight.remove(daemonId);
+    _loadGen[daemonId] = (_loadGen[daemonId] ?? 0) + 1;
     final AppData? data = _data;
     if (data != null) data.reconnect(daemonId);
     _refreshReachable();
