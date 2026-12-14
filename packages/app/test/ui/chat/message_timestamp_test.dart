@@ -44,63 +44,76 @@ void main() {
       return (compact: compact, full: full);
     }
 
-    testWidgets('formats same day, yesterday, same year, and earlier year', (
+    testWidgets('always shows day and seconds for same-year and earlier-year timestamps', (
       WidgetTester tester,
     ) async {
-      final DateTime now = DateTime(2026, 12, 14, 15, 30);
+      final DateTime now = DateTime(2026, 12, 14, 15, 30, 0);
 
       final today12 = await formatInApp(
         tester,
-        DateTime(2026, 12, 14, 14, 5),
+        DateTime(2026, 12, 14, 14, 5, 32),
         now: now,
       );
-      expect(today12.compact, '2:05 PM');
+      expect(today12.compact, 'Mon, Dec 14, 2:05:32 PM');
       expect(today12.full, contains('2026'));
-      expect(today12.full, contains('2:05 PM'));
+      expect(today12.full, contains('2:05:32 PM'));
 
       final today24 = await formatInApp(
         tester,
-        DateTime(2026, 12, 14, 14, 5),
+        DateTime(2026, 12, 14, 14, 5, 9),
         now: now,
         use24Hour: true,
       );
-      expect(today24.compact, '14:05');
-      expect(today24.full, contains('14:05'));
+      expect(today24.compact, 'Mon, Dec 14, 14:05:09');
+      expect(today24.full, contains('14:05:09'));
+
+      final midnight = await formatInApp(
+        tester,
+        DateTime(2026, 12, 14, 0, 5, 7),
+        now: now,
+      );
+      expect(midnight.compact, 'Mon, Dec 14, 12:05:07 AM');
+
+      final noon = await formatInApp(
+        tester,
+        DateTime(2026, 12, 14, 12, 0, 4),
+        now: now,
+      );
+      expect(noon.compact, 'Mon, Dec 14, 12:00:04 PM');
 
       final yesterday = await formatInApp(
         tester,
-        DateTime(2026, 12, 13, 9, 15),
+        DateTime(2026, 12, 13, 9, 15, 3),
         now: now,
       );
-      expect(yesterday.compact, 'Yesterday, 9:15 AM');
+      expect(yesterday.compact, 'Sun, Dec 13, 9:15:03 AM');
 
       final sameYear = await formatInApp(
         tester,
-        DateTime(2026, 10, 4, 8, 0),
+        DateTime(2026, 10, 4, 8, 0, 45),
         now: now,
       );
-      expect(sameYear.compact, 'Oct 4, 8:00 AM');
+      expect(sameYear.compact, 'Sun, Oct 4, 8:00:45 AM');
 
       final earlierYear = await formatInApp(
         tester,
-        DateTime(2025, 11, 20, 18, 45),
+        DateTime(2025, 11, 20, 18, 45, 12),
         now: now,
       );
-      expect(earlierYear.compact, contains('2025'));
-      expect(earlierYear.compact, contains('6:45 PM'));
+      expect(earlierYear.compact, 'Thu, Nov 20, 2025, 6:45:12 PM');
     });
 
     testWidgets('converts UTC timestamps to local time', (
       WidgetTester tester,
     ) async {
-      final DateTime localTarget = DateTime(2026, 12, 14, 14, 5);
+      final DateTime localTarget = DateTime(2026, 12, 14, 14, 5, 32);
       final DateTime utcTarget = localTarget.toUtc();
       final result = await formatInApp(
         tester,
         utcTarget,
         now: DateTime(2026, 12, 14, 15, 0),
       );
-      expect(result.compact, '2:05 PM');
+      expect(result.compact, 'Mon, Dec 14, 2:05:32 PM');
     });
   });
 

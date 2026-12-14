@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 
-/// Formats [timestamp] compactly for a message row, in the device's local
-/// timezone and 12/24-hour preference:
-/// - Same calendar day as [now]: time only (e.g. `2:05 PM` or `14:05`).
-/// - Previous calendar day: `Yesterday, <time>`.
-/// - Same calendar year: `<short month day>, <time>` (e.g. `Dec 10, 2:05 PM`).
-/// - Different year: `<short date>, <time>` (e.g. `Dec 10, 2025, 2:05 PM`).
+/// Formats [timestamp] with day and time (including seconds) for a message row,
+/// in the device's local timezone and 12/24-hour preference:
+/// - Same calendar year as [now]: `<weekday, month day>, <time>`
+///   (e.g. `Mon, Dec 14, 2:05:32 PM` or `Mon, Dec 14, 14:05:32`).
+/// - Different year: `<weekday, month day>, <year>, <time>`
+///   (e.g. `Thu, Nov 20, 2025, 6:45:12 PM`).
 String formatMessageTimestamp(
   BuildContext context,
   DateTime timestamp, {
@@ -14,37 +14,48 @@ String formatMessageTimestamp(
   final DateTime local = timestamp.toLocal();
   final DateTime reference = (now ?? DateTime.now()).toLocal();
   final MaterialLocalizations localizations = MaterialLocalizations.of(context);
-  final String time = localizations.formatTimeOfDay(
-    TimeOfDay.fromDateTime(local),
+  final String date = localizations.formatMediumDate(local);
+  final String time = _formatTimeWithSeconds(
+    local,
+    localizations,
     alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
   );
-  if (_sameDay(local, reference)) return time;
-  final DateTime yesterday = DateTime(
-    reference.year,
-    reference.month,
-    reference.day - 1,
-  );
-  if (_sameDay(local, yesterday)) return 'Yesterday, $time';
-  if (local.year == reference.year) {
-    return '${localizations.formatShortMonthDay(local)}, $time';
-  }
-  return '${localizations.formatShortDate(local)}, $time';
+  if (local.year == reference.year) return '$date, $time';
+  return '$date, ${local.year}, $time';
 }
 
-/// Formats [timestamp] with its full localized date and time for tooltips.
+/// Formats [timestamp] with its full localized date and time (including
+/// seconds) for tooltips.
 String formatFullMessageTimestamp(BuildContext context, DateTime timestamp) {
   final DateTime local = timestamp.toLocal();
   final MaterialLocalizations localizations = MaterialLocalizations.of(context);
   final String date = localizations.formatFullDate(local);
-  final String time = localizations.formatTimeOfDay(
-    TimeOfDay.fromDateTime(local),
+  final String time = _formatTimeWithSeconds(
+    local,
+    localizations,
     alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
   );
   return '$date at $time';
 }
 
-bool _sameDay(DateTime a, DateTime b) =>
-    a.year == b.year && a.month == b.month && a.day == b.day;
+String _formatTimeWithSeconds(
+  DateTime local,
+  MaterialLocalizations localizations, {
+  required bool alwaysUse24HourFormat,
+}) {
+  final String minute = _twoDigits(local.minute);
+  final String second = _twoDigits(local.second);
+  if (alwaysUse24HourFormat) {
+    return '${_twoDigits(local.hour)}:$minute:$second';
+  }
+  final int hour12 = local.hour % 12 == 0 ? 12 : local.hour % 12;
+  final String period = local.hour < 12
+      ? localizations.anteMeridiemAbbreviation
+      : localizations.postMeridiemAbbreviation;
+  return '$hour12:$minute:$second $period';
+}
+
+String _twoDigits(int value) => value < 10 ? '0$value' : '$value';
 
 const List<FontFeature> _tabularFigures = <FontFeature>[
   FontFeature.tabularFigures(),
