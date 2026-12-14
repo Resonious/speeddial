@@ -1160,10 +1160,30 @@ class BuddyEngine {
         <({int seq, SessionEvent event})>[];
     bool flushedProactive = !isProactive;
     final StringBuffer assistantText = StringBuffer();
-    final String turnMessageId = 'msg-$turnId';
-    final String turnThoughtId = 'thought-$turnId';
+    String? syntheticMessageId;
+    String? syntheticThoughtId;
+    String? lastAssistantMessageId;
+    final Set<String> activityIds = <String>{};
     UsageInfo? lastUsage;
     String finalStatus = 'completed';
+
+    String contentId(String? providerId, {required bool thought}) {
+      if (thought) {
+        syntheticMessageId = null;
+      } else {
+        syntheticThoughtId = null;
+      }
+      if (providerId != null && providerId.isNotEmpty) return providerId;
+      if (thought) {
+        return syntheticThoughtId ??= 'thought-$turnId-${_uuid.v4()}';
+      }
+      return syntheticMessageId ??= 'msg-$turnId-${_uuid.v4()}';
+    }
+
+    void breakSyntheticContent() {
+      syntheticMessageId = null;
+      syntheticThoughtId = null;
+    }
 
     void flushProactiveNow() {
       if (flushedProactive) return;
@@ -1268,6 +1288,13 @@ class BuddyEngine {
       ) {
         switch (update) {
           case AcpAgentMessageChunk(:final text, :final messageId):
+            final String resolvedId = contentId(messageId, thought: false);
+            if (lastAssistantMessageId != null &&
+                lastAssistantMessageId != resolvedId &&
+                assistantText.isNotEmpty) {
+              assistantText.write('\n\n');
+            }
+            lastAssistantMessageId = resolvedId;
             assistantText.write(text);
             if (!flushedProactive) {
               final String candidate = assistantText.toString().trimLeft();
@@ -1277,27 +1304,25 @@ class BuddyEngine {
                 recordAndEmit(
                   AgentMessageChunkEvent(
                     text: assistantText.toString(),
-                    messageId: messageId ?? turnMessageId,
+                    messageId: resolvedId,
                   ),
                 );
               }
             } else {
               recordAndEmit(
-                AgentMessageChunkEvent(
-                  text: text,
-                  messageId: messageId ?? turnMessageId,
-                ),
+                AgentMessageChunkEvent(text: text, messageId: resolvedId),
               );
             }
           case AcpAgentThoughtChunk(:final text, :final messageId):
             recordAndEmit(
               AgentThoughtChunkEvent(
                 text: text,
-                messageId: messageId ?? turnThoughtId,
+                messageId: contentId(messageId, thought: true),
               ),
               forceBuffer: !flushedProactive,
             );
           case AcpToolCall(:final toolCall):
+            breakSyntheticContent();
             final ToolCall mapped = toolCallFromAcp(
               toolCall,
               cwd: runtime.store.workspaceDir,
@@ -1309,6 +1334,7 @@ class BuddyEngine {
             );
           case AcpToolCallUpdate():
             final ToolCall? prior = runtime.toolCalls[update.toolCallId];
+            if (prior == null) breakSyntheticContent();
             final ToolCall merged = prior != null
                 ? mergeToolCallUpdate(
                     prior,
@@ -1326,6 +1352,7 @@ class BuddyEngine {
               forceBuffer: !flushedProactive,
             );
           case AcpPlan():
+            breakSyntheticContent();
             recordAndEmit(
               planEventFromAcp(update),
               forceBuffer: !flushedProactive,
@@ -1354,6 +1381,7 @@ class BuddyEngine {
             :final status,
             :final details,
           ):
+            if (activityIds.add(id)) breakSyntheticContent();
             final AgentActivityStatus mappedStatus = switch (status) {
               'completed' => AgentActivityStatus.completed,
               'failed' => AgentActivityStatus.failed,
@@ -1393,7 +1421,7 @@ class BuddyEngine {
         recordAndEmit(
           AgentMessageChunkEvent(
             text: assistantText.toString(),
-            messageId: turnMessageId,
+            messageId: lastAssistantMessageId ?? 'msg-$turnId',
           ),
         );
       }

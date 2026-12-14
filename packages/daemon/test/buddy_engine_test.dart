@@ -51,11 +51,13 @@ class _FakeMcpUpstream implements McpUpstreamConnection {
 class _ScriptedTurn {
   _ScriptedTurn({
     required this.reply,
+    this.updates,
     this.usage,
     this.onPrompt,
   });
 
   final String reply;
+  final List<AcpSessionUpdate>? updates;
   final AcpUsageUpdate? usage;
   final void Function(String promptText)? onPrompt;
 }
@@ -149,7 +151,11 @@ class _FakeBuddyAgentClient implements AgentClient {
         : _ScriptedTurn(reply: 'ok');
     turn.onPrompt?.call(text);
     final StreamController<AcpSessionUpdate> stream = _streams[sessionId]!;
-    if (turn.reply.isNotEmpty) {
+    if (turn.updates != null) {
+      for (final AcpSessionUpdate update in turn.updates!) {
+        stream.add(update);
+      }
+    } else if (turn.reply.isNotEmpty) {
       // Emit in two chunks to exercise streaming & NO_REPLY prefix buffering.
       final int split = turn.reply.length ~/ 2;
       if (split > 0) {
@@ -1382,6 +1388,111 @@ void main() {
         await server.close();
         await buddyEngine.dispose();
         await sessionEngine.dispose();
+        store.dispose();
+      }
+    });
+
+    test('splits synthetic messageIds across interleaved tool calls', () async {
+      final Directory tmp = Directory.systemTemp.createTempSync(
+        'speeddial-buddy-split-',
+      );
+      addTearDown(() => tmp.deleteSync(recursive: true));
+
+      final DaemonStore store = DaemonStore('${tmp.path}/speeddial.db');
+      final ProviderRegistry providers = ProviderRegistry(
+        modelsProbe: (_) async => const <String>[],
+        catalogProbe: (_) async => const <String>[],
+      );
+      final List<_ScriptedTurn> turns = <_ScriptedTurn>[
+        _ScriptedTurn(
+          reply: '',
+          updates: <AcpSessionUpdate>[
+            const AcpAgentMessageChunk(text: 'Checking Fastmail.'),
+            const AcpToolCall(
+              toolCall: AcpToolCallData(
+                id: 'tc-1',
+                title: 'Check mailbox',
+                kind: 'other',
+                status: 'in_progress',
+                content: <AcpToolCallContent>[],
+                locations: <AcpToolCallLocation>[],
+                rawInput: <String, Object?>{},
+                rawOutput: <String, Object?>{},
+              ),
+            ),
+            const AcpToolCallUpdate(
+              toolCallId: 'tc-1',
+              fields: <String, Object?>{'status': 'completed'},
+            ),
+            const AcpAgentMessageChunk(text: 'Found '),
+            const AcpAgentMessageChunk(text: 'Inbox.'),
+            const AcpToolCall(
+              toolCall: AcpToolCallData(
+                id: 'tc-2',
+                title: 'Verify folders',
+                kind: 'other',
+                status: 'completed',
+                content: <AcpToolCallContent>[],
+                locations: <AcpToolCallLocation>[],
+                rawInput: <String, Object?>{},
+                rawOutput: <String, Object?>{},
+              ),
+            ),
+            const AcpAgentMessageChunk(text: 'All set!'),
+          ],
+        ),
+      ];
+      final BuddyEngine buddyEngine = BuddyEngine(
+        store: store,
+        providers: providers,
+        watcherPollInterval: const Duration(hours: 1),
+        agentSpawner: ({
+          required ProviderSpec spec,
+          required String cwd,
+          required Map<String, String>? environment,
+          required String? systemPromptAppend,
+          required AgentPermissionHandler requestPermission,
+          required AgentQuestionHandler requestQuestions,
+          required AcpReadTextFileHandler readTextFile,
+          required AcpWriteTextFileHandler writeTextFile,
+        }) => _FakeBuddyAgentClient(
+          scriptedTurns: turns,
+          recordedPrompts: <String>[],
+        ),
+      );
+      await buddyEngine.restore();
+
+      try {
+        final Buddy buddy = await buddyEngine.createBuddy(
+          name: 'Accountant',
+          providerId: 'freehand',
+        );
+        await buddyEngine.sendMessage(buddy.id, text: 'Check fastmail');
+        await _waitUntil(() => !buddyEngine.isBusy);
+
+        final BuddyHistoryPage history = buddyEngine.history(buddy.id);
+        final List<AgentMessageChunkEvent> msgEvents = history.events
+            .whereType<AgentMessageChunkEvent>()
+            .toList();
+        expect(msgEvents, hasLength(4));
+        // Consecutive chunks before a tool call share one synthetic messageId.
+        expect(msgEvents[1].messageId, equals(msgEvents[2].messageId));
+        // Messages separated by tool calls receive distinct synthetic messageIds.
+        expect(msgEvents[0].messageId, isNot(equals(msgEvents[1].messageId)));
+        expect(msgEvents[2].messageId, isNot(equals(msgEvents[3].messageId)));
+
+        // Stored message in buddy.db separates segments with blank lines.
+        final BuddyStore buddyDb = BuddyStore(buddy.dbPath);
+        try {
+          expect(
+            buddyDb.latestBuddyMessage()?.content,
+            equals('Checking Fastmail.\n\nFound Inbox.\n\nAll set!'),
+          );
+        } finally {
+          buddyDb.dispose();
+        }
+      } finally {
+        await buddyEngine.dispose();
         store.dispose();
       }
     });
