@@ -8,11 +8,13 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
 import '../../state/file_transfer_store.dart';
+import '../../state/replies_store.dart';
 import '../../theme.dart';
 import '../chat/composer.dart';
 import '../chat/file_action_dialog.dart';
 import '../chat/file_transfer_banner.dart';
 import '../chat/oven.dart';
+import '../chat/replies.dart';
 import '../chat/timeline.dart';
 import '../toast.dart';
 import 'buddy_config_page.dart';
@@ -48,7 +50,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
   final FocusNode _composerFocus = FocusNode();
   final List<OutgoingAttachment> _attachments = <OutgoingAttachment>[];
   final ValueNotifier<double> _uploadProgress = ValueNotifier<double>(0);
+  final Set<int> _settledReplies = <int>{};
   late final PasteImageAction _pasteImageAction;
+  int? _openReply;
   int _followLatestRequest = 0;
   int _pastedImageCount = 0;
   bool _sending = false;
@@ -77,6 +81,8 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
         oldWidget.buddyId != widget.buddyId) {
       _attachments.clear();
       _pastedImageCount = 0;
+      _openReply = null;
+      _settledReplies.clear();
       _ensureLoaded();
     }
   }
@@ -86,6 +92,13 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
     if (_loadedKey == key) return;
     _loadedKey = key;
     final AppData data = AppScope.of(context);
+    _settledReplies
+      ..clear()
+      ..addAll(
+        data.replies
+            .repliesFor(widget.daemonId, _buddySessionKey)
+            .map((ReplyDraft r) => r.id),
+      );
     final String daemonId = widget.daemonId;
     final String buddyId = widget.buddyId;
     Future<void>.microtask(() {
@@ -229,11 +242,16 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
       ...localAttachments,
       ...sharedAttachments,
     ];
-    if ((text.isEmpty && allAttachments.isEmpty) || _sending) return;
+    final List<ReplyDraft> replies = List<ReplyDraft>.of(
+      data.replies.repliesFor(widget.daemonId, _buddySessionKey),
+    );
+    final String message = formatMessageWithReplies(replies, text);
+    if ((message.isEmpty && allAttachments.isEmpty) || _sending) return;
     _uploadProgress.value = 0;
     setState(() {
       _sending = true;
       _uploading = allAttachments.isNotEmpty;
+      _openReply = null;
       _composerController.clear();
       _attachments.clear();
     });
@@ -241,7 +259,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
       await data.buddies.sendMessage(
         widget.daemonId,
         widget.buddyId,
-        text,
+        message,
         attachments: allAttachments,
         onUploadProgress: allAttachments.isNotEmpty
             ? (double value) {
@@ -255,6 +273,11 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
           _buddySessionKey,
           sharedAttachments,
         );
+      }
+      if (replies.isNotEmpty) {
+        data.replies.remove(widget.daemonId, _buddySessionKey, <int>[
+          for (final ReplyDraft reply in replies) reply.id,
+        ]);
       }
       if (!mounted) return;
       setState(() => _followLatestRequest++);
@@ -335,6 +358,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
         data.buddies,
         data.connections,
         data.shares,
+        data.replies,
       ]),
       builder: (BuildContext context, Widget? _) {
         final Buddy? buddy = data.buddies.buddyById(
@@ -346,6 +370,10 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
         }
         final List<OutgoingAttachment> sharedAttachments = data.shares
             .stagedFor(widget.daemonId, _buddySessionKey);
+        final List<ReplyDraft> replies = data.replies.repliesFor(
+          widget.daemonId,
+          _buddySessionKey,
+        );
         final ConnectionStatus conn = data.connections.statusOf(widget.daemonId);
         final bool dormant = conn.outOfReach;
         final List<SessionEvent> events = data.buddies.eventsFor(
@@ -583,6 +611,15 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                       ),
                       unreachable: dormant ? 'Daemon unreachable' : null,
                       openLocalFile: _openLocalFile,
+                      onReply: (String quote, String reply) => data.replies.add(
+                        widget.daemonId,
+                        _buddySessionKey,
+                        quote,
+                        reply,
+                      ),
+                      stagedQuotes: <String>[
+                        for (final ReplyDraft reply in replies) reply.quote,
+                      ],
                       attachmentLoader: (String attachmentId) => data
                           .clientFor(widget.daemonId)
                           .readAttachment(_buddySessionKey, attachmentId),
@@ -621,9 +658,36 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
                           if (_attachments.isNotEmpty ||
-                              sharedAttachments.isNotEmpty)
+                              sharedAttachments.isNotEmpty ||
+                              replies.isNotEmpty)
                             AttachmentChips(
                               key: const Key('buddy-attachment-chips'),
+                              replies: <Widget>[
+                                for (final ReplyDraft reply in replies)
+                                  ReplyChip(
+                                    key: ValueKey<String>(
+                                      'reply-chip-${reply.id}',
+                                    ),
+                                    reply: reply,
+                                    open: reply.id == _openReply,
+                                    fresh: !_settledReplies.contains(reply.id),
+                                    onTap: () => setState(
+                                      () => _openReply = _openReply == reply.id
+                                          ? null
+                                          : reply.id,
+                                    ),
+                                    onRemove: () {
+                                      if (_openReply == reply.id) {
+                                        setState(() => _openReply = null);
+                                      }
+                                      data.replies.remove(
+                                        widget.daemonId,
+                                        _buddySessionKey,
+                                        <int>[reply.id],
+                                      );
+                                    },
+                                  ),
+                              ],
                               attachments: <OutgoingAttachment>[
                                 ..._attachments,
                                 ...sharedAttachments,
@@ -642,6 +706,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                                 }
                               },
                             ),
+                          _openReplyEditor(data, replies),
                           Actions(
                             actions: <Type, Action<Intent>>{
                               PasteTextIntent: _pasteImageAction,
@@ -709,7 +774,8 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                                             final bool hasContent =
                                                 value.text.trim().isNotEmpty ||
                                                 _attachments.isNotEmpty ||
-                                                sharedAttachments.isNotEmpty;
+                                                sharedAttachments.isNotEmpty ||
+                                                replies.isNotEmpty;
                                             final bool canSend =
                                                 !dormant &&
                                                 !_sending &&
@@ -756,6 +822,34 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
           ],
         );
       },
+    );
+  }
+
+  Widget _openReplyEditor(AppData data, List<ReplyDraft> replies) {
+    ReplyDraft? open;
+    for (final ReplyDraft reply in replies) {
+      if (reply.id == _openReply) open = reply;
+    }
+    final ReplyDraft? reply = open;
+    final Widget editor = reply == null
+        ? const SizedBox(width: double.infinity)
+        : ReplyEditor(
+            key: ValueKey<int>(reply.id),
+            reply: reply,
+            onChanged: (String text) => data.replies.edit(
+              widget.daemonId,
+              _buddySessionKey,
+              reply.id,
+              text,
+            ),
+            onClose: () => setState(() => _openReply = null),
+          );
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) return editor;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: editor,
     );
   }
 

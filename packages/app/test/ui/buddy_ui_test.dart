@@ -9,6 +9,8 @@ import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
+import 'package:speeddial_app/src/ui/chat/replies.dart';
+import 'package:speeddial_app/src/ui/chat/timeline.dart';
 import 'package:speeddial_app/src/ui/flame.dart';
 import 'package:speeddial_app/src/ui/shell.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
@@ -495,6 +497,79 @@ void main() {
     expect(
       data.shares.stagedFor('test', 'buddy:${buddy.id}'),
       isEmpty,
+    );
+  });
+
+  testWidgets('stages, edits, and sends context-menu replies in BuddyChatPane', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 700);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final AppData data = await _createTestAppData();
+    addTearDown(data.dispose);
+    final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+    await tester.pumpWidget(
+      AppScope(
+        data: data,
+        child: MaterialApp(
+          theme: buildSpeedDialTheme(),
+          home: Scaffold(
+            body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Seed a message so Timeline is mounted and exposes onReply.
+    await tester.enterText(
+      find.byKey(const Key('buddy-composer-input')),
+      'Status?',
+    );
+    await tester.tap(find.byKey(const Key('buddy-send-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+
+    final Timeline timeline = tester.widget<Timeline>(find.byType(Timeline));
+    expect(timeline.onReply, isNotNull);
+
+    // Stage a reply through Timeline's context-menu onReply callback.
+    timeline.onReply!('SQLite memory', 'Can you inspect memos?');
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ReplyChip), findsOneWidget);
+    expect(
+      tester.widget<Timeline>(find.byType(Timeline)).stagedQuotes,
+      equals(const <String>['SQLite memory']),
+    );
+
+    // Open the inline reply editor and refine the reply text.
+    await tester.tap(find.byType(ReplyChip));
+    await tester.pumpAndSettle();
+    expect(find.byType(ReplyEditor), findsOneWidget);
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(ReplyEditor),
+        matching: find.byType(TextField),
+      ),
+      'Double check memos please',
+    );
+    await tester.pumpAndSettle();
+
+    // Send with empty main composer text (reply-only message).
+    await tester.tap(find.byKey(const Key('buddy-send-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ReplyChip), findsNothing);
+    expect(data.replies.repliesFor('test', 'buddy:${buddy.id}'), isEmpty);
+    expect(find.byType(SentReplies), findsOneWidget);
+    expect(
+      find.textContaining('Double check memos please'),
+      findsWidgets,
     );
   });
 }
