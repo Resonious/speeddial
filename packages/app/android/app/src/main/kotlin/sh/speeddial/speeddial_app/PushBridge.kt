@@ -57,7 +57,8 @@ class PushBridge(private val activity: Activity) {
         val link = intent.getStringExtra(EXTRA_NOTIFICATION_LINK)
             ?: intent.dataString?.takeIf {
                 it.startsWith("speeddial://session") ||
-                    it.startsWith("speeddial://buddy")
+                    it.startsWith("speeddial://buddy") ||
+                    it.startsWith("speeddial://relay")
             }
             ?: return
         intent.removeExtra(EXTRA_NOTIFICATION_LINK)

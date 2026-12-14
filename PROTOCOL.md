@@ -1354,3 +1354,50 @@ HTTP(S) frontend URL, retaining its path, existing query parameters, and fragmen
 The shared `SessionLink` and `BuddyLink` helpers build and parse these URLs; they contain no
 daemon credentials or device-local endpoint IDs. Clients resolve the IDs against
 already configured daemons and report missing or ambiguous matches.
+
+## Anonymous Noise Relay
+
+As an opt-in alternative to direct WebSocket connections, a daemon started with `speeddial serve --relay`
+(or `relay: true` in `~/.speeddial/config.json`) may connect outbound to the anonymous relay hosted on
+the Cloudflare Workers site (`wss://speeddial.sh/api/relay/v1` by default, overridable via `--relay-url`
+or `relayUrl`).
+
+### Cryptography (`Noise_NK_25519_ChaChaPoly_SHA256`)
+
+- Each daemon persists a 32-byte X25519 static keypair in daemon SQLite (`--relay-rotate` generates a new
+  keypair, invalidating older pairing codes).
+- Rendezvous room ID: `roomId = base64url(SHA-256("speeddial-relay-room-v1:" || daemonStaticPublicKey))`.
+  The relay server sees only `roomId` and never learns the daemon's static public key.
+- Host ownership proof: `hostSecret = base64url(SHA-256("speeddial-relay-host-v1:" || daemonStaticPrivateKey))`.
+  The daemon presents `X-SpeedDial-Relay-Host: <hostSecret>` on `?role=daemon`; the Durable Object hashes
+  and pins it so neither clients nor third parties can displace the daemon.
+- Every client connects to `<relayUrl>/<roomId>?role=client` and performs a 1-RTT
+  `Noise_NK_25519_ChaChaPoly_SHA256` handshake (prologue `"speeddial-relay-v1"`) directly with the daemon.
+  Because `es = DH(e_client, daemonStaticPublicKey)`, a peer without the daemon's static public key fails
+  AEAD verification on message 1 and is closed immediately (`4403`).
+- Once established, JSON-RPC 2.0 text frames are UTF-8 encoded, split into chunks `<= 65000` bytes
+  prefixed by a 1-byte flag (`0x00` continuation, `0x01` final, `0x02` keepalive), and encrypted with
+  ChaCha20-Poly1305 so every Noise packet stays within the 65,535-byte Noise maximum.
+- Daemon `auth.authenticate` applies identically inside the Noise tunnel whenever a daemon token is
+  configured. Internal MCP bridge methods remain strictly loopback-only and are rejected over the relay.
+
+### Relay Multiplexing Wire Format (Daemon ↔ RelayRoom Durable Object)
+
+Binary WebSocket frames between the daemon and `RelayRoom` carry a 5-byte big-endian header
+`[type: uint8, connId: uint32]`:
+- `0x01` (`CLIENT_OPEN`, DO → daemon): new client stream assigned `connId`.
+- `0x02` (`CLIENT_DATA`, bidirectional): opaque Noise bytes for `connId` (unwrapped raw binary on client sockets).
+- `0x03` (`CLIENT_CLOSE`, bidirectional): client disconnected or rejected by daemon.
+- `0x04` / `0x05` (`PING` / `PONG`, bidirectional): binary keepalive; text `"ping"` / `"pong"` is also
+  answered via Cloudflare WebSocket auto-response without waking hibernated rooms.
+- `0x06` (`DAEMON_READY`, DO → daemon): daemon registration accepted.
+
+Close codes: `4404` daemon offline/disconnected, `4403` rejected/closed by daemon, `4429` room full,
+`4409` daemon socket replaced.
+
+### Pairing Formats
+
+- Copyable Relay ID (default relay): `sd1_<43-char base64url static public key>`.
+- Pairing / QR URI: `speeddial://relay?k=<pubKey>[&r=<customRelayUrl>][&n=<hostname>][&t=<token>]`.
+- Stored app endpoint URI: `speeddial+relay://v1/<pubKey>[?relay=<customRelayUrl>]`.
+- `speeddial relay` re-prints the running daemon's QR code and copyable ID from `~/.speeddial/daemon.json`.

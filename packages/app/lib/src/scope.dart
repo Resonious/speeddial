@@ -85,6 +85,16 @@ class DaemonEndpoint {
   /// excluded from the add/edit/remove UI.
   final bool embedded;
 
+  /// True when this endpoint connects via the anonymous Noise relay instead of
+  /// a direct WebSocket URL.
+  bool get isRelay => RelayAddress.isRelayEndpointUrl(url);
+
+  /// Parsed relay metadata when [isRelay] is true; null for direct WebSockets.
+  RelayAddress? get relayAddress => isRelay ? RelayAddress.tryParse(url) : null;
+
+  /// Human-readable address shown in tiles, dialogs, and cards.
+  String get displayAddress => relayAddress?.displayLabel ?? url;
+
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id,
     'name': name,
@@ -187,13 +197,20 @@ class ConnectionsStore extends ChangeNotifier {
     }
   }
 
-  /// Normalizes a user-entered host or URL into a connectable endpoint:
-  /// prepends `ws://` when no scheme is present and appends `/ws` when the
-  /// value has no path. `localhost:7331` → `ws://localhost:7331/ws`;
-  /// `wss://host` → `wss://host/ws`; `ws://host:7331/ws` is unchanged.
+  /// Normalizes a user-entered host, URL, or anonymous relay ID into a
+  /// connectable endpoint:
+  /// - `sd1_<pubkey>`, `speeddial://relay?...`, or `speeddial+relay://...`
+  ///   → canonical `speeddial+relay://v1/<pubkey>[?relay=...]`
+  /// - `localhost:7331` → `ws://localhost:7331/ws`
+  /// - `wss://host` → `wss://host/ws`
+  /// - `ws://host:7331/ws` is unchanged.
   static String normalizeEndpointUrl(String url) {
     final String trimmed = url.trim();
     if (trimmed.isEmpty) return trimmed;
+    final RelayPairingLink? relay = RelayPairingLink.tryParse(trimmed);
+    if (relay != null) {
+      return relay.address.toEndpointUri().toString();
+    }
     final bool hasScheme = trimmed.contains('://');
     final String withScheme = hasScheme ? trimmed : 'ws://$trimmed';
     final int authorityStart = withScheme.indexOf('://') + 3;

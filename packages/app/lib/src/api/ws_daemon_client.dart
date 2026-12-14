@@ -8,6 +8,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 import 'daemon_client.dart';
 import 'daemon_frame_channel.dart';
 import 'local_history.dart';
+import 'relay_frame_channel.dart';
 import 'saved_history_client.dart';
 import 'ws_frame_channel.dart';
 
@@ -477,14 +478,22 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     required Completer<void> abort,
   }) async {
     final Uri uri = Uri.parse(url);
-    if (uri.scheme != 'ws' && uri.scheme != 'wss') {
+    final DaemonFrameChannel channel;
+    if (uri.scheme == kRelayEndpointScheme) {
+      final RelayAddress relayAddress = RelayAddress.parseEndpointUri(uri);
+      channel = NoiseRelayFrameChannel(
+        address: relayAddress,
+        rawChannelFactory: _channelFactory,
+      );
+    } else if (uri.scheme == 'ws' || uri.scheme == 'wss') {
+      channel = _channelFactory(uri);
+    } else {
       throw ArgumentError.value(
         url,
         'url',
-        'WebSocket URL must use ws:// or wss://',
+        'Daemon URL must use ws://, wss://, or $kRelayEndpointScheme://',
       );
     }
-    final DaemonFrameChannel channel = _channelFactory(uri);
     _channel = channel;
     final Future<void> ready = channel.ready;
     // If the handshake resolves or errors after a timeout or forced retry,
@@ -1251,6 +1260,13 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
 
   Uri _daemonOAuthRedirectUri() {
     final Uri endpoint = Uri.parse(url);
+    if (endpoint.scheme == kRelayEndpointScheme) {
+      throw DaemonError(
+        kErrProviderUnavailable,
+        'MCP daemon-callback OAuth is not available over an anonymous relay; '
+        'use OAuth 2.1 (localhost) instead',
+      );
+    }
     final bool secure = endpoint.scheme == 'wss';
     if (!secure && !_isLoopbackOAuthHost(endpoint.host)) {
       throw DaemonError(

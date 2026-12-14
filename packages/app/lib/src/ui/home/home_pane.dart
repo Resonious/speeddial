@@ -270,7 +270,7 @@ class _HomePaneState extends State<HomePane> {
                       HomeDaemonCard(
                         key: ValueKey<String>('home-connecting-${endpoint.id}'),
                         name: endpoint.name,
-                        url: endpoint.url,
+                        url: endpoint.displayAddress,
                         status: data.connections.statusOf(endpoint.id),
                         onRetry: () => data.reconnect(endpoint.id),
                       ),
@@ -278,7 +278,7 @@ class _HomePaneState extends State<HomePane> {
                       HomeDaemonCard(
                         key: ValueKey<String>('home-load-error-${endpoint.id}'),
                         name: endpoint.name,
-                        url: endpoint.url,
+                        url: endpoint.displayAddress,
                         status: ConnectionStatus.connected,
                         loadFailed: true,
                         onRetry: () => _retry(endpoint.id),

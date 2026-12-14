@@ -12,6 +12,7 @@ import 'src/state/session_link_store.dart';
 import 'src/scope.dart';
 import 'src/theme.dart';
 import 'src/ui/hover_reset.dart';
+import 'src/ui/left/left_rail.dart';
 import 'src/ui/native_title_bar.dart';
 import 'src/ui/session_link_navigation.dart';
 import 'src/ui/shell.dart';
@@ -198,6 +199,9 @@ class _SpeedDialAppState extends State<SpeedDialApp>
     final BuddyLink? buddyLink = initialUri == null
         ? null
         : BuddyLink.fromUri(initialUri);
+    final RelayPairingLink? relayLink = initialUri == null
+        ? null
+        : RelayPairingLink.fromUri(initialUri);
     if (link != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_openSessionLink(link));
@@ -205,6 +209,10 @@ class _SpeedDialAppState extends State<SpeedDialApp>
     } else if (buddyLink != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_openBuddyLink(buddyLink));
+      });
+    } else if (relayLink != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_openRelayPairingLink(relayLink));
       });
     }
   }
@@ -239,7 +247,22 @@ class _SpeedDialAppState extends State<SpeedDialApp>
       unawaited(_openBuddyLink(buddyLink));
       return true;
     }
+    final RelayPairingLink? relayLink = RelayPairingLink.fromUri(uri);
+    if (relayLink != null) {
+      unawaited(_openRelayPairingLink(relayLink));
+      return true;
+    }
     return false;
+  }
+
+  Future<void> _openRelayPairingLink(RelayPairingLink link) async {
+    final BuildContext? dialogContext = _navigator.currentContext;
+    if (dialogContext == null || !dialogContext.mounted) return;
+    await showDaemonDialog(
+      dialogContext,
+      connections: widget.data.connections,
+      initialRelay: link,
+    );
   }
 
   Future<void> _openBuddyLink(BuddyLink link) async {

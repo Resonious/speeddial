@@ -1040,3 +1040,33 @@ in-flight calls in the old directory. The Git pane reloads and closes its old di
 The desktop built-in daemon settings include a persisted enabled flag (default true).
 Disabling stops the daemon and removes its ephemeral endpoint; the controller and
 settings entry remain available to re-enable it. Startup skips disabled daemons.
+
+### Anonymous Noise relay
+
+Opt-in encrypted tunneling (`speeddial serve --relay`, optional `--relay-url` and `--relay-rotate`,
+or `relay`/`relayUrl` in `~/.speeddial/config.json`) lets apps connect to a daemon without direct
+WebSocket reachability, port forwarding, or accounts.
+
+- **`packages/protocol`**: `noise_nk.dart` implements `Noise_NK_25519_ChaChaPoly_SHA256` (built on
+  `package:cryptography`'s pure-Dart X25519, ChaCha20-Poly1305, SHA-256, and HMAC, compatible with
+  Dart VM and Flutter Web) plus chunked frame transport within Noise's 65,535-byte packet cap.
+  `relay.dart` handles `sd1_<pubkey>` copyable IDs, `speeddial://relay?...` QR pairing URIs,
+  `speeddial+relay://v1/<pubkey>` endpoint URIs, `roomId`/`hostSecret` derivation, and the 5-byte
+  binary multiplexing codec.
+- **`site/` (Cloudflare Worker)**: `RelayRoom` (`src/worker.js` + `src/relay_room_core.js`, SQLite
+  Durable Object bound as `RELAY_ROOM`) serves `/api/relay/health` and `/api/relay/v1/<roomId>`
+  using WebSocket Hibernation and `"ping"`/`"pong"` auto-response. It pins `SHA-256(hostSecret)` in
+  DO SQLite (cleaned up via a 30-day idle alarm), multiplexes up to 64 client sockets onto the
+  daemon socket, and never sees static public keys or plaintext traffic.
+- **`packages/daemon`**: `DaemonStore.getOrCreateRelayKeyPair` persists the X25519 static keypair
+  in `daemon_settings`. `RelayConnector` maintains the reconnecting outbound WebSocket, terminates
+  Noise_NK per client, and attaches decrypted JSON-RPC channels via `SpeedDialServer.attachClientChannel`
+  (blocking loopback-only `internal.mcp*` methods). `qr_terminal.dart` (via `package:qr`) prints a
+  compact Unicode half-block QR code and copyable ID on `serve --relay` and `speeddial relay`; the
+  auto-update supervisor strips `--relay-rotate` on subsequent worker restarts.
+- **`packages/app`**: `NoiseRelayFrameChannel` implements `DaemonFrameChannel` for
+  `speeddial+relay://` endpoints inside `WsDaemonClient`, so reconnect backoff, liveness probes,
+  auth, notifications, and offline history work identically to direct WebSockets. The Add/Edit
+  Daemon dialog supports Direct and Relay modes, clipboard paste, auto-detection of `sd1_...` and
+  `speeddial://relay?...` inputs, and confirmation prefill when launched from a scanned QR
+  `speeddial://relay` deep link on Android/iOS.

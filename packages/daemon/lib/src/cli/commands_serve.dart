@@ -17,11 +17,14 @@ import 'package:speeddial_daemon/src/git/pr_service.dart';
 import 'package:speeddial_daemon/src/notifications/ntfy_notifier.dart';
 import 'package:speeddial_daemon/src/notifications/push_notifier.dart';
 import 'package:speeddial_daemon/src/providers/provider_registry.dart';
+import 'package:speeddial_daemon/src/server/relay_connector.dart';
 import 'package:speeddial_daemon/src/server/ws_server.dart';
 import 'package:speeddial_daemon/src/store/daemon_store.dart';
+import 'package:speeddial_protocol/speeddial_protocol.dart';
 
-import 'cli_runner.dart';
 import 'auto_update.dart';
+import 'cli_runner.dart';
+import 'qr_terminal.dart';
 
 /// `speeddial serve` — runs the daemon until SIGINT/SIGTERM.
 class ServeCommand extends Command<int> {
@@ -85,6 +88,28 @@ class ServeCommand extends Command<int> {
         help:
             'Override the mobile push notification relay URL '
             '(default: config.json pushRelayUrl, or https://speeddial.sh/api/push/send).',
+      )
+      ..addFlag(
+        'relay',
+        defaultsTo: false,
+        negatable: false,
+        help:
+            'Opt into the anonymous Noise-encrypted relay (shows a QR code '
+            'and copyable relay ID to connect the app without direct WS).',
+      )
+      ..addOption(
+        'relay-url',
+        help:
+            'Override the anonymous relay WebSocket URL '
+            '(default: config.json relayUrl, or $kDefaultRelayUrl).',
+      )
+      ..addFlag(
+        'relay-rotate',
+        defaultsTo: false,
+        negatable: false,
+        help:
+            'Generate a new Noise static keypair for the anonymous relay on '
+            'startup (invalidates previous QR codes and relay IDs).',
       );
   }
 
@@ -129,6 +154,16 @@ class ServeCommand extends Command<int> {
         throw UsageException('Invalid --push-relay-url: ${error.message}', usage);
       }
     }
+    final bool relayFlag = argResults!['relay'] as bool;
+    final bool relayRotate = argResults!['relay-rotate'] as bool;
+    final String? relayUrlRaw = argResults!['relay-url'] as String?;
+    if (relayUrlRaw != null) {
+      try {
+        DaemonConfig.parseRelayUrl(relayUrlRaw);
+      } on FormatException catch (error) {
+        throw UsageException('Invalid --relay-url: ${error.message}', usage);
+      }
+    }
     final DaemonConfig config;
     try {
       config = DaemonConfig.load(
@@ -136,10 +171,13 @@ class ServeCommand extends Command<int> {
         autoArchiveKeep: configOverrides['autoArchiveKeep'],
         autoSleepMinutes: configOverrides['autoSleepMinutes'],
         pushRelayUrl: pushRelayUrlRaw,
+        relayEnabled: relayFlag ? true : null,
+        relayUrl: relayUrlRaw,
       );
     } on FormatException catch (error) {
       throw UsageException('Invalid config.json: ${error.message}', usage);
     }
+    final bool useRelay = config.relayEnabled || relayUrlRaw != null;
     final String? ntfyTopic = argResults!['ntfy-topic'] as String?;
     final String? appUrlRaw = argResults!['ntfy-app-url'] as String?;
     if (ntfyTopic != null && !NtfyNotifier.isValidTopic(ntfyTopic)) {
@@ -279,15 +317,47 @@ class ServeCommand extends Command<int> {
       rethrow;
     }
 
+    RelayConnector? relayConnector;
+    RelayAddress? relayAddress;
+    Uri? relayPairingUri;
+    if (useRelay) {
+      final NoiseKeyPair relayKeyPair = store.getOrCreateRelayKeyPair(
+        rotate: relayRotate,
+      );
+      relayConnector = RelayConnector(
+        server: server,
+        keyPair: relayKeyPair,
+        relayUrl: config.resolvedRelayUrl,
+        onLog: stderr.writeln,
+      )..start();
+      relayAddress = relayConnector.address;
+      relayPairingUri = relayAddress.toPairingUri(
+        name: Platform.localHostname,
+        token: authToken,
+      );
+    }
+
     await _writeDiscoveryFile(
       host: host,
       port: server.port,
       token: authToken,
       pid: _currentPid(),
+      relayId: relayAddress?.copyableId,
+      relayUri: relayPairingUri?.toString(),
+      relayUrl: relayAddress?.relayUrl.toString(),
     );
     stdout.writeln(
       'speeddial daemon listening on ws://$host:${server.port}$kWsPath',
     );
+    if (relayAddress != null && relayPairingUri != null) {
+      _printRelayPairingBanner(
+        stdout,
+        address: relayAddress,
+        pairingUri: relayPairingUri,
+        hasToken: authToken != null && authToken.isNotEmpty,
+        ansi: stdout.supportsAnsiEscapes,
+      );
+    }
 
     final done = Completer<void>();
     var stopping = false;
@@ -296,6 +366,7 @@ class ServeCommand extends Command<int> {
       if (stopping) return;
       stopping = true;
       updater.stop();
+      await relayConnector?.close();
       await server.close();
       await buddies.dispose();
       await engine.dispose();
@@ -384,6 +455,92 @@ class TokenCommand extends Command<int> {
   }
 }
 
+/// `speeddial relay` — prints the running daemon's anonymous relay QR code and
+/// copyable ID (read from `~/.speeddial/daemon.json`; does not connect).
+class RelayCommand extends Command<int> {
+  @override
+  final String name = 'relay';
+
+  @override
+  final String description =
+      'Print the anonymous relay QR code and copyable ID of the running daemon.';
+
+  @override
+  bool get takesArguments => false;
+
+  @override
+  Future<int> run() async {
+    final discovery = readDiscoveryFile();
+    if (discovery == null) {
+      stderr.writeln(
+        'speeddial: no discovery file at '
+        '${p.join(speeddialHomeDir(), 'daemon.json')} — is the daemon running?',
+      );
+      return Exit.unreachable;
+    }
+    final Object? relayId = discovery['relayId'];
+    final Object? relayUriRaw = discovery['relayUri'];
+    if (relayId is! String ||
+        relayId.isEmpty ||
+        relayUriRaw is! String ||
+        relayUriRaw.isEmpty) {
+      stderr.writeln(
+        'speeddial: the running daemon does not have the anonymous relay '
+        'enabled (restart with "speeddial serve --relay").',
+      );
+      return Exit.unreachable;
+    }
+    final RelayPairingLink? parsed = RelayPairingLink.tryParse(relayUriRaw);
+    if (parsed == null) {
+      stderr.writeln('speeddial: discovery file has an invalid relay URI.');
+      return Exit.unreachable;
+    }
+    final bool asJson = (globalResults?['json'] as bool?) ?? false;
+    if (asJson) {
+      stdout.writeln(
+        jsonEncode(<String, Object?>{
+          'relayId': relayId,
+          'pairingUri': relayUriRaw,
+          'relayUrl': parsed.address.relayUrl.toString(),
+          'roomId': parsed.address.roomId,
+        }),
+      );
+      return Exit.ok;
+    }
+    _printRelayPairingBanner(
+      stdout,
+      address: parsed.address,
+      pairingUri: Uri.parse(relayUriRaw),
+      hasToken: parsed.token != null && parsed.token!.isNotEmpty,
+      ansi: stdout.supportsAnsiEscapes,
+    );
+    return Exit.ok;
+  }
+}
+
+void _printRelayPairingBanner(
+  StringSink sink, {
+  required RelayAddress address,
+  required Uri pairingUri,
+  required bool hasToken,
+  required bool ansi,
+}) {
+  sink.writeln(
+    'Anonymous relay (Noise_NK): ${address.relayUrl}',
+  );
+  sink.writeln();
+  sink.writeln(renderTerminalQrCode(pairingUri.toString(), ansi: ansi));
+  sink.writeln();
+  sink.writeln('Relay ID:    ${address.copyableId}');
+  sink.writeln('Pairing URI: $pairingUri');
+  if (hasToken) {
+    sink.writeln(
+      'Note: this daemon requires an auth token (embedded in the QR code and '
+      'pairing URI).',
+    );
+  }
+}
+
 bool _isLoopbackHost(String host) =>
     host == '127.0.0.1' || host == '::1' || host == 'localhost';
 
@@ -417,6 +574,9 @@ Future<void> _writeDiscoveryFile({
   required int port,
   required String? token,
   required int? pid,
+  String? relayId,
+  String? relayUri,
+  String? relayUrl,
 }) async {
   final dir = Directory(speeddialHomeDir());
   dir.createSync(recursive: true);
@@ -425,6 +585,9 @@ Future<void> _writeDiscoveryFile({
     'host': host,
     'token': ?token,
     'pid': ?pid,
+    'relayId': ?relayId,
+    'relayUri': ?relayUri,
+    'relayUrl': ?relayUrl,
   };
   final target = p.join(dir.path, 'daemon.json');
   final tmp = File(p.join(dir.path, 'daemon.json.tmp'));

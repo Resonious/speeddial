@@ -6,6 +6,10 @@ version: 0.1.0
 environment:
   sdk: ^3.13.0
 
+dependencies:
+  # Pure-Dart X25519, ChaCha20-Poly1305, SHA-256, and HMAC for Noise_NK relay.
+  cryptography: ^2.9.0
+
 dev_dependencies:
   lints: ^6.0.0
   test: ^1.26.0

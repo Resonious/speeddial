@@ -12,6 +12,8 @@ class DaemonConfig {
     this.autoArchiveKeep = 5,
     this.autoSleepMinutes = kDefaultAutoSleepMinutes,
     this.pushRelayUrl,
+    this.relayEnabled = false,
+    this.relayUrl,
   });
 
   /// Inactivity timeout in whole hours; zero disables automatic archival.
@@ -28,12 +30,22 @@ class DaemonConfig {
   /// Optional override for the centralized mobile push relay URL.
   final Uri? pushRelayUrl;
 
+  /// Whether to opt into the anonymous Noise relay by default.
+  final bool relayEnabled;
+
+  /// Optional override for the anonymous Noise relay WebSocket URL.
+  final Uri? relayUrl;
+
   Uri get resolvedPushRelayUrl =>
       pushRelayUrl ?? Uri.parse(kDefaultPushRelayUrl);
+
+  Uri get resolvedRelayUrl => relayUrl ?? Uri.parse(kDefaultRelayUrl);
 
   Duration get autoArchiveAfter => Duration(hours: autoArchiveHours);
 
   Duration get autoSleepAfter => Duration(minutes: autoSleepMinutes);
+
+  static Uri parseRelayUrl(String raw) => RelayAddress.parseRelayBaseUrl(raw);
 
   static Uri parsePushRelayUrl(String raw) {
     final Uri? parsed = Uri.tryParse(raw.trim());
@@ -87,11 +99,28 @@ class DaemonConfig {
       }
       pushRelayUrl = parsePushRelayUrl(rawUrl);
     }
+    final Object? relayRaw = json.containsKey('relay') ? json['relay'] : false;
+    if (relayRaw is! bool) {
+      throw const FormatException('relay must be a boolean.');
+    }
+    Uri? relayUrl;
+    if (json.containsKey('relayUrl') && json['relayUrl'] != null) {
+      final Object? rawUrl = json['relayUrl'];
+      if (rawUrl is! String || rawUrl.trim().isEmpty) {
+        throw const FormatException(
+          'relayUrl must be an absolute ws:// or wss:// URL without '
+          'credentials.',
+        );
+      }
+      relayUrl = parseRelayUrl(rawUrl);
+    }
     return DaemonConfig(
       autoArchiveHours: hours,
       autoArchiveKeep: keep,
       autoSleepMinutes: sleepMinutes,
       pushRelayUrl: pushRelayUrl,
+      relayEnabled: relayRaw,
+      relayUrl: relayUrl,
     );
   }
 
@@ -103,6 +132,8 @@ class DaemonConfig {
     int? autoArchiveKeep,
     int? autoSleepMinutes,
     String? pushRelayUrl,
+    bool? relayEnabled,
+    String? relayUrl,
   }) {
     final File file = File(path ?? ProviderRegistry.configFilePath());
     Map<String, Object?> json = const <String, Object?>{};
@@ -119,6 +150,8 @@ class DaemonConfig {
       'autoArchiveKeep': ?autoArchiveKeep,
       'autoSleepMinutes': ?autoSleepMinutes,
       'pushRelayUrl': ?pushRelayUrl,
+      'relay': ?relayEnabled,
+      'relayUrl': ?relayUrl,
     });
   }
 }

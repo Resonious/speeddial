@@ -159,16 +159,18 @@ const List<String> _kInternalMcpMethods = <String>[
 
 typedef _McpCredential = ({String secret, String projectId, String cwd});
 
-/// One connected client: its peer, socket, and authentication state.
+/// One connected client: its peer, close callback, and authentication state.
 class _Client {
   _Client({
     required this.peer,
-    required this.socket,
+    required this.closeTransport,
     required this.authenticated,
+    required this.allowInternalMcp,
   });
 
   final RpcPeer peer;
-  final WebSocket socket;
+  final Future<void> Function() closeTransport;
+  final bool allowInternalMcp;
   bool authenticated;
   String? mcpSessionId;
   LiveMcpProxy? mcpProxy;
@@ -315,11 +317,7 @@ class SpeedDialServer {
     for (final client in _clients.toList()) {
       await client.mcpProxy?.close();
       client.peer.close();
-      unawaited(
-        client.socket
-            .close(WebSocketStatus.normalClosure, 'daemon closing')
-            .catchError((Object _) {}),
-      );
+      unawaited(client.closeTransport().catchError((Object _) {}));
     }
     _clients.clear();
     _oauth?.close();
@@ -563,12 +561,64 @@ class SpeedDialServer {
   }
 
   Future<void> _handleSocket(WebSocket socket) async {
-    final incoming = StreamController<Object?>(sync: true);
+    final StreamController<String> frames = StreamController<String>(
+      sync: true,
+    );
+    attachClientChannel(
+      incoming: frames.stream,
+      send: (String frame) {
+        try {
+          // Text frame per PROTOCOL.md: one JSON-RPC message per string frame.
+          socket.add(frame);
+        } on Object {
+          // Socket is closing; the done handler reaps this client.
+        }
+      },
+      close: () => socket.close(WebSocketStatus.normalClosure, 'daemon closing'),
+      allowInternalMcp: true,
+    );
+    socket.listen(
+      (data) {
+        if (data is! String) return; // Binary frames carry no JSON-RPC.
+        if (!frames.isClosed) frames.add(data);
+      },
+      onDone: () {
+        if (!frames.isClosed) frames.close();
+      },
+      onError: (Object _) {
+        if (!frames.isClosed) frames.close();
+      },
+    );
+  }
+
+  /// Attaches an external bidirectional JSON-RPC text-frame channel (for
+  /// example, a Noise-encrypted stream arriving through the anonymous relay).
+  ///
+  /// The client starts unauthenticated whenever [authToken] is configured, and
+  /// is automatically cleaned up when [incoming] closes or errors.
+  void attachClientChannel({
+    required Stream<String> incoming,
+    required void Function(String frame) send,
+    required Future<void> Function() close,
+    bool allowInternalMcp = false,
+  }) {
+    if (_closed) {
+      unawaited(close().catchError((Object _) {}));
+      return;
+    }
+    final incomingDecoded = StreamController<Object?>(sync: true);
     final client = _Client(
-      socket: socket,
+      closeTransport: close,
+      allowInternalMcp: allowInternalMcp,
       peer: RpcPeer(
-        incoming: incoming.stream,
-        send: (message) => _sendJson(socket, message),
+        incoming: incomingDecoded.stream,
+        send: (Object? message) {
+          try {
+            send(jsonEncode(message));
+          } on Object {
+            // Transport is closing; onDone will reap this client.
+          }
+        },
       ),
       authenticated: _authToken == null,
     );
@@ -579,25 +629,26 @@ class SpeedDialServer {
         (params) => _dispatch(client, method, params),
       );
     }
-    for (final method in _kInternalMcpMethods) {
-      client.peer.registerHandler(
-        method,
-        (params) => _dispatch(client, method, params),
-      );
+    if (allowInternalMcp) {
+      for (final method in _kInternalMcpMethods) {
+        client.peer.registerHandler(
+          method,
+          (params) => _dispatch(client, method, params),
+        );
+      }
     }
-    socket.listen(
-      (data) {
-        if (data is! String) return; // Binary frames carry no JSON-RPC.
+    incoming.listen(
+      (String data) {
         Object? decoded;
         try {
           decoded = jsonDecode(data);
         } on FormatException {
           return; // Malformed frame: ignore.
         }
-        incoming.add(decoded);
+        incomingDecoded.add(decoded);
       },
-      onDone: () => _dropClient(client, incoming),
-      onError: (Object _) => _dropClient(client, incoming),
+      onDone: () => _dropClient(client, incomingDecoded),
+      onError: (Object _) => _dropClient(client, incomingDecoded),
     );
   }
 
@@ -623,15 +674,6 @@ class SpeedDialServer {
     if (!incoming.isClosed) incoming.close();
   }
 
-  void _sendJson(WebSocket socket, Object? message) {
-    try {
-      // Text frame per PROTOCOL.md: one JSON-RPC message per string frame.
-      socket.add(jsonEncode(message));
-    } on Object {
-      // Socket is closing; the done handler reaps this client.
-    }
-  }
-
   void _broadcast(String method, Map<String, Object?> params) {
     for (final client in _clients) {
       if (!client.authenticated) continue;
@@ -649,6 +691,9 @@ class SpeedDialServer {
     Map<String, Object?> params,
   ) {
     if (method == 'internal.mcpAuthenticate') {
+      if (!client.allowInternalMcp) {
+        throw DaemonError(kErrUnauthenticated, 'MCP bridge is loopback-only');
+      }
       return _mcpAuthenticate(client, params);
     }
     if (client.mcpSessionId != null) {

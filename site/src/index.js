@@ -1,4 +1,7 @@
 import { parseServiceAccount, sendFcmDataMessage } from './fcm.js';
+import { handleRelayRequest } from './relay_room_core.js';
+
+export { handleRelayRequest } from './relay_room_core.js';
 
 const MAX_REQUEST_BYTES = 16 * 1024;
 const MAX_TITLE_CHARS = 256;
@@ -255,6 +258,9 @@ export default {
   async fetch(request, env) {
     try {
       const url = new URL(request.url);
+      if (url.pathname.startsWith('/api/relay/')) {
+        return await handleRelayRequest(request, env);
+      }
       if (url.pathname.startsWith('/api/')) {
         return await handlePushRequest(request, env);
       }

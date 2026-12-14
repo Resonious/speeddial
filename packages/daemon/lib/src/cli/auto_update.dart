@@ -139,13 +139,18 @@ Future<int> superviseDaemon(List<String> args, String root) async {
       !explicitToken) {
     stdout.writeln('Auth token: ${environment['SPEEDIAL_TOKEN']}');
   }
+  var workerArgs = List<String>.of(args);
   while (true) {
     final process = await Process.start(
       executable,
-      ['run', p.join(root, 'packages/daemon/bin/speeddial.dart'), ...args],
+      ['run', p.join(root, 'packages/daemon/bin/speeddial.dart'), ...workerArgs],
       environment: environment,
       mode: ProcessStartMode.inheritStdio,
     );
+    // Do not rotate the relay identity again on subsequent auto-update restarts.
+    workerArgs = workerArgs
+        .where((arg) => arg != '--relay-rotate')
+        .toList(growable: false);
     var stopping = false;
     final subscriptions = [
       for (final signal in [ProcessSignal.sigint, ProcessSignal.sigterm])

@@ -110,9 +110,11 @@ object DaemonRpcClient {
         method: String,
         params: JSONObject,
     ): RpcResult {
-        val endpoints = loadEndpoints(context)
+        val endpoints = loadEndpoints(context).filter {
+            it.url.startsWith("ws://") || it.url.startsWith("wss://")
+        }
         if (endpoints.isEmpty()) {
-            return RpcResult.Failure("No saved daemons on this device")
+            return RpcResult.Failure("No direct daemons available for background reply")
         }
 
         val succeeded = AtomicBoolean(false)

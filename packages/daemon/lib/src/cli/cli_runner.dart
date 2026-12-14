@@ -70,6 +70,7 @@ CommandRunner<int> _runner() {
   )
     ..addCommand(ServeCommand())
     ..addCommand(TokenCommand())
+    ..addCommand(RelayCommand())
     ..addCommand(ProjectsCommand())
     ..addCommand(SessionsCommand())
     ..addCommand(GitCommand());

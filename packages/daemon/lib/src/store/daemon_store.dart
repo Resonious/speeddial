@@ -38,9 +38,9 @@
 ///                      session's to-do list; open notes block auto-archival
 library;
 
-import 'dart:io';
-
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' hide Session;
@@ -737,6 +737,34 @@ class DaemonStore {
 
   static const String _kAutoSleepMinutesKey = 'auto_sleep_minutes';
   static const String _kMobilePushEnabledKey = 'mobile_push_enabled';
+  static const String _kRelayPrivateKeyKey = 'relay_static_private_key';
+
+  /// Returns the daemon's persisted X25519 static keypair for the anonymous
+  /// Noise relay, generating and storing a fresh one if absent or when
+  /// [rotate] is true.
+  NoiseKeyPair getOrCreateRelayKeyPair({bool rotate = false}) {
+    if (!rotate) {
+      final ResultSet rows = _db.select(
+        'SELECT value FROM daemon_settings WHERE key = ?',
+        <Object?>[_kRelayPrivateKeyKey],
+      );
+      if (rows.isNotEmpty) {
+        final Uint8List? raw = decodeRelayKeyBase64(
+          rows.first['value'] as String,
+        );
+        if (raw != null) {
+          return NoiseKeyPair.fromPrivateKey(raw);
+        }
+      }
+    }
+    final NoiseKeyPair fresh = NoiseKeyPair.generate();
+    _db.execute(
+      'INSERT INTO daemon_settings (key, value) VALUES (?, ?) '
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      <Object?>[_kRelayPrivateKeyKey, encodeRelayKeyBase64(fresh.privateKey)],
+    );
+    return fresh;
+  }
 
   /// Stored `autoSleepMinutes` override, or null when the daemon should use
   /// `config.json` / the default.

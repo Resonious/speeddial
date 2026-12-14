@@ -1,8 +1,21 @@
-# SpeedDial landing page & push relay
+# SpeedDial landing page, push relay & anonymous Noise relay
 
-Static site in `public/` plus the centralized FCM push relay Worker in `src/`
-(`wrangler.jsonc`). Static routes are served directly from Cloudflare's asset
+Static site in `public/` plus the Cloudflare Worker in `src/` (`wrangler.jsonc`),
+serving both the centralized FCM push relay (`/api/push/*`) and the anonymous
+end-to-end encrypted Noise relay (`/api/relay/*`, backed by the `RelayRoom`
+SQLite Durable Object). Static routes are served directly from Cloudflare's asset
 cache; only `/api/*` invokes the Worker.
+
+## Anonymous Noise relay
+
+- Health check: `curl https://speeddial.sh/api/relay/health`
+  (expects `{"ok":true,"protocol":"noise-nk-v1","configured":true}`).
+- WebSocket endpoint: `wss://speeddial.sh/api/relay/v1/<roomId>?role=daemon|client`.
+- Requires no secrets or user accounts; `RelayRoom` only forwards opaque
+  `Noise_NK_25519_ChaChaPoly_SHA256` binary frames between a daemon and its paired
+  clients.
+- Start a daemon with `speeddial serve --relay` (prints a terminal QR code and
+  copyable `sd1_…` relay ID; re-print anytime with `speeddial relay`).
 
 ## Push notification setup (FCM)
 
@@ -25,10 +38,10 @@ wrangler deploy            # https://speeddial.sh (account pinned in wrangler.js
 Verify with `curl https://speeddial.sh/api/push/health` (expects
 `{"ok":true,"configured":true}`).
 
-Run relay unit tests locally:
+Run Worker unit tests locally (push + Noise relay):
 
 ```bash
-node --test site/test/push.test.mjs
+node --test site/test/push.test.mjs site/test/relay.test.mjs
 ```
 
 ## Screenshots

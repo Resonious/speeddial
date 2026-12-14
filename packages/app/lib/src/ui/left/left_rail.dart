@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
@@ -359,10 +360,10 @@ class _SessionsTab extends StatelessWidget {
     // Resolve the store graph on the rail's context; the dialog route's own
     // context sits above [AppScope], so AppScope.of must not run in it.
     final ConnectionsStore connections = AppScope.of(context).connections;
-    return showDialog<void>(
-      context: context,
-      builder: (BuildContext context) =>
-          _DaemonDialog(connections: connections, existing: existing),
+    return showDaemonDialog(
+      context,
+      connections: connections,
+      existing: existing,
     );
   }
 
@@ -470,8 +471,8 @@ class _SessionsTab extends StatelessWidget {
           builder: (BuildContext context) => AlertDialog(
             title: const Text('Remove daemon'),
             content: Text(
-              'Remove "${endpoint.name}" (${endpoint.url})? Its sessions and '
-              'projects stay on the daemon.',
+              'Remove "${endpoint.name}" (${endpoint.displayAddress})? Its '
+              'sessions and projects stay on the daemon.',
             ),
             actions: <Widget>[
               TextButton(
@@ -1167,7 +1168,9 @@ class _EndpointTile extends StatelessWidget {
               : textTheme.bodyMedium,
         ),
         subtitle: Text(
-          disabled ? 'Disabled · ${endpoint.url}' : endpoint.url,
+          disabled
+              ? 'Disabled · ${endpoint.displayAddress}'
+              : endpoint.displayAddress,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
@@ -1253,15 +1256,42 @@ class _EndpointTile extends StatelessWidget {
   }
 }
 
+/// Opens the add-or-edit daemon dialog. Also used by deep-link QR pairing
+/// (`speeddial://relay?...`) with [initialRelay] prefilled for confirmation.
+Future<void> showDaemonDialog(
+  BuildContext context, {
+  required ConnectionsStore connections,
+  DaemonEndpoint? existing,
+  RelayPairingLink? initialRelay,
+}) {
+  return showDialog<void>(
+    context: context,
+    builder: (BuildContext context) => _DaemonDialog(
+      connections: connections,
+      existing: existing,
+      initialRelay: initialRelay,
+    ),
+  );
+}
+
+enum _DaemonConnectionMode { direct, relay }
+
 /// Add-or-edit daemon dialog: with [existing] set, the fields are prefilled
 /// and submitting updates the endpoint in place.
 class _DaemonDialog extends StatefulWidget {
-  const _DaemonDialog({required this.connections, this.existing});
+  const _DaemonDialog({
+    required this.connections,
+    this.existing,
+    this.initialRelay,
+  });
 
   final ConnectionsStore connections;
 
   /// The endpoint being edited; null for "add".
   final DaemonEndpoint? existing;
+
+  /// Optional scanned/opened relay pairing link to prefill the dialog.
+  final RelayPairingLink? initialRelay;
 
   @override
   State<_DaemonDialog> createState() => _DaemonDialogState();
@@ -1272,16 +1302,29 @@ class _DaemonDialogState extends State<_DaemonDialog> {
   final TextEditingController _name = TextEditingController();
   final TextEditingController _url = TextEditingController();
   final TextEditingController _token = TextEditingController();
+  _DaemonConnectionMode _mode = _DaemonConnectionMode.direct;
   bool _submitting = false;
 
   @override
   void initState() {
     super.initState();
     final DaemonEndpoint? existing = widget.existing;
+    final RelayPairingLink? initialRelay = widget.initialRelay;
     if (existing != null) {
       _name.text = existing.name;
-      _url.text = existing.url;
+      if (existing.isRelay) {
+        _mode = _DaemonConnectionMode.relay;
+        _url.text = existing.relayAddress?.copyableId ?? existing.url;
+      } else {
+        _mode = _DaemonConnectionMode.direct;
+        _url.text = existing.url;
+      }
       _token.text = existing.token;
+    } else if (initialRelay != null) {
+      _mode = _DaemonConnectionMode.relay;
+      _url.text = initialRelay.address.copyableId;
+      if (initialRelay.name != null) _name.text = initialRelay.name!;
+      if (initialRelay.token != null) _token.text = initialRelay.token!;
     }
   }
 
@@ -1293,24 +1336,61 @@ class _DaemonDialogState extends State<_DaemonDialog> {
     super.dispose();
   }
 
+  void _handleAddressChanged(String value) {
+    final RelayPairingLink? parsed = RelayPairingLink.tryParse(value);
+    if (parsed == null) return;
+    bool changed = false;
+    if (_mode != _DaemonConnectionMode.relay) {
+      _mode = _DaemonConnectionMode.relay;
+      changed = true;
+    }
+    if (_name.text.trim().isEmpty && parsed.name != null) {
+      _name.text = parsed.name!;
+      changed = true;
+    }
+    if (_token.text.trim().isEmpty && parsed.token != null) {
+      _token.text = parsed.token!;
+      changed = true;
+    }
+    if (changed) setState(() {});
+  }
+
+  Future<void> _pasteRelayInput() async {
+    final ClipboardData? clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final String text = clip?.text?.trim() ?? '';
+    if (text.isEmpty || !mounted) return;
+    _url.text = text;
+    _handleAddressChanged(text);
+  }
+
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
-    final String url = _url.text.trim();
-    final String name = _name.text.trim().isEmpty ? url : _name.text.trim();
+    final String rawInput = _url.text.trim();
+    final RelayPairingLink? relay = RelayPairingLink.tryParse(rawInput);
+    final String url = relay != null
+        ? relay.address.toEndpointUri().toString()
+        : rawInput;
+    final String tokenText = _token.text.trim().isNotEmpty
+        ? _token.text.trim()
+        : (relay?.token ?? '');
+    final String enteredName = _name.text.trim();
+    final String name = enteredName.isNotEmpty
+        ? enteredName
+        : (relay?.name ?? relay?.address.shortId ?? rawInput);
     setState(() => _submitting = true);
     final DaemonEndpoint? existing = widget.existing;
     if (existing == null) {
       await widget.connections.addEndpoint(
         name: name,
         url: url,
-        token: _token.text.trim(),
+        token: tokenText,
       );
     } else {
       await widget.connections.updateEndpoint(
         id: existing.id,
         name: name,
         url: url,
-        token: _token.text.trim(),
+        token: tokenText,
       );
     }
     if (!mounted) return;
@@ -1320,43 +1400,121 @@ class _DaemonDialogState extends State<_DaemonDialog> {
   @override
   Widget build(BuildContext context) {
     final bool editing = widget.existing != null;
+    final bool isRelay = _mode == _DaemonConnectionMode.relay;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final TextTheme textTheme = Theme.of(context).textTheme;
     return AlertDialog(
       title: Text(editing ? 'Edit daemon' : 'Add daemon'),
-      content: Form(
-        key: _formKey,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            TextFormField(
-              key: const Key('add-daemon-name'),
-              controller: _name,
-              autofocus: true,
-              textInputAction: TextInputAction.next,
-              decoration: const InputDecoration(labelText: 'Name'),
-            ),
-            const SizedBox(height: 12),
-            TextFormField(
-              key: const Key('add-daemon-url'),
-              controller: _url,
-              textInputAction: TextInputAction.next,
-              decoration: const InputDecoration(
-                labelText: 'Host or URL',
-                hintText: 'localhost:7331',
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              SegmentedButton<_DaemonConnectionMode>(
+                key: const Key('add-daemon-mode'),
+                showSelectedIcon: false,
+                segments: const <ButtonSegment<_DaemonConnectionMode>>[
+                  ButtonSegment<_DaemonConnectionMode>(
+                    value: _DaemonConnectionMode.direct,
+                    label: Text('Direct'),
+                    icon: Icon(Icons.lan_outlined, size: 16),
+                  ),
+                  ButtonSegment<_DaemonConnectionMode>(
+                    value: _DaemonConnectionMode.relay,
+                    label: Text('Relay'),
+                    icon: Icon(Icons.lock_outline, size: 16),
+                  ),
+                ],
+                selected: <_DaemonConnectionMode>{_mode},
+                onSelectionChanged: (Set<_DaemonConnectionMode> selection) {
+                  setState(() => _mode = selection.first);
+                },
               ),
-              validator: (String? value) =>
-                  (value == null || value.trim().isEmpty)
-                  ? 'Host or URL is required'
-                  : null,
-            ),
-            const SizedBox(height: 12),
-            TextFormField(
-              key: const Key('add-daemon-token'),
-              controller: _token,
-              obscureText: true,
-              onFieldSubmitted: (String _) => _submit(),
-              decoration: const InputDecoration(labelText: 'Token (optional)'),
-            ),
-          ],
+              const SizedBox(height: 14),
+              TextFormField(
+                key: const Key('add-daemon-name'),
+                controller: _name,
+                autofocus: widget.initialRelay == null,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(labelText: 'Name'),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                key: const Key('add-daemon-url'),
+                controller: _url,
+                textInputAction: TextInputAction.next,
+                onChanged: _handleAddressChanged,
+                decoration: InputDecoration(
+                  labelText: isRelay
+                      ? 'Relay ID or pairing URI'
+                      : 'Host or URL',
+                  hintText: isRelay
+                      ? 'sd1_… or speeddial://relay?…'
+                      : 'localhost:7331',
+                  suffixIcon: isRelay
+                      ? IconButton(
+                          key: const Key('add-daemon-paste-relay'),
+                          tooltip: 'Paste from clipboard',
+                          icon: const Icon(Icons.content_paste, size: 18),
+                          onPressed: _pasteRelayInput,
+                        )
+                      : null,
+                ),
+                validator: (String? value) {
+                  final String trimmed = value?.trim() ?? '';
+                  if (trimmed.isEmpty) {
+                    return isRelay
+                        ? 'Relay ID is required'
+                        : 'Host or URL is required';
+                  }
+                  if (isRelay && RelayPairingLink.tryParse(trimmed) == null) {
+                    return 'Enter a valid sd1_… relay ID or speeddial://relay URI';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                key: const Key('add-daemon-token'),
+                controller: _token,
+                obscureText: true,
+                onFieldSubmitted: (String _) => _submit(),
+                decoration: const InputDecoration(
+                  labelText: 'Token (optional)',
+                ),
+              ),
+              if (isRelay) ...<Widget>[
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.verified_user_outlined,
+                        size: 14,
+                        color: scheme.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'End-to-end encrypted via Noise protocol. Run '
+                        '"speeddial serve --relay" on your host and paste its '
+                        'Relay ID or scan its QR code.',
+                        style: textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
         ),
       ),
       actions: <Widget>[
