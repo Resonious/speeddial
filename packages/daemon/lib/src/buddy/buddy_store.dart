@@ -923,24 +923,53 @@ class BuddyStore {
     bool includeSilent = false,
   }) {
     final int clamped = limit.clamp(1, 500);
-    final ResultSet rows = _db.select(
-      '''
-      SELECT seq, json FROM events
-      WHERE (? = 1 OR visible = 1)
-        AND (? IS NULL OR seq < ?)
-      ORDER BY seq DESC
-      LIMIT ?
-      ''',
-      <Object?>[includeSilent ? 1 : 0, beforeSeq, beforeSeq, clamped + 1],
-    );
-    final bool hasMore = rows.length > clamped;
-    final Iterable<Row> pageRows = hasMore ? rows.take(clamped) : rows;
-    final List<SessionEvent> events = <SessionEvent>[
-      for (final Row row in pageRows.toList().reversed)
-        SessionEvent.fromJson(
+    // Coalesce consecutive AgentMessageChunkEvent / AgentThoughtChunkEvent runs
+    // that share a non-null messageId so long streamed messages are never torn
+    // across pagination boundaries and `beforeSeq` always steps strictly past
+    // the full run.
+    final List<_CoalescedHistoryEntry> newestFirst = <_CoalescedHistoryEntry>[];
+    int? cursor = beforeSeq;
+    bool hasMore = false;
+    final int batchSize = clamped < 250 ? 1000 : clamped * 4;
+
+    outer:
+    while (true) {
+      final ResultSet rows = _db.select(
+        '''
+        SELECT seq, json FROM events
+        WHERE (? = 1 OR visible = 1)
+          AND (? IS NULL OR seq < ?)
+        ORDER BY seq DESC
+        LIMIT ?
+        ''',
+        <Object?>[includeSilent ? 1 : 0, cursor, cursor, batchSize],
+      );
+      if (rows.isEmpty) break;
+      for (final Row row in rows) {
+        final int seq = row['seq']! as int;
+        cursor = seq;
+        final SessionEvent event = SessionEvent.fromJson(
           (jsonDecode(row['json']! as String) as Map).cast<String, Object?>(),
-        ),
-    ];
+        );
+        if (newestFirst.isNotEmpty && newestFirst.last.tryPrepend(event, seq)) {
+          continue;
+        }
+        if (newestFirst.length >= clamped) {
+          hasMore = true;
+          break outer;
+        }
+        newestFirst.add(_CoalescedHistoryEntry(event, seq));
+      }
+      if (rows.length < batchSize) break;
+    }
+
+    final List<SessionEvent> events = <SessionEvent>[];
+    for (int i = newestFirst.length - 1; i >= 0; i--) {
+      final bool isNewestOverall = i == 0 && beforeSeq == null;
+      events.addAll(
+        newestFirst[i].materialize(preserveMaxSeq: isNewestOverall),
+      );
+    }
     return BuddyHistoryPage(events: events, hasMore: hasMore);
   }
 
@@ -1180,5 +1209,117 @@ class BuddyStore {
     } on FormatException {
       return null;
     }
+  }
+}
+
+/// Accumulates one logical history entry while scanning `events` backward
+/// (`ORDER BY seq DESC`), coalescing consecutive message/thought chunks that
+/// share a non-null `messageId`.
+class _CoalescedHistoryEntry {
+  _CoalescedHistoryEntry(this._newestEvent, int seq)
+    : _minSeq = seq,
+      _maxSeq = seq,
+      _oldestTimestamp = _newestEvent.timestamp {
+    switch (_newestEvent) {
+      case AgentMessageChunkEvent(:final text, :final messageId):
+        _isThought = false;
+        _messageId = messageId;
+        _chunksNewestFirst.add(text);
+      case AgentThoughtChunkEvent(:final text, :final messageId):
+        _isThought = true;
+        _messageId = messageId;
+        _chunksNewestFirst.add(text);
+      default:
+        break;
+    }
+  }
+
+  final SessionEvent _newestEvent;
+  final List<String> _chunksNewestFirst = <String>[];
+  String? _messageId;
+  bool? _isThought;
+  int _minSeq;
+  final int _maxSeq;
+  DateTime? _oldestTimestamp;
+
+  bool tryPrepend(SessionEvent older, int seq) {
+    final String? id = _messageId;
+    if (id == null) return false;
+    if (_isThought == false &&
+        older is AgentMessageChunkEvent &&
+        older.messageId == id) {
+      _chunksNewestFirst.add(older.text);
+      _minSeq = seq;
+      _oldestTimestamp = older.timestamp ?? _oldestTimestamp;
+      return true;
+    }
+    if (_isThought == true &&
+        older is AgentThoughtChunkEvent &&
+        older.messageId == id) {
+      _chunksNewestFirst.add(older.text);
+      _minSeq = seq;
+      _oldestTimestamp = older.timestamp ?? _oldestTimestamp;
+      return true;
+    }
+    return false;
+  }
+
+  /// Materializes the coalesced run in ascending order. When [preserveMaxSeq]
+  /// is true (trailing mid-stream run at the tip of history), keeps the final
+  /// chunk separate so `page.events.last.seq` still equals the highest raw
+  /// `seq` in the database for live WebSocket deduplication.
+  List<SessionEvent> materialize({required bool preserveMaxSeq}) {
+    if (_chunksNewestFirst.length <= 1) {
+      return <SessionEvent>[_newestEvent];
+    }
+    if (preserveMaxSeq) {
+      final String trailingText = _chunksNewestFirst.first;
+      final String leadingText = _chunksNewestFirst
+          .sublist(1)
+          .reversed
+          .join();
+      final SessionEvent leading = _isThought == true
+          ? AgentThoughtChunkEvent(
+              text: leadingText,
+              messageId: _messageId,
+              seq: _minSeq,
+              timestamp: _oldestTimestamp,
+            )
+          : AgentMessageChunkEvent(
+              text: leadingText,
+              messageId: _messageId,
+              seq: _minSeq,
+              timestamp: _oldestTimestamp,
+            );
+      final SessionEvent trailing = _isThought == true
+          ? AgentThoughtChunkEvent(
+              text: trailingText,
+              messageId: _messageId,
+              seq: _maxSeq,
+              timestamp: _newestEvent.timestamp,
+            )
+          : AgentMessageChunkEvent(
+              text: trailingText,
+              messageId: _messageId,
+              seq: _maxSeq,
+              timestamp: _newestEvent.timestamp,
+            );
+      return <SessionEvent>[leading, trailing];
+    }
+    final String combined = _chunksNewestFirst.reversed.join();
+    final SessionEvent merged = _isThought == true
+        ? AgentThoughtChunkEvent(
+            text: combined,
+            messageId: _messageId,
+            seq: _minSeq,
+            timestamp: _oldestTimestamp,
+          )
+        : AgentMessageChunkEvent(
+            text: combined,
+            messageId: _messageId,
+            seq: _minSeq,
+            timestamp: _oldestTimestamp,
+          );
+    return <SessionEvent>[merged];
   }
 }

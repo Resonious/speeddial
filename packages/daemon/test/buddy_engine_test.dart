@@ -1474,12 +1474,17 @@ void main() {
         final List<AgentMessageChunkEvent> msgEvents = history.events
             .whereType<AgentMessageChunkEvent>()
             .toList();
-        expect(msgEvents, hasLength(4));
-        // Consecutive chunks before a tool call share one synthetic messageId.
-        expect(msgEvents[1].messageId, equals(msgEvents[2].messageId));
-        // Messages separated by tool calls receive distinct synthetic messageIds.
-        expect(msgEvents[0].messageId, isNot(equals(msgEvents[1].messageId)));
-        expect(msgEvents[2].messageId, isNot(equals(msgEvents[3].messageId)));
+        // Consecutive chunks before a tool call coalesce into one message
+        // while messages separated by tool calls keep distinct messageIds.
+        expect(msgEvents, hasLength(3));
+        expect(
+          msgEvents.map((AgentMessageChunkEvent e) => e.text).toList(),
+          equals(<String>['Checking Fastmail.', 'Found Inbox.', 'All set!']),
+        );
+        expect(
+          msgEvents.map((AgentMessageChunkEvent e) => e.messageId).toSet(),
+          hasLength(3),
+        );
 
         // Stored message in buddy.db separates segments with blank lines.
         final BuddyStore buddyDb = BuddyStore(buddy.dbPath);
@@ -1494,6 +1499,78 @@ void main() {
       } finally {
         await buddyEngine.dispose();
         store.dispose();
+      }
+    });
+
+    test('BuddyStore.listHistory coalesces long chunk runs and preserves maxSeq', () {
+      final Directory tmp = Directory.systemTemp.createTempSync(
+        'speeddial-buddy-coalesce-',
+      );
+      addTearDown(() => tmp.deleteSync(recursive: true));
+
+      final BuddyStore buddyStore = BuddyStore('${tmp.path}/buddy.db');
+      try {
+        buddyStore.appendEvent(
+          't0',
+          const UserMessageEvent(text: 'Older'),
+          visible: true,
+        );
+        for (int i = 0; i < 260; i++) {
+          buddyStore.appendEvent(
+            't1',
+            AgentMessageChunkEvent(text: '[$i]', messageId: 'm1'),
+            visible: true,
+          );
+        }
+        buddyStore.appendEvent(
+          't1',
+          const TurnCompleteEvent(stopReason: 'end_turn'),
+          visible: true,
+        );
+        // Simulate an in-progress trailing streamed message.
+        buddyStore.appendEvent(
+          't2',
+          const AgentMessageChunkEvent(text: 'Live ', messageId: 'm2'),
+          visible: true,
+        );
+        final ({int seq, DateTime timestamp, SessionEvent event}) latest =
+            buddyStore.appendEvent(
+              't2',
+              const AgentMessageChunkEvent(text: 'now', messageId: 'm2'),
+              visible: true,
+            );
+
+        // Page of limit=2 returns TurnComplete + trailing live run (with maxSeq
+        // preserved so live WS deduplication still knows the newest raw seq).
+        final BuddyHistoryPage page1 = buddyStore.listHistory(limit: 2);
+        expect(page1.hasMore, isTrue);
+        expect(page1.events.last.seq, equals(latest.seq));
+        expect(
+          page1.events
+              .whereType<AgentMessageChunkEvent>()
+              .map((AgentMessageChunkEvent e) => e.text)
+              .join(),
+          equals('Live now'),
+        );
+
+        // Next page fetches the entire 260-chunk message intact as ONE event
+        // (even though raw chunks > limit) plus the preceding user message.
+        final BuddyHistoryPage page2 = buddyStore.listHistory(
+          beforeSeq: page1.events.first.seq,
+          limit: 2,
+        );
+        expect(page2.hasMore, isFalse);
+        expect(page2.events, hasLength(2));
+        expect((page2.events[0] as UserMessageEvent).text, equals('Older'));
+        final AgentMessageChunkEvent coalesced =
+            page2.events[1] as AgentMessageChunkEvent;
+        expect(coalesced.seq, equals(2));
+        expect(
+          coalesced.text,
+          equals(List<String>.generate(260, (int i) => '[$i]').join()),
+        );
+      } finally {
+        buddyStore.dispose();
       }
     });
   });
