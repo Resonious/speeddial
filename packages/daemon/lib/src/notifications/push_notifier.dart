@@ -84,6 +84,18 @@ class PushNotifier {
     );
   }
 
+  Future<void> publishBuddyError(Buddy buddy, String message) {
+    final String body = message.trim().isEmpty
+        ? 'Buddy turn encountered an error.'
+        : message.trim();
+    return _publish(
+      event: 'session_error',
+      title: buddy.name,
+      body: body,
+      buddyId: buddy.id,
+    );
+  }
+
   /// Sends a test notification to [deviceId] (or all registered devices when
   /// null), ignoring the per-daemon `mobilePushEnabled` toggle so users can
   /// verify setup directly.

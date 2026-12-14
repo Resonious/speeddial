@@ -396,9 +396,13 @@ void main() {
 
     test('suppresses NO_REPLY heartbeats from visible history while logging turn & supporting direct SQLite inserts', () async {
       final List<String> proactivePushes = <String>[];
+      final List<String> allReplies = <String>[];
       final List<List<BuddyMemo>> memoBroadcasts = <List<BuddyMemo>>[];
       engine.onProactiveReply = (Buddy b, String text) {
         proactivePushes.add('${b.name}: $text');
+      };
+      engine.onReply = (Buddy b, String text) {
+        allReplies.add('${b.name}: $text');
       };
       engine.onBuddyMemosUpdated = (String id, List<BuddyMemo> memos) {
         memoBroadcasts.add(memos);
@@ -434,6 +438,7 @@ void main() {
       await _waitUntil(() => !engine.isBusy && prompts.length == 2);
 
       expect(proactivePushes, isEmpty);
+      expect(allReplies, equals(<String>['Silent Buddy: All systems nominal.']));
       expect(engine.getBuddy(buddy.id)!.unreadCount, equals(0));
       expect(memoBroadcasts, isNotEmpty);
       expect(engine.listMemos(buddy.id).single.content, equals('Verified disk space'));
@@ -465,6 +470,13 @@ void main() {
       await _waitUntil(() => !engine.isBusy && prompts.length == 3);
 
       expect(proactivePushes, equals(<String>['Silent Buddy: Disk usage hit 92%!']));
+      expect(
+        allReplies,
+        equals(<String>[
+          'Silent Buddy: All systems nominal.',
+          'Silent Buddy: Disk usage hit 92%!',
+        ]),
+      );
       expect(engine.getBuddy(buddy.id)!.unreadCount, equals(1));
       final List<BuddyTurn> turnList = engine.listTurns(buddy.id);
       expect(turnList.first.spoke, isTrue);

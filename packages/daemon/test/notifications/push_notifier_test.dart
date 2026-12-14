@@ -129,8 +129,9 @@ void main() {
       );
       await notifier.publishTurnError(_session(), 'Process exited with code 1');
       await notifier.publishBuddyReply(_buddy(), 'CI just went red.');
+      await notifier.publishBuddyError(_buddy(), 'Buddy agent crashed');
 
-      expect(received, hasLength(5));
+      expect(received, hasLength(6));
       expect(received[0]['event'], 'turn_complete');
       expect(received[0]['sessionId'], 'sess-1');
       expect(received[0]['projectId'], 'proj-1');
@@ -148,6 +149,11 @@ void main() {
       expect(received[4]['event'], 'buddy_reply');
       expect(received[4]['buddyId'], 'buddy-1');
       expect(received[4]['title'], 'Chef');
+
+      expect(received[5]['event'], 'session_error');
+      expect(received[5]['buddyId'], 'buddy-1');
+      expect(received[5]['title'], 'Chef');
+      expect(received[5]['body'], 'Buddy agent crashed');
     });
 
     test('respects mobilePushEnabled setting but still allows sendTest', () async {

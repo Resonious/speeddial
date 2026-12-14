@@ -219,15 +219,20 @@ class ServeCommand extends Command<int> {
     buddies = BuddyEngine(
       store: store,
       providers: providers,
-      onProactiveReply: (buddy, text) {
-        if (notifier != null) {
-          unawaited(
-            notifier.publishBuddy(buddy, text).catchError((Object err) {
-              stderr.writeln('Buddy ntfy notification failed: $err');
-            }),
-          );
-        }
+      onProactiveReply: notifier == null
+          ? null
+          : (buddy, text) {
+              unawaited(
+                notifier.publishBuddy(buddy, text).catchError((Object err) {
+                  stderr.writeln('Buddy ntfy notification failed: $err');
+                }),
+              );
+            },
+      onReply: (buddy, text) {
         unawaited(pushNotifier.publishBuddyReply(buddy, text));
+      },
+      onTurnError: (buddy, message) {
+        unawaited(pushNotifier.publishBuddyError(buddy, message));
       },
     );
     final pr = PrService();

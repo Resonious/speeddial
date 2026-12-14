@@ -142,8 +142,11 @@ class LocalDaemon {
     final buddies = BuddyEngine(
       store: store,
       providers: providers,
-      onProactiveReply: (buddy, text) {
+      onReply: (buddy, text) {
         unawaited(pushNotifier.publishBuddyReply(buddy, text));
+      },
+      onTurnError: (buddy, message) {
+        unawaited(pushNotifier.publishBuddyError(buddy, message));
       },
     );
     final pr = PrService();

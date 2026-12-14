@@ -141,6 +141,8 @@ class BuddyEngine {
     this.onBuddyMemosUpdated,
     this.onBuddyWatchersUpdated,
     this.onProactiveReply,
+    this.onReply,
+    this.onTurnError,
     this.onIdleChanged,
   }) : _store = store, // ignore: prefer_initializing_formals — public API name
        _providers = providers, // ignore: prefer_initializing_formals — public API name
@@ -168,6 +170,8 @@ class BuddyEngine {
   void Function(String buddyId, List<BuddyWatcher> watchers)?
   onBuddyWatchersUpdated;
   void Function(Buddy buddy, String text)? onProactiveReply;
+  void Function(Buddy buddy, String text)? onReply;
+  void Function(Buddy buddy, String message)? onTurnError;
   void Function()? onIdleChanged;
 
   final Uuid _uuid = const Uuid();
@@ -1477,12 +1481,15 @@ class BuddyEngine {
         completeEvt.event,
       );
 
+      final String pushBody = spokenTexts.join('\n\n').trim();
       if (isProactive && spoke) {
         _store.incrementBuddyUnread(runtime.id);
-        final String pushBody = spokenTexts.join('\n\n').trim();
         if (pushBody.isNotEmpty) {
           onProactiveReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
         }
+      }
+      if (spoke && result.stopReason != 'cancelled' && pushBody.isNotEmpty) {
+        onReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
       }
 
       runtime.sessionTurnCount += 1;
@@ -1512,6 +1519,9 @@ class BuddyEngine {
         runtime.lastError = message;
         if (source == BuddyTurnSource.heartbeat) {
           runtime.consecutiveHeartbeatErrors += 1;
+        }
+        if (!isProactive) {
+          onTurnError?.call(_decorate(_requireConfig(runtime.id)), message);
         }
       }
       final ({int seq, DateTime timestamp, SessionEvent event}) errEvt =
