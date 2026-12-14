@@ -24,6 +24,18 @@ String formatMessageTimestamp(
   return '$date, ${local.year}, $time';
 }
 
+/// Formats [timestamp]'s time-of-day (including seconds) in the device's local
+/// timezone and 12/24-hour preference (e.g. `2:05:32 PM` or `14:05:32`).
+String formatMessageTime(BuildContext context, DateTime timestamp) {
+  final DateTime local = timestamp.toLocal();
+  final MaterialLocalizations localizations = MaterialLocalizations.of(context);
+  return _formatTimeWithSeconds(
+    local,
+    localizations,
+    alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+  );
+}
+
 /// Formats [timestamp] with its full localized date and time (including
 /// seconds) for tooltips.
 String formatFullMessageTimestamp(BuildContext context, DateTime timestamp) {

@@ -10,10 +10,12 @@ import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/state/buddies_store.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
+import 'package:speeddial_app/src/ui/buddy/buddy_right_panel.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
 import 'package:speeddial_app/src/ui/chat/replies.dart';
 import 'package:speeddial_app/src/ui/chat/timeline.dart';
 import 'package:speeddial_app/src/ui/flame.dart';
+import 'package:speeddial_app/src/ui/home/fresh_arrival.dart';
 import 'package:speeddial_app/src/ui/shell.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
@@ -642,6 +644,310 @@ void main() {
       expect(client.beforeSeqCalls, equals(<int?>[null, 8, 4]));
     },
   );
+
+  testWidgets(
+    'Buddy Activity tab shows newest-first order, day headers, timestamps, and tooltips',
+    (WidgetTester tester) async {
+      final DateTime now = DateTime(2026, 12, 15, 14, 30, 0);
+      final List<BuddyTurn> seededTurns = <BuddyTurn>[
+        // Intentionally out of order to verify defensive newest-first sorting.
+        BuddyTurn(
+          id: 't-old',
+          providerId: 'claude',
+          source: BuddyTurnSource.user,
+          spoke: true,
+          status: 'completed',
+          startedAt: DateTime(2026, 12, 12, 9, 15, 5),
+          finishedAt: DateTime(2026, 12, 12, 9, 16, 17),
+        ),
+        BuddyTurn(
+          id: 't-today-new',
+          providerId: 'claude',
+          source: BuddyTurnSource.heartbeat,
+          spoke: false,
+          status: 'completed',
+          startedAt: DateTime(2026, 12, 15, 14, 25, 10),
+          finishedAt: DateTime(2026, 12, 15, 14, 25, 18),
+        ),
+        BuddyTurn(
+          id: 't-yesterday',
+          providerId: 'claude',
+          source: BuddyTurnSource.watcher,
+          spoke: false,
+          status: 'error',
+          startedAt: DateTime(2026, 12, 14, 21, 5, 3),
+          finishedAt: DateTime(2026, 12, 14, 21, 5, 5),
+        ),
+        BuddyTurn(
+          id: 't-today-earlier',
+          providerId: 'claude',
+          source: BuddyTurnSource.user,
+          spoke: true,
+          status: 'completed',
+          inputTokens: 1200,
+          outputTokens: 80,
+          cost: '0.004',
+          startedAt: DateTime(2026, 12, 15, 13, 0, 0),
+          finishedAt: DateTime(2026, 12, 15, 13, 0, 42),
+        ),
+      ];
+
+      final AppData data = AppData();
+      final _CustomTurnsBuddyClient fake = _CustomTurnsBuddyClient(seededTurns);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      await data.buddies.loadBuddyDetails('test', 'buddy-demo');
+      addTearDown(data.dispose);
+
+      DateTime clock = now;
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: Scaffold(
+              body: SizedBox(
+                width: 360,
+                height: 700,
+                child: BuddyRightPanel(
+                  daemonId: 'test',
+                  buddyId: 'buddy-demo',
+                  initialTab: 2,
+                  now: () => clock,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('4 turns'), findsOneWidget);
+      expect(find.byKey(const Key('buddy-activity-order')), findsOneWidget);
+      expect(find.text('Newest first'), findsOneWidget);
+
+      // Day headers group turns chronologically.
+      expect(find.text('Today'), findsOneWidget);
+      expect(find.text('Yesterday'), findsOneWidget);
+      expect(find.text('Sat, Dec 12'), findsOneWidget);
+
+      // Newest turn is placed above older turns.
+      final double newestY = tester
+          .getTopLeft(find.byKey(const ValueKey<String>('buddy-turn-t-today-new')))
+          .dy;
+      final double earlierTodayY = tester
+          .getTopLeft(
+            find.byKey(const ValueKey<String>('buddy-turn-t-today-earlier')),
+          )
+          .dy;
+      final double yesterdayY = tester
+          .getTopLeft(find.byKey(const ValueKey<String>('buddy-turn-t-yesterday')))
+          .dy;
+      final double oldY = tester
+          .getTopLeft(find.byKey(const ValueKey<String>('buddy-turn-t-old')))
+          .dy;
+      expect(newestY, lessThan(earlierTodayY));
+      expect(earlierTodayY, lessThan(yesterdayY));
+      expect(yesterdayY, lessThan(oldY));
+
+      // Per-card relative + clock timestamps render with no dangling separator
+      // on a watcher turn without a name.
+      expect(find.textContaining('4m ago · 2:25:10 PM'), findsOneWidget);
+      expect(find.textContaining('1h ago · 1:00:00 PM'), findsOneWidget);
+      expect(find.textContaining('17h ago · 9:05:03 PM'), findsOneWidget);
+      expect(find.textContaining('3d ago · 9:15:05 AM'), findsOneWidget);
+      expect(find.text('Watcher'), findsOneWidget);
+      expect(find.text('Error'), findsOneWidget);
+
+      // Tooltip includes full timestamp and duration.
+      final Tooltip newestTooltip = tester.widget<Tooltip>(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('buddy-turn-t-today-new')),
+          matching: find.byType(Tooltip),
+        ),
+      );
+      expect(newestTooltip.message, contains('2:25:10 PM'));
+      expect(newestTooltip.message, contains('Duration: 8s'));
+
+      // Relative labels refresh on a minute timer with no running animations.
+      expect(tester.hasRunningAnimations, isFalse);
+      clock = now.add(const Duration(minutes: 2));
+      await tester.pump(const Duration(minutes: 1));
+      expect(find.textContaining('6m ago · 2:25:10 PM'), findsOneWidget);
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
+
+  testWidgets(
+    'Buddy Activity animates newly arriving turns once and respects reduced motion and dormant states',
+    (WidgetTester tester) async {
+      final DateTime now = DateTime(2026, 12, 15, 14, 30, 0);
+      final List<BuddyTurn> turns = <BuddyTurn>[
+        BuddyTurn(
+          id: 't-1',
+          providerId: 'claude',
+          source: BuddyTurnSource.heartbeat,
+          spoke: false,
+          status: 'completed',
+          startedAt: now.subtract(const Duration(minutes: 10)),
+          finishedAt: now.subtract(const Duration(minutes: 10)),
+        ),
+      ];
+      final AppData data = AppData();
+      final _CustomTurnsBuddyClient fake = _CustomTurnsBuddyClient(turns);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      await data.buddies.loadBuddyDetails('test', 'buddy-demo');
+      addTearDown(data.dispose);
+
+      final ThemeData theme = buildSpeedDialTheme();
+      Widget panel({bool disableAnimations = false}) => AppScope(
+        data: data,
+        child: MaterialApp(
+          theme: theme,
+          themeAnimationDuration: Duration.zero,
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: const Size(360, 700),
+              disableAnimations: disableAnimations,
+            ),
+            child: Scaffold(
+              body: BuddyRightPanel(
+                daemonId: 'test',
+                buddyId: 'buddy-demo',
+                initialTab: 2,
+                now: () => now,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Initial load shows existing turns plainly with no animation.
+      await tester.pumpWidget(panel());
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // A new turn arriving while connected plays FreshArrival once and settles.
+      turns.insert(
+        0,
+        BuddyTurn(
+          id: 't-2',
+          providerId: 'claude',
+          source: BuddyTurnSource.user,
+          spoke: true,
+          status: 'completed',
+          startedAt: now.subtract(const Duration(seconds: 5)),
+          finishedAt: now,
+        ),
+      );
+      fake.emitBuddyIdle(data.buddies.buddyById('test', 'buddy-demo')!);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.hasRunningAnimations, isTrue);
+      expect(
+        tester
+            .widget<FreshArrival>(
+              find.byKey(const ValueKey<String>('buddy-turn-t-2')),
+            )
+            .fresh,
+        isTrue,
+      );
+      await tester.pump(FreshArrival.duration);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Under reduced motion, another arriving turn holds still immediately.
+      await tester.pumpWidget(panel(disableAnimations: true));
+      await tester.pump();
+      turns.insert(
+        0,
+        BuddyTurn(
+          id: 't-3',
+          providerId: 'claude',
+          source: BuddyTurnSource.heartbeat,
+          spoke: false,
+          status: 'running',
+          startedAt: now,
+        ),
+      );
+      fake.emitBuddyIdle(data.buddies.buddyById('test', 'buddy-demo')!);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // While dormant (daemon unreachable), Running turns render muted and
+      // arriving turns stay still.
+      data.connections.setStatus('test', ConnectionStatus.reconnecting);
+      await tester.pumpWidget(panel(disableAnimations: false));
+      await tester.pump();
+      final Text runningLabel = tester.widget<Text>(find.text('Running'));
+      expect(
+        runningLabel.style?.color,
+        equals(buildSpeedDialTheme().colorScheme.onSurfaceVariant),
+      );
+      turns.insert(
+        0,
+        BuddyTurn(
+          id: 't-4',
+          providerId: 'claude',
+          source: BuddyTurnSource.user,
+          spoke: true,
+          status: 'cancelled',
+          startedAt: now.add(const Duration(seconds: 2)),
+        ),
+      );
+      fake.emitBuddyIdle(data.buddies.buddyById('test', 'buddy-demo')!);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.hasRunningAnimations, isFalse);
+      expect(find.text('Cancelled'), findsOneWidget);
+    },
+  );
+}
+
+class _CustomTurnsBuddyClient extends FakeDaemonClient {
+  _CustomTurnsBuddyClient(this._turns);
+
+  final List<BuddyTurn> _turns;
+  final StreamController<Buddy> _updates = StreamController<Buddy>.broadcast();
+
+  @override
+  Stream<Buddy> get buddyUpdates => _updates.stream;
+
+  void emitBuddyIdle(Buddy buddy) {
+    _updates.add(buddy.copyWith(status: BuddyStatus.idle));
+  }
+
+  @override
+  Future<List<BuddyTurn>> listBuddyTurns(
+    String buddyId, {
+    int limit = 50,
+  }) async {
+    return List<BuddyTurn>.unmodifiable(_turns.take(limit));
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _updates.close();
+    await super.dispose();
+  }
 }
 
 class _PagedHistoryBuddyClient extends FakeDaemonClient {
