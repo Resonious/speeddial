@@ -200,6 +200,11 @@ export async function sendFcmDataMessage(
   if (payload.sessionId) data.sessionId = payload.sessionId;
   if (payload.projectId) data.projectId = payload.projectId;
   if (payload.buddyId) data.buddyId = payload.buddyId;
+  if (payload.requestId) data.requestId = payload.requestId;
+  if (payload.allowOptionId) data.allowOptionId = payload.allowOptionId;
+  if (payload.rejectOptionId) data.rejectOptionId = payload.rejectOptionId;
+  if (payload.completionRevision) data.completionRevision = payload.completionRevision;
+  if (payload.senderName) data.senderName = payload.senderName;
   if (payload.daemonName) data.daemonName = payload.daemonName;
 
   const fcmBody = JSON.stringify({

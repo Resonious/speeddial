@@ -41,6 +41,8 @@ class PushNotifier {
       body: body,
       sessionId: session.id,
       projectId: session.projectId,
+      completionRevision: session.completionRevision,
+      senderName: _providerLabel(session.providerId),
     );
   }
 
@@ -51,12 +53,32 @@ class PushNotifier {
     final String body = request.questions.isNotEmpty
         ? 'Question: ${request.questions.first.question}'
         : 'Approval needed: ${request.title}';
+    String? allowOptionId;
+    String? rejectOptionId;
+    if (request.questions.isEmpty) {
+      for (final PermissionOption option in request.options) {
+        if (allowOptionId == null &&
+            (option.kind == PermissionKind.allowOnce ||
+                option.kind == PermissionKind.allowAlways)) {
+          allowOptionId = option.optionId;
+        }
+        if (rejectOptionId == null &&
+            (option.kind == PermissionKind.rejectOnce ||
+                option.kind == PermissionKind.rejectAlways)) {
+          rejectOptionId = option.optionId;
+        }
+      }
+    }
     return _publish(
       event: 'permission_request',
       title: session.title,
       body: body,
       sessionId: session.id,
       projectId: session.projectId,
+      requestId: request.requestId,
+      allowOptionId: allowOptionId,
+      rejectOptionId: rejectOptionId,
+      senderName: _providerLabel(session.providerId),
     );
   }
 
@@ -70,6 +92,7 @@ class PushNotifier {
       body: body,
       sessionId: session.id,
       projectId: session.projectId,
+      senderName: _providerLabel(session.providerId),
     );
   }
 
@@ -81,6 +104,7 @@ class PushNotifier {
       title: buddy.name,
       body: body,
       buddyId: buddy.id,
+      senderName: buddy.name,
     );
   }
 
@@ -93,6 +117,7 @@ class PushNotifier {
       title: buddy.name,
       body: body,
       buddyId: buddy.id,
+      senderName: buddy.name,
     );
   }
 
@@ -131,6 +156,11 @@ class PushNotifier {
     String? sessionId,
     String? projectId,
     String? buddyId,
+    String? requestId,
+    String? allowOptionId,
+    String? rejectOptionId,
+    int? completionRevision,
+    String? senderName,
   }) {
     if (!_store.getMobilePushEnabled()) return Future<void>.value();
     final List<StoredPushDevice> targets = _store.listStoredPushDevices();
@@ -146,6 +176,11 @@ class PushNotifier {
               sessionId: sessionId,
               projectId: projectId,
               buddyId: buddyId,
+              requestId: requestId,
+              allowOptionId: allowOptionId,
+              rejectOptionId: rejectOptionId,
+              completionRevision: completionRevision,
+              senderName: senderName,
             )
             .then<void>((_) {})
             .catchError((Object error) {
@@ -166,6 +201,11 @@ class PushNotifier {
     String? sessionId,
     String? projectId,
     String? buddyId,
+    String? requestId,
+    String? allowOptionId,
+    String? rejectOptionId,
+    int? completionRevision,
+    String? senderName,
   }) async {
     if (targets.isEmpty) {
       return const PushTestResult(sent: 0, failed: 0, removed: 0);
@@ -190,6 +230,11 @@ class PushNotifier {
           'sessionId': ?sessionId,
           'projectId': ?projectId,
           'buddyId': ?buddyId,
+          'requestId': ?requestId,
+          'allowOptionId': ?allowOptionId,
+          'rejectOptionId': ?rejectOptionId,
+          'completionRevision': ?completionRevision,
+          'senderName': ?senderName,
         };
         try {
           final _RelayOutcome outcome = await _post(payload);
@@ -285,6 +330,18 @@ class PushNotifier {
 }
 
 enum _RelayOutcome { sent, unregistered, failed }
+
+String _providerLabel(String providerId) => switch (providerId) {
+  'claude' => 'Claude',
+  'codex' => 'Codex',
+  'omp' => 'OMP',
+  'ante' => 'Ante',
+  'goose' => 'Goose',
+  'antigravity' => 'Antigravity',
+  'freehand' => 'Freehand',
+  final String other =>
+    other.isEmpty ? 'Agent' : '${other[0].toUpperCase()}${other.substring(1)}',
+};
 
 String _limitChars(String text, int maxChars) {
   if (text.length <= maxChars) return text;

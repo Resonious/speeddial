@@ -4,6 +4,7 @@ const MAX_REQUEST_BYTES = 16 * 1024;
 const MAX_TITLE_CHARS = 256;
 const MAX_BODY_CHARS = 1024;
 const MAX_DAEMON_NAME_CHARS = 128;
+const MAX_SENDER_NAME_CHARS = 128;
 const ALLOWED_EVENTS = new Set([
   'turn_complete',
   'permission_request',
@@ -11,7 +12,8 @@ const ALLOWED_EVENTS = new Set([
   'buddy_reply',
   'test',
 ]);
-const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_INT_RE = /^[0-9]{1,12}$/;
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -101,6 +103,38 @@ export function validatePushPayload(data) {
   if (projectId && typeof projectId === 'object') return { error: projectId.invalid };
   const buddyId = optionalId('buddyId');
   if (buddyId && typeof buddyId === 'object') return { error: buddyId.invalid };
+  const requestId = optionalId('requestId');
+  if (requestId && typeof requestId === 'object') return { error: requestId.invalid };
+  const allowOptionId = optionalId('allowOptionId');
+  if (allowOptionId && typeof allowOptionId === 'object') return { error: allowOptionId.invalid };
+  const rejectOptionId = optionalId('rejectOptionId');
+  if (rejectOptionId && typeof rejectOptionId === 'object') return { error: rejectOptionId.invalid };
+
+  let completionRevision = null;
+  if (
+    data.completionRevision !== undefined &&
+    data.completionRevision !== null &&
+    data.completionRevision !== ''
+  ) {
+    const revStr =
+      typeof data.completionRevision === 'number' && Number.isInteger(data.completionRevision)
+        ? String(data.completionRevision)
+        : typeof data.completionRevision === 'string'
+          ? data.completionRevision.trim()
+          : null;
+    if (!revStr || !SAFE_INT_RE.test(revStr)) {
+      return { error: 'completionRevision must be a non-negative integer' };
+    }
+    completionRevision = revStr;
+  }
+
+  let senderName = null;
+  if (data.senderName !== undefined && data.senderName !== null && data.senderName !== '') {
+    if (typeof data.senderName !== 'string') {
+      return { error: 'senderName must be a string' };
+    }
+    senderName = truncateText(data.senderName.trim(), MAX_SENDER_NAME_CHARS) || null;
+  }
 
   let daemonName = null;
   if (data.daemonName !== undefined && data.daemonName !== null && data.daemonName !== '') {
@@ -119,6 +153,11 @@ export function validatePushPayload(data) {
       sessionId,
       projectId,
       buddyId,
+      requestId,
+      allowOptionId,
+      rejectOptionId,
+      completionRevision,
+      senderName,
       daemonName,
     },
   };

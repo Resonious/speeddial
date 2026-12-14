@@ -41,6 +41,8 @@ function validBody(overrides = {}) {
     body: 'All tests are passing now.',
     sessionId: 'sess-123',
     projectId: 'proj-456',
+    completionRevision: 3,
+    senderName: 'Claude',
     daemonName: 'Workstation',
     ...overrides,
   };
@@ -147,6 +149,8 @@ describe('speeddial.sh push relay', () => {
     assert.equal(lastFcmBody.message.data.event, 'turn_complete');
     assert.equal(lastFcmBody.message.data.sessionId, 'sess-123');
     assert.equal(lastFcmBody.message.data.projectId, 'proj-456');
+    assert.equal(lastFcmBody.message.data.completionRevision, '3');
+    assert.equal(lastFcmBody.message.data.senderName, 'Claude');
     assert.equal(lastFcmBody.message.notification, undefined);
 
     const second = await handlePushRequest(makeReq(), env, {

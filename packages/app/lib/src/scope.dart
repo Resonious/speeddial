@@ -472,6 +472,7 @@ class AppData {
     push = PushStore(
       clientFor: this.clientFor,
       connectedDaemonIds: _pushSyncDaemonIds,
+      activeEndpointConfigs: _activePushEndpointConfigs,
       bridge: pushBridge,
     );
     shares = ShareStore(this);
@@ -605,7 +606,18 @@ class AppData {
     }
   }
 
+  List<Map<String, String>> _activePushEndpointConfigs() => <Map<String, String>>[
+    for (final DaemonEndpoint endpoint in connections.activeEndpoints)
+      <String, String>{
+        'id': endpoint.id,
+        'name': endpoint.name,
+        'url': endpoint.url,
+        'token': endpoint.token,
+      },
+  ];
+
   void _onPushConnectionsChanged() {
+    push.syncNativeEndpoints();
     for (final DaemonEndpoint endpoint in connections.endpoints) {
       if (connections.isDisabled(endpoint.id) ||
           connections.statusOf(endpoint.id) != ConnectionStatus.connected) {

@@ -53,6 +53,8 @@ abstract class PushPlatformBridge {
 
   Future<void> setActiveTarget({String? sessionId, String? buddyId});
 
+  Future<void> syncEndpoints(List<Map<String, String>> endpoints);
+
   Future<String?> takeInitialLink();
 
   Stream<String> get tokenRefreshes;
@@ -165,6 +167,20 @@ class MethodChannelPushBridge implements PushPlatformBridge {
       // Ignore in widget tests without Android platform channels.
     } on PlatformException {
       // Best-effort foreground suppression hint.
+    }
+  }
+
+  @override
+  Future<void> syncEndpoints(List<Map<String, String>> endpoints) async {
+    if (!isSupported || !_attached) return;
+    try {
+      await _channel.invokeMethod<void>('syncEndpoints', <String, Object?>{
+        'endpoints': endpoints,
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests without Android platform channels.
+    } on PlatformException {
+      // Best-effort sync for background notification actions.
     }
   }
 

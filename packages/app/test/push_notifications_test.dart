@@ -29,6 +29,7 @@ class _FakePushBridge implements PushPlatformBridge {
 
   final List<({String? sessionId, String? buddyId})> activeTargets =
       <({String? sessionId, String? buddyId})>[];
+  List<Map<String, String>> syncedEndpoints = <Map<String, String>>[];
   final StreamController<String> _tokenRefreshes =
       StreamController<String>.broadcast();
   final StreamController<String> _notificationLinks =
@@ -66,6 +67,11 @@ class _FakePushBridge implements PushPlatformBridge {
   @override
   Future<void> setActiveTarget({String? sessionId, String? buddyId}) async {
     activeTargets.add((sessionId: sessionId, buddyId: buddyId));
+  }
+
+  @override
+  Future<void> syncEndpoints(List<Map<String, String>> endpoints) async {
+    syncedEndpoints = endpoints;
   }
 
   @override
@@ -131,6 +137,28 @@ void main() {
       expect(bridge.activeTargets, hasLength(2));
       expect(bridge.activeTargets[0], (sessionId: 's1', buddyId: null));
       expect(bridge.activeTargets[1], (sessionId: null, buddyId: 'b1'));
+    });
+
+    test('syncs active daemon endpoints to native storage for inline replies', () async {
+      final _FakePushBridge bridge = _FakePushBridge();
+      final ConnectionsStore connections = ConnectionsStore();
+      await connections.addEndpoint(
+        id: 'd1',
+        name: 'Workstation',
+        url: 'ws://100.64.0.2:7331/ws',
+        token: 'secret-tok',
+        persist: false,
+      );
+      final AppData data = AppData(
+        connections: connections,
+        pushBridge: bridge,
+      );
+      addTearDown(data.dispose);
+
+      await data.push.init();
+      expect(bridge.syncedEndpoints, hasLength(1));
+      expect(bridge.syncedEndpoints.single['url'], 'ws://100.64.0.2:7331/ws');
+      expect(bridge.syncedEndpoints.single['token'], 'secret-tok');
     });
   });
 

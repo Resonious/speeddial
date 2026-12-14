@@ -108,7 +108,18 @@ void main() {
           requestId: 'r1',
           toolCallId: 't1',
           title: 'Run tests',
-          options: <PermissionOption>[],
+          options: <PermissionOption>[
+            PermissionOption(
+              optionId: 'opt-allow',
+              name: 'Allow once',
+              kind: PermissionKind.allowOnce,
+            ),
+            PermissionOption(
+              optionId: 'opt-reject',
+              name: 'Reject once',
+              kind: PermissionKind.rejectOnce,
+            ),
+          ],
         ),
       );
       await notifier.publishPermissionRequest(
@@ -139,6 +150,9 @@ void main() {
 
       expect(received[1]['event'], 'permission_request');
       expect(received[1]['body'], 'Approval needed: Run tests');
+      expect(received[1]['requestId'], 'r1');
+      expect(received[1]['allowOptionId'], 'opt-allow');
+      expect(received[1]['rejectOptionId'], 'opt-reject');
 
       expect(received[2]['event'], 'permission_request');
       expect(received[2]['body'], 'Question: Deploy to staging?');

@@ -81,8 +81,18 @@ class PushBridge(private val activity: Activity) {
             "getStatus" -> fetchStatus(result)
             "requestPermission" -> requestNotificationPermission(result)
             "setActiveTarget" -> {
-                activeSessionId = call.argument<String>("sessionId")
-                activeBuddyId = call.argument<String>("buddyId")
+                val sessionId = call.argument<String>("sessionId")
+                val buddyId = call.argument<String>("buddyId")
+                activeSessionId = sessionId
+                activeBuddyId = buddyId
+                ChatNotificationManager.clearConversation(activity, sessionId, buddyId)
+                result.success(null)
+            }
+            "syncEndpoints" -> {
+                @Suppress("UNCHECKED_CAST")
+                val endpoints = call.argument<List<Map<String, String>>>("endpoints")
+                    ?: emptyList()
+                DaemonRpcClient.saveEndpoints(activity, endpoints)
                 result.success(null)
             }
             "takeInitialLink" -> {

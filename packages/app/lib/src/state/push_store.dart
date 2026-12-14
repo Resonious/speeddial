@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -15,16 +16,21 @@ class PushStore extends StoreBase {
   PushStore({
     required DaemonClient Function(String daemonId) clientFor,
     required Iterable<String> Function() connectedDaemonIds,
+    List<Map<String, String>> Function()? activeEndpointConfigs,
     PushPlatformBridge? bridge,
   }) : _clientFor = clientFor, // ignore: prefer_initializing_formals
        _connectedDaemonIds = connectedDaemonIds, // ignore: prefer_initializing_formals
+       _activeEndpointConfigs =
+           activeEndpointConfigs, // ignore: prefer_initializing_formals
        _bridge = bridge ?? MethodChannelPushBridge();
 
   static const String deviceIdStorageKey = 'speeddial.push.deviceId.v1';
 
   final DaemonClient Function(String daemonId) _clientFor;
   final Iterable<String> Function() _connectedDaemonIds;
+  final List<Map<String, String>> Function()? _activeEndpointConfigs;
   final PushPlatformBridge _bridge;
+  String? _lastSyncedEndpointsJson;
 
   String? _deviceId;
   PushPlatformStatus _platform = const PushPlatformStatus.unsupported();
@@ -85,10 +91,24 @@ class PushStore extends StoreBase {
     _tokenSub = _bridge.tokenRefreshes.listen(_onTokenRefreshed);
     _platform = await _bridge.getStatus();
     if (isDisposed) return;
+    syncNativeEndpoints();
     notifyListeners();
     if (_canAutoRegister) {
       unawaited(syncConnectedDaemons());
     }
+  }
+
+  /// Syncs active daemon endpoint URLs/tokens to native Android storage so
+  /// inline notification replies and permission actions can reach daemons even
+  /// when the Flutter UI is closed.
+  void syncNativeEndpoints() {
+    if (!_bridge.isSupported || isDisposed) return;
+    final List<Map<String, String>>? endpoints = _activeEndpointConfigs?.call();
+    if (endpoints == null) return;
+    final String encoded = jsonEncode(endpoints);
+    if (encoded == _lastSyncedEndpointsJson) return;
+    _lastSyncedEndpointsJson = encoded;
+    unawaited(_bridge.syncEndpoints(endpoints));
   }
 
   Future<String?> takeInitialNotificationLink() => _bridge.takeInitialLink();
