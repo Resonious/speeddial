@@ -17,7 +17,7 @@ import 'package:speeddial_daemon/src/providers/provider_registry.dart';
 import 'package:speeddial_daemon/src/server/ws_server.dart';
 import 'package:speeddial_daemon/src/store/daemon_store.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
-import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart' hide Session;
 import 'package:test/test.dart';
 
 class _FakeMcpUpstream implements McpUpstreamConnection {
@@ -1005,6 +1005,76 @@ void main() {
       expect(daemonCalls, contains('internal.mcpStartSession'));
       expect(daemonCalls, contains('internal.mcpSendSessionMessage'));
     });
+
+    test(
+      'DaemonStore preserves createdByBuddyId and createdByBuddyName across getSession, listSessions, and updateSession',
+      () {
+        final DateTime now = DateTime.utc(2026, 12, 15, 1, 0);
+        store.insertProject(
+          Project(
+            id: 'proj-1',
+            name: 'server',
+            path: '/tmp/server',
+            addedAt: now,
+            lastActiveAt: now,
+          ),
+        );
+        final Session inserted = Session(
+          id: 'sess-buddy-1',
+          projectId: 'proj-1',
+          providerId: 'antigravity',
+          title: 'Server audit',
+          status: SessionStatus.idle,
+          model: 'gemini-4-neon',
+          cwd: '/tmp/server',
+          baseBranch: 'staging',
+          yolo: true,
+          createdByBuddyId: 'buddy-77',
+          createdByBuddyName: 'Buddy',
+          archived: false,
+          createdAt: now,
+          lastActivityAt: now,
+          updatedAt: now,
+        );
+        store.insertSession(inserted);
+
+        final Session? fetched = store.getSession(inserted.id);
+        expect(fetched, isNotNull);
+        expect(fetched!.isBuddySession, isTrue);
+        expect(fetched.createdByBuddyId, equals('buddy-77'));
+        expect(fetched.createdByBuddyName, equals('Buddy'));
+
+        final List<Session> listed = store.listSessions(projectId: 'proj-1');
+        expect(listed, hasLength(1));
+        expect(listed.single.createdByBuddyId, equals('buddy-77'));
+        expect(listed.single.createdByBuddyName, equals('Buddy'));
+
+        // Simulate SessionEngine updating status after reading from getSession.
+        final Session updated = Session(
+          id: fetched.id,
+          projectId: fetched.projectId,
+          providerId: fetched.providerId,
+          title: fetched.title,
+          status: SessionStatus.running,
+          model: fetched.model,
+          cwd: fetched.cwd,
+          baseBranch: fetched.baseBranch,
+          yolo: fetched.yolo,
+          createdByBuddyId: fetched.createdByBuddyId,
+          createdByBuddyName: fetched.createdByBuddyName,
+          archived: fetched.archived,
+          createdAt: fetched.createdAt,
+          lastActivityAt: now.add(const Duration(seconds: 5)),
+          updatedAt: now.add(const Duration(seconds: 5)),
+        );
+        store.updateSession(updated);
+
+        final Session afterUpdate = store.getSession(inserted.id)!;
+        expect(afterUpdate.status, equals(SessionStatus.running));
+        expect(afterUpdate.createdByBuddyId, equals('buddy-77'));
+        expect(afterUpdate.createdByBuddyName, equals('Buddy'));
+      },
+    );
 
     test('BuddyStore migrates legacy turns/messages CHECK constraints for sub_session', () {
       final Directory tempDir = Directory.systemTemp.createTempSync(

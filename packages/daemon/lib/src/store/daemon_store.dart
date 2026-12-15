@@ -1421,6 +1421,13 @@ class DaemonStore {
     _search.schedule();
   }
 
+  static const String _sessionColumns =
+      'id, project_id, provider_id, title, status, mode, model, '
+      'models, cwd, base_branch, thinking_level, thinking_levels, sandbox_mode, '
+      'yolo, preparing, preparation_step, short_prompt, completion_revision, '
+      'done, archived, pinned, created_by_buddy_id, created_by_buddy_name, '
+      'created_at, last_activity_at, updated_at';
+
   /// Sessions, optionally filtered by [projectId] and/or hiding archived
   /// rows, ordered by creation time (oldest first).
   List<Session> listSessions({
@@ -1428,10 +1435,7 @@ class DaemonStore {
     bool includeArchived = false,
   }) {
     final rows = _db.select(
-      'SELECT id, project_id, provider_id, title, status, mode, model, '
-      'models, cwd, base_branch, thinking_level, thinking_levels, sandbox_mode, '
-      'yolo, preparing, preparation_step, short_prompt, completion_revision, done, archived, pinned, created_at, '
-      'last_activity_at, updated_at FROM sessions '
+      'SELECT $_sessionColumns FROM sessions '
       'WHERE (? IS NULL OR project_id = ?) AND (? = 1 OR archived = 0) '
       'ORDER BY created_at ASC, id ASC',
       [projectId, projectId, includeArchived ? 1 : 0],
@@ -1559,10 +1563,7 @@ class DaemonStore {
   /// The session with [id], or null when unknown.
   Session? getSession(String id) {
     final rows = _db.select(
-      'SELECT id, project_id, provider_id, title, status, mode, model, '
-      'models, cwd, base_branch, thinking_level, thinking_levels, sandbox_mode, '
-      'yolo, preparing, preparation_step, short_prompt, completion_revision, done, archived, pinned, created_at, '
-      'last_activity_at, updated_at FROM sessions WHERE id = ?',
+      'SELECT $_sessionColumns FROM sessions WHERE id = ?',
       [id],
     );
     if (rows.isEmpty) return null;
