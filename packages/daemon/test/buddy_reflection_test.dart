@@ -399,8 +399,69 @@ void main() {
       expect(prompt, contains('ran 10 tool calls'));
       expect(prompt, contains('(2 sessions, 2x)'));
       expect(prompt, contains('/tmp/buddy.db'));
+      expect(
+        prompt,
+        contains('memos(id, key, content, expires_at, created_at, updated_at)'),
+      );
       expect(prompt, contains(kBuddyNoReplySentinel));
     });
+
+    test(
+      'buildBuddySystemPrompt omits memos schema and quota; renders active notes under Pinned',
+      () {
+        final DateTime now = DateTime.utc(2026, 12, 16, 7, 30);
+        final Buddy buddy = Buddy(
+          id: 'b1',
+          name: 'Helper',
+          providerId: 'claude',
+          dbPath: '/tmp/buddy.db',
+          createdAt: now,
+          updatedAt: now,
+        );
+
+        final String emptyPrompt = buildBuddySystemPrompt(
+          buddy: buddy,
+          memos: const <BuddyMemo>[],
+          now: now,
+        );
+        expect(emptyPrompt, isNot(contains('memos(')));
+        expect(emptyPrompt, isNot(contains('Memos (')));
+        expect(emptyPrompt, isNot(contains('Pinned:')));
+
+        final String pinnedPrompt = buildBuddySystemPrompt(
+          buddy: buddy,
+          memos: <BuddyMemo>[
+            BuddyMemo(
+              id: 7,
+              key: 'tz',
+              content: 'User is in JST',
+              createdAt: now,
+              updatedAt: now,
+            ),
+            BuddyMemo(
+              id: 8,
+              content: 'Always use --remote with wrangler d1',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ],
+          now: now,
+        );
+        expect(pinnedPrompt, isNot(contains('memos(')));
+        expect(pinnedPrompt, isNot(contains('Memos (')));
+        expect(pinnedPrompt, isNot(contains('#7')));
+        expect(pinnedPrompt, isNot(contains('updated ')));
+        expect(pinnedPrompt, contains('Pinned:\n'));
+        expect(pinnedPrompt, contains('- [tz] User is in JST'));
+        expect(
+          pinnedPrompt,
+          contains('- Always use --remote with wrangler d1'),
+        );
+
+        final String heartbeat = buildHeartbeatPrompt(now: now);
+        expect(heartbeat, isNot(contains('memos')));
+      },
+    );
   });
 
   group('BuddyEngine warm-cache reflection', () {

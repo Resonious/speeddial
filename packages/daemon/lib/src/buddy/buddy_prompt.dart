@@ -52,7 +52,7 @@ class SubSessionFinishedEvent {
 }
 
 /// Builds the brief Buddy system prompt containing identity, SQLite schema
-/// contract, reply rules, and the current active memo pad.
+/// contract, reply rules, and any active pinned notes.
 ///
 /// Delivered natively at session boot on harnesses that support system-prompt
 /// appends (Claude, Codex, Ante), or prepended to the first prompt of a fresh
@@ -72,11 +72,6 @@ String buildBuddySystemPrompt({
       ..writeln(buddy.persona.trim());
   }
 
-  final ({String rendered, int count, int bytes, bool truncated}) memoBlock =
-      _renderMemos(memos);
-  final String kbUsed = (memoBlock.bytes / 1024).toStringAsFixed(1);
-  final String kbMax = (kMaxBuddyMemosBytes / 1024).toStringAsFixed(1);
-
   out
     ..writeln()
     ..writeln('State DB (SQLite WAL): ${buddy.dbPath}')
@@ -87,10 +82,6 @@ String buildBuddySystemPrompt({
     ..writeln(
       '- messages(id, role, content, source, watcher_id, turn_id, created_at) + messages_fts: '
       'full chat history. Query when you need older context. You may also INSERT INTO messages(role, content) VALUES (\'buddy\', \'...\') to send a message directly.',
-    )
-    ..writeln(
-      '- memos(id, key, content, expires_at, created_at, updated_at): '
-      'always shown below on fresh sessions. Keep clean, concise, and up to date; prune stale memos and set expires_at on temporary ones.',
     )
     ..writeln(
       '- watchers(id, name, script, cwd, interval_seconds, timeout_seconds, match_kind, match_value, one_shot, edge_triggered, cooldown_seconds, enabled, last_output): '
@@ -104,15 +95,15 @@ String buildBuddySystemPrompt({
     )
     ..writeln(
       'On heartbeat, watcher, or sub-session notifications, skip pre-tool commentary; if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
-    )
-    ..writeln()
-    ..writeln(
-      'Memos (${memoBlock.count}/$kMaxBuddyMemos, $kbUsed/$kbMax KB)${memoBlock.truncated ? ' [truncated — prune memos]' : ''}:',
     );
-  if (memoBlock.count == 0) {
-    out.writeln('(none)');
-  } else {
-    out.write(memoBlock.rendered);
+
+  final ({String rendered, int count, int bytes, bool truncated}) memoBlock =
+      _renderMemos(memos);
+  if (memoBlock.count > 0) {
+    out
+      ..writeln()
+      ..writeln('Pinned:')
+      ..write(memoBlock.rendered);
   }
   return out.toString().trimRight();
 }
@@ -129,15 +120,10 @@ String buildBuddySystemPrompt({
       truncated = true;
       break;
     }
-    final String keyTag = memo.key != null && memo.key!.isNotEmpty
-        ? ' | ${memo.key}'
+    final String keyPrefix = memo.key != null && memo.key!.isNotEmpty
+        ? '[${memo.key}] '
         : '';
-    final String expTag = memo.expiresAt != null
-        ? ', expires ${_shortIso(memo.expiresAt!)}'
-        : '';
-    final String line =
-        '- [#${memo.id}$keyTag] ${memo.content} '
-        '(updated ${_shortIso(memo.updatedAt)}$expTag)\n';
+    final String line = '- $keyPrefix${memo.content}\n';
     final int lineBytes = utf8.encode(line).length;
     if (bytes + lineBytes > kMaxBuddyMemosBytes) {
       truncated = true;
@@ -199,7 +185,7 @@ String buildHeartbeatPrompt({required DateTime now, DateTime? lastVisibleAt}) {
       ? 'no prior messages'
       : '${_formatDuration(now.difference(lastVisibleAt))} since last message';
   return '[Heartbeat · UTC ${_shortIso(now)} · $since] '
-      'Check memos, watchers, or context if helpful. Speak only if something '
+      'Check watchers or context if helpful. Speak only if something '
       'genuinely warrants the user\'s attention; otherwise reply $kBuddyNoReplySentinel.';
 }
 
@@ -298,6 +284,12 @@ String buildReflectionPrompt({
       '(`SELECT t.provider_session_id, json_extract(e.json, \'\$.toolCall.title\'), '
       'json_extract(e.json, \'\$.toolCall.rawInput\') FROM events e JOIN turns t '
       'ON t.id = e.turn_id WHERE e.json LIKE \'%"toolCall"%\' ORDER BY e.seq DESC LIMIT 30`).',
+    )
+    ..writeln(
+      'Always-loaded table in `$dbPath`: '
+      '`memos(id, key, content, expires_at, created_at, updated_at)` '
+      '(cap: $kMaxBuddyMemos entries / ${(kMaxBuddyMemosBytes / 1024).toStringAsFixed(0)} KB; '
+      'upsert by unique `key`, prune stale entries).',
     )
     ..writeln(
       'If any of the above will recur on future fresh sessions, consolidate '
