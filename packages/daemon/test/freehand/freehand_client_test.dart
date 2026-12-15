@@ -493,4 +493,132 @@ void main() {
       'high',
     );
   });
+
+  test(
+    'overlays daemon environment onto Platform.environment for probes and metadata',
+    () async {
+      final _FakeAcp fakeAcp = _FakeAcp(
+        freehandHome: freehandHome,
+        initialConfig: <String, Object?>{
+          'provider': 'openai-chat',
+          'api_base': 'https://openrouter.ai/api/v1',
+          'api_key_env': 'OPENROUTER_API_KEY',
+          'model': 'openai/gpt-6.3-astra',
+          'reasoning_effort': 'high',
+        },
+      );
+      Map<String, String>? probeEnv;
+      Map<String, String>? metadataEnv;
+      final FreehandClient client = FreehandClient.wrap(
+        fakeAcp,
+        command: const <String>['freehand', 'acp'],
+        environment: <String, String>{
+          'FREEHAND_HOME': freehandHome,
+          'SPEEDDIAL_TEST_OVERLAY': 'from-daemon',
+        },
+        modelsProbe: (List<String> command, Map<String, String> env) async {
+          probeEnv = env;
+          return const <String>['openai/gpt-6.3-astra', 'google/gemini-4-neon'];
+        },
+        metadataPathResolver: (String executable, Map<String, String> env) {
+          metadataEnv = env;
+          return metadataPath;
+        },
+      );
+      addTearDown(client.dispose);
+
+      final created = await client.newSession(cwd: tempDir.path);
+      final AcpConfigOption modelOpt = created.configOptions.firstWhere(
+        (AcpConfigOption o) => o.category == 'model',
+      );
+      expect(modelOpt.options.map((AcpConfigOptionValue v) => v.value), <String>[
+        'openai/gpt-6.3-astra',
+        'google/gemini-4-neon',
+      ]);
+      expect(probeEnv, isNotNull);
+      expect(metadataEnv, isNotNull);
+      expect(probeEnv!['FREEHAND_HOME'], freehandHome);
+      expect(probeEnv!['SPEEDDIAL_TEST_OVERLAY'], 'from-daemon');
+      if (Platform.environment.containsKey('PATH')) {
+        expect(probeEnv!['PATH'], Platform.environment['PATH']);
+        expect(metadataEnv!['PATH'], Platform.environment['PATH']);
+      }
+      if (Platform.environment.containsKey('HOME')) {
+        expect(probeEnv!['HOME'], Platform.environment['HOME']);
+      }
+    },
+  );
+
+  test(
+    'parseModelsOutput extracts slugs from plain and display-named lines',
+    () {
+      expect(
+        FreehandClient.parseModelsOutput(
+          'openai/gpt-6.3-astra\n'
+          'claude-sonnet-4-6  (Claude Sonnet 4.6)\r\n'
+          '  gpt-5.4  (GPT-5.4 (Preview))  \n'
+          '\n'
+          'openai/gpt-6.3-astra\n',
+        ),
+        const <String>[
+          'openai/gpt-6.3-astra',
+          'claude-sonnet-4-6',
+          'gpt-5.4',
+        ],
+      );
+    },
+  );
+
+  test(
+    'default models probe runs with overlaid environment and parses display names',
+    () async {
+      final Directory binDir = Directory(p.join(tempDir.path, 'bin'))
+        ..createSync();
+      final File fakeCli = File(p.join(binDir.path, 'fake-freehand'));
+      fakeCli.writeAsStringSync(
+        '#!/bin/sh\n'
+        'if [ "\$1" = "models" ] && [ "\$SPEEDDIAL_TEST_KEY" = "ok" ]; then\n'
+        '  printf "openai/gpt-6.3-astra\\n"\n'
+        '  printf "claude-sonnet-4-6  (Claude Sonnet 4.6)\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'exit 1\n',
+      );
+      Process.runSync('chmod', <String>['+x', fakeCli.path]);
+
+      final _FakeAcp fakeAcp = _FakeAcp(
+        freehandHome: freehandHome,
+        initialConfig: <String, Object?>{
+          'provider': 'openai-chat',
+          'api_base': 'https://openrouter.ai/api/v1',
+          'api_key_env': 'OPENROUTER_API_KEY',
+          'model': 'openai/gpt-6.3-astra',
+          'reasoning_effort': 'high',
+        },
+      );
+      final String mergedPath =
+          '${binDir.path}:${Platform.environment['PATH'] ?? ''}';
+      final FreehandClient client = FreehandClient.wrap(
+        fakeAcp,
+        command: const <String>['fake-freehand', 'acp'],
+        environment: <String, String>{
+          'FREEHAND_HOME': freehandHome,
+          'PATH': mergedPath,
+          'SPEEDDIAL_TEST_KEY': 'ok',
+        },
+        metadataPathResolver: (_, _) => null,
+      );
+      addTearDown(client.dispose);
+
+      final created = await client.newSession(cwd: tempDir.path);
+      final AcpConfigOption modelOpt = created.configOptions.firstWhere(
+        (AcpConfigOption o) => o.category == 'model',
+      );
+      expect(
+        modelOpt.options.map((AcpConfigOptionValue v) => v.value),
+        const <String>['openai/gpt-6.3-astra', 'claude-sonnet-4-6'],
+      );
+    },
+    testOn: 'posix',
+  );
 }

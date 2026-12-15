@@ -159,6 +159,11 @@ class FreehandClient implements AgentClient {
 
   /// Wraps an existing [AgentClient] (typically [AcpClient], or a fake in unit
   /// tests) with Freehand model/effort synthesis and reload support.
+  ///
+  /// [environment], when provided, is overlaid onto [Platform.environment]
+  /// (matching [AcpClient.spawn] and [Process.start]'s default parent
+  /// inheritance) so daemon-managed variables extend rather than wipe out
+  /// `PATH`, `HOME`, and ambient credentials.
   FreehandClient.wrap(
     this._acp, {
     required List<String> command,
@@ -166,9 +171,10 @@ class FreehandClient implements AgentClient {
     FreehandModelsProbe? modelsProbe,
     FreehandMetadataPathResolver? metadataPathResolver,
   }) : _executable = command.isNotEmpty ? command.first : 'freehand',
-       _environment = environment == null
-           ? Map<String, String>.unmodifiable(Platform.environment)
-           : Map<String, String>.unmodifiable(environment),
+       _environment = Map<String, String>.unmodifiable(<String, String>{
+         ...Platform.environment,
+         ...?environment,
+       }),
        _modelsProbe = modelsProbe ?? _defaultModelsProbe,
        _metadataPathResolver =
            metadataPathResolver ?? _defaultMetadataPathResolver;
@@ -969,6 +975,23 @@ class FreehandClient implements AgentClient {
     return out;
   }
 
+  /// Parses `freehand models` stdout into deduplicated model slugs, stripping
+  /// the optional `  (Display Name)` suffix printed when a model's display name
+  /// differs from its slug.
+  static List<String> parseModelsOutput(String stdout) {
+    final List<String> parsed = <String>[];
+    for (final String raw in stdout.split(RegExp(r'[\r\n]+'))) {
+      final String line = raw.trim();
+      if (line.isEmpty) continue;
+      final int sep = line.indexOf('  (');
+      final String slug = sep > 0 && line.endsWith(')')
+          ? line.substring(0, sep).trim()
+          : line;
+      if (slug.isNotEmpty) parsed.add(slug);
+    }
+    return _dedupeNonEmpty(parsed);
+  }
+
   static Future<List<String>> _defaultModelsProbe(
     List<String> command,
     Map<String, String> environment,
@@ -979,12 +1002,12 @@ class FreehandClient implements AgentClient {
         command.sublist(1),
         environment: environment,
         includeParentEnvironment: false,
-      ).timeout(const Duration(seconds: 5));
+      ).timeout(const Duration(seconds: 15));
       if (result.exitCode != 0) return const <String>[];
       final String stdout = result.stdout is String
           ? result.stdout as String
           : '';
-      return _dedupeNonEmpty(stdout.split(RegExp(r'[\r\n]+')));
+      return parseModelsOutput(stdout);
     } on Object {
       return const <String>[];
     }
