@@ -75,7 +75,18 @@ void main() {
     expect(tester.getTopLeft(find.byKey(const Key('top-bar-title'))).dy,
         greaterThanOrEqualTo(kPhoneInsets.top));
 
-    // The composer (and its usage footer) clears the gesture area.
+    // The composer (including the inline Home chip in its usage footer) clears
+    // the gesture area without inflating the composer height.
+    final Finder homeChip = find.byKey(const Key('mobile-home-chip'));
+    expect(homeChip, findsOneWidget);
+    expect(
+      tester.getTopLeft(homeChip).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(find.byType(TextField)).dy),
+    );
+    expect(
+      tester.getBottomLeft(homeChip).dy,
+      lessThanOrEqualTo(size.height - kPhoneInsets.bottom),
+    );
     expect(tester.getBottomLeft(find.byType(Composer)).dy,
         lessThanOrEqualTo(size.height - kPhoneInsets.bottom));
 

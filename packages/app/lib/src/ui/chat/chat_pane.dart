@@ -29,9 +29,13 @@ import 'timeline.dart';
 /// composer. Tracks `selection.selectedSessionId` via [AppScope]; watching a
 /// session subscribes the [ChatStore] to its live event stream.
 class ChatPane extends StatefulWidget {
-  const ChatPane({super.key, this.composerFocusNode});
+  const ChatPane({super.key, this.composerFocusNode, this.mobileHomeChip});
 
   final FocusNode? composerFocusNode;
+
+  /// Optional compact Home chip placed in the center of the composer's usage
+  /// footer on narrow/mobile layouts.
+  final Widget? mobileHomeChip;
 
   @override
   State<ChatPane> createState() => _ChatPaneState();
@@ -187,6 +191,7 @@ class _ChatPaneState extends State<ChatPane> {
                 daemonId: daemonId,
                 sessionId: sessionId,
                 composerFocusNode: widget.composerFocusNode,
+                mobileHomeChip: widget.mobileHomeChip,
                 handingOff: handoff != null,
               ),
               if (handoff != null)
@@ -215,6 +220,7 @@ class _SessionSurface extends StatefulWidget {
     required this.daemonId,
     required this.sessionId,
     this.composerFocusNode,
+    this.mobileHomeChip,
     this.handingOff = false,
   });
 
@@ -222,6 +228,7 @@ class _SessionSurface extends StatefulWidget {
   final String daemonId;
   final String sessionId;
   final FocusNode? composerFocusNode;
+  final Widget? mobileHomeChip;
 
   /// A [SessionHandoff] covers the pane and does the fading itself.
   final bool handingOff;
@@ -630,6 +637,7 @@ class _SessionSurfaceState extends State<_SessionSurface> {
                 commands: _commands,
                 onSlashStarted: () => unawaited(_loadCommands()),
                 usage: usage,
+                footerCenter: widget.mobileHomeChip,
                 providerQualifiedModels: session?.providerId == 'ante',
                 model: session?.model,
                 models: session?.models ?? const <String>[],

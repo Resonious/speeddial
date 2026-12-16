@@ -380,6 +380,11 @@ class SelectionStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// True when the center pane is showing Home rather than a session or Buddy.
+  bool get isHome =>
+      _selectedDaemonId == null ||
+      (_selectedSessionId == null && _selectedBuddyId == null);
+
   /// Switches to a session in one notification. Daemon-scoped session ids can
   /// overlap, so listeners must never see a new daemon with the old id.
   void selectSession({
@@ -413,6 +418,16 @@ class SelectionStore extends ChangeNotifier {
     _selectedProjectId = null;
     _selectedSessionId = null;
     _selectedBuddyId = buddyId;
+    notifyListeners();
+  }
+
+  /// Returns to the Home view by clearing the active session and Buddy while
+  /// keeping [selectedDaemonId] and [selectedProjectId] so the Sessions rail
+  /// does not lose its place.
+  void goHome() {
+    if (_selectedSessionId == null && _selectedBuddyId == null) return;
+    _selectedSessionId = null;
+    _selectedBuddyId = null;
     notifyListeners();
   }
 

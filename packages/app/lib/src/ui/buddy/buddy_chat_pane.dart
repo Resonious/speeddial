@@ -33,6 +33,7 @@ class BuddyChatPane extends StatefulWidget {
     required this.daemonId,
     required this.buddyId,
     this.onOpenWatchers,
+    this.mobileHomeChip,
     this.attachmentPicker,
     this.clipboardImageReader,
   });
@@ -40,6 +41,10 @@ class BuddyChatPane extends StatefulWidget {
   final String daemonId;
   final String buddyId;
   final VoidCallback? onOpenWatchers;
+
+  /// Optional compact Home chip tucked below the Buddy composer on narrow
+  /// mobile layouts.
+  final Widget? mobileHomeChip;
   final AttachmentPicker? attachmentPicker;
   final ClipboardImageReader? clipboardImageReader;
 
@@ -779,7 +784,12 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                             : const SizedBox.shrink(),
                       ),
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+                      padding: EdgeInsets.fromLTRB(
+                        8,
+                        8,
+                        8,
+                        widget.mobileHomeChip == null ? 8 : 4,
+                      ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -942,6 +952,11 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                         ],
                       ),
                     ),
+                    if (widget.mobileHomeChip != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Center(child: widget.mobileHomeChip),
+                      ),
                   ],
                 ),
               ),

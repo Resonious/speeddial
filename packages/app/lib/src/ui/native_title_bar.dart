@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 /// Something the user pressed in the native title bar.
-enum NativeTitleBarAction { toggleLeft, toggleRight, cycleTheme }
+enum NativeTitleBarAction { toggleLeft, toggleRight, cycleTheme, goHome }
 
 /// Everything the native title bar shows. Equality lets [NativeTitleBar.show]
 /// skip redundant platform-channel calls when the shell rebuilds.
@@ -19,6 +19,8 @@ class NativeTitleBarState {
     required this.rightOpen,
     required this.themeMode,
     required this.dark,
+    this.atHome = true,
+    this.homeUnread = 0,
   }) : windowTitle = windowTitle ?? title;
 
   /// What the header bar shows, mid-typing during a rename.
@@ -36,6 +38,12 @@ class NativeTitleBarState {
   /// matching dark/light variant so the header bar sits with the app.
   final bool dark;
 
+  /// True when the center pane is currently showing Home.
+  final bool atHome;
+
+  /// Total unread items surfaced on Home across active daemons.
+  final int homeUnread;
+
   Map<String, Object?> toMap() => <String, Object?>{
     'title': title,
     'windowTitle': windowTitle,
@@ -45,6 +53,8 @@ class NativeTitleBarState {
     'rightOpen': rightOpen,
     'themeMode': themeMode.name,
     'dark': dark,
+    'atHome': atHome,
+    'homeUnread': homeUnread,
   };
 
   @override
@@ -57,7 +67,9 @@ class NativeTitleBarState {
       other.leftOpen == leftOpen &&
       other.rightOpen == rightOpen &&
       other.themeMode == themeMode &&
-      other.dark == dark;
+      other.dark == dark &&
+      other.atHome == atHome &&
+      other.homeUnread == homeUnread;
 
   @override
   int get hashCode => Object.hash(
@@ -69,6 +81,8 @@ class NativeTitleBarState {
     rightOpen,
     themeMode,
     dark,
+    atHome,
+    homeUnread,
   );
 }
 
@@ -125,6 +139,7 @@ class NativeTitleBar {
       'toggleLeft' => NativeTitleBarAction.toggleLeft,
       'toggleRight' => NativeTitleBarAction.toggleRight,
       'cycleTheme' => NativeTitleBarAction.cycleTheme,
+      'goHome' => NativeTitleBarAction.goHome,
       _ => null,
     };
     if (action == null) {

@@ -16,6 +16,8 @@ import 'buddy/buddy_right_panel.dart';
 import 'chat/chat_pane.dart';
 import 'chat/typed_text.dart';
 import 'connection_status_indicator.dart';
+import 'home/home_chip.dart';
+import 'home/home_pane.dart';
 import 'left/left_rail.dart';
 import 'native_title_bar.dart';
 import 'session_title_dialog.dart';
@@ -325,6 +327,12 @@ class _ShellState extends State<_Shell> {
         }
       case NativeTitleBarAction.cycleTheme:
         unawaited(_cycleThemeMode(context));
+      case NativeTitleBarAction.goHome:
+        AppScope.of(context).selection.goHome();
+        final ScaffoldState? scaffold = _narrowScaffoldKey.currentState;
+        if (scaffold != null && scaffold.isDrawerOpen) {
+          scaffold.closeDrawer();
+        }
     }
   }
 
@@ -498,6 +506,7 @@ class _ShellState extends State<_Shell> {
           deviceSlop ?? kTouchSlop,
           kTouchSlop / 2,
         );
+        final bool keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
         return TouchSlop(
           slop: kTouchSlop,
           child: Scaffold(
@@ -543,7 +552,11 @@ class _ShellState extends State<_Shell> {
               child: _CenterPane(
                 chatPaneKey: _chatPaneKey,
                 composerFocusNode: _composerFocusNode,
-                onOpenWatchers: () => _openRightSheet(context, initialBuddyTab: 1),
+                mobileHomeChip: flutterTopBar && !keyboardOpen
+                    ? const MobileHomeChip()
+                    : null,
+                onOpenWatchers: () =>
+                    _openRightSheet(context, initialBuddyTab: 1),
               ),
             ),
           ),
@@ -578,11 +591,13 @@ class _CenterPane extends StatelessWidget {
     required this.chatPaneKey,
     required this.composerFocusNode,
     required this.onOpenWatchers,
+    this.mobileHomeChip,
   });
 
   final GlobalKey chatPaneKey;
   final FocusNode composerFocusNode;
   final VoidCallback onOpenWatchers;
+  final Widget? mobileHomeChip;
 
   @override
   Widget build(BuildContext context) {
@@ -598,11 +613,13 @@ class _CenterPane extends StatelessWidget {
             daemonId: daemonId,
             buddyId: buddyId,
             onOpenWatchers: onOpenWatchers,
+            mobileHomeChip: mobileHomeChip,
           );
         }
         return ChatPane(
           key: chatPaneKey,
           composerFocusNode: composerFocusNode,
+          mobileHomeChip: mobileHomeChip,
         );
       },
     );
@@ -713,6 +730,8 @@ class _DesktopTopBar extends StatelessWidget {
                 icon: Icon(leftOpen ? Icons.menu_open : Icons.menu),
                 onPressed: onToggleLeft,
               ),
+              const _DesktopHomeButton(),
+              const SizedBox(width: 6),
               Expanded(
                 child: _TopBarTitle(
                   style: textTheme.titleMedium?.copyWith(
@@ -738,6 +757,64 @@ class _DesktopTopBar extends StatelessWidget {
     );
   }
 }
+
+/// Top-bar Home button on the wide desktop layout: highlights when Home is
+/// showing and carries an unread badge for finished/waiting sessions and
+/// unread Buddy messages across all active daemons.
+class _DesktopHomeButton extends StatelessWidget {
+  const _DesktopHomeButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[
+        data.selection,
+        data.connections,
+        data.sessions,
+        data.buddies,
+        data.settings,
+      ]),
+      builder: (BuildContext context, Widget? _) {
+        final bool atHome = data.selection.isHome;
+        final int unread = homeUnreadCount(data);
+        final bool dormant = homeAllOutOfReach(data);
+        final Color activeTone = dormant ? scheme.onSurface : scheme.primary;
+        return IconButton(
+          key: const Key('desktop-home-button'),
+          tooltip: unread > 0 ? 'Home ($unread unread)' : 'Home',
+          isSelected: atHome,
+          constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+          padding: EdgeInsets.zero,
+          style: IconButton.styleFrom(
+            shape: const RoundedRectangleBorder(
+              borderRadius: BorderRadius.all(Radius.circular(8)),
+            ),
+            backgroundColor: atHome
+                ? activeTone.withValues(alpha: 0.14)
+                : null,
+            foregroundColor: atHome ? activeTone : null,
+          ),
+          icon: Badge(
+            key: const Key('desktop-home-unread-badge'),
+            isLabelVisible: unread > 0,
+            offset: const Offset(4, -4),
+            backgroundColor: dormant
+                ? scheme.surfaceContainerHighest
+                : scheme.primary,
+            textColor: dormant ? scheme.onSurfaceVariant : scheme.onPrimary,
+            label: Text(_formatBadgeCount(unread)),
+            child: Icon(atHome ? Icons.home : Icons.home_outlined, size: 20),
+          ),
+          onPressed: data.selection.goHome,
+        );
+      },
+    );
+  }
+}
+
+String _formatBadgeCount(int count) => count > 99 ? '99+' : '$count';
 
 /// Cycles the persisted theme mode: system → light → dark. Lives in the
 /// top bar of both layouts.
@@ -861,6 +938,7 @@ class _NativeTitleBarSyncState extends State<_NativeTitleBarSync>
       listenable: Listenable.merge(<Listenable>[
         data.selection,
         data.sessions,
+        data.buddies,
         data.connections,
         data.settings,
       ]),
@@ -880,6 +958,8 @@ class _NativeTitleBarSyncState extends State<_NativeTitleBarSync>
             rightOpen: widget.rightOpen,
             themeMode: data.settings.themeMode,
             dark: Theme.of(context).brightness == Brightness.dark,
+            atHome: data.selection.isHome,
+            homeUnread: homeUnreadCount(data),
           ),
         );
         return child!;

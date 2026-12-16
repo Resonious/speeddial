@@ -106,6 +106,8 @@ void main() {
     expect(updates.last['leftOpen'], isTrue);
     expect(updates.last['rightOpen'], isTrue);
     expect(updates.last['themeMode'], 'system');
+    expect(updates.last['atHome'], isTrue);
+    expect(updates.last['homeUnread'], 0);
 
     await press(tester, 'toggleLeft');
     expect(find.byType(LeftRail), findsNothing);
@@ -212,6 +214,15 @@ void main() {
     final Object? other = data.sessions.byId('sess-2')?.title;
     expect(other, isNotNull);
     expect(updates.last['title'], other);
+    expect(updates.last['atHome'], isFalse);
+
+    // Pressing Home in the native title bar returns to Home while keeping the
+    // selected daemon intact.
+    await press(tester, 'goHome');
+    expect(data.selection.isHome, isTrue);
+    expect(data.selection.selectedDaemonId, 'fake');
+    expect(updates.last['atHome'], isTrue);
+    expect(updates.last['title'], 'SpeedDial');
     await tester.pump(const Duration(milliseconds: 5));
   });
 }

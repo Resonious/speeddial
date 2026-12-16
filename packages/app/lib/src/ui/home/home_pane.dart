@@ -509,6 +509,35 @@ class _HomePaneState extends State<HomePane> {
   }
 }
 
+/// Total unread items surfaced on Home across all active daemons: finished or
+/// permission-waiting sessions (honouring `hideBuddySessions`) plus unread
+/// Buddy messages.
+int homeUnreadCount(AppData data) {
+  final List<DaemonEndpoint> endpoints = data.connections.activeEndpoints;
+  if (endpoints.isEmpty) return 0;
+  final Set<String> daemonIds = <String>{
+    for (final DaemonEndpoint endpoint in endpoints) endpoint.id,
+  };
+  final int unreadSessions = _HomePaneState._unread(data, daemonIds).length;
+  int buddyMessages = 0;
+  for (final DaemonEndpoint endpoint in endpoints) {
+    for (final Buddy buddy in data.buddies.buddiesFor(endpoint.id)) {
+      buddyMessages += buddy.unreadCount;
+    }
+  }
+  return unreadSessions + buddyMessages;
+}
+
+/// True when no active daemon can currently be reached.
+bool homeAllOutOfReach(AppData data) {
+  final List<DaemonEndpoint> endpoints = data.connections.activeEndpoints;
+  return endpoints.isEmpty ||
+      endpoints.every(
+        (DaemonEndpoint endpoint) =>
+            data.connections.statusOf(endpoint.id).outOfReach,
+      );
+}
+
 @immutable
 class _HomeBuddy {
   const _HomeBuddy(this.daemonId, this.buddy);

@@ -113,6 +113,7 @@ class Composer extends StatefulWidget {
     this.sessionControls,
     this.providerQualifiedModels = false,
     this.usage,
+    this.footerCenter,
     this.model,
     this.models = const <String>[],
     this.onModelChanged,
@@ -159,6 +160,10 @@ class Composer extends StatefulWidget {
 
   /// Latest context measurements and cost. The footer always reserves a line.
   final UsageInfo? usage;
+
+  /// Optional compact control (such as the mobile Home chip) placed in the
+  /// open middle of the usage footer row without adding vertical height.
+  final Widget? footerCenter;
 
   /// Current model id: the picker's highlight when contained in [models],
   /// otherwise shown as static text (or as the picker button's label).
@@ -899,7 +904,7 @@ class _ComposerState extends State<Composer>
               ),
             ),
           ),
-          _UsageFooter(usage: widget.usage),
+          _UsageFooter(usage: widget.usage, center: widget.footerCenter),
         ],
       ),
     );
@@ -1170,9 +1175,10 @@ class _ControlsRow extends StatelessWidget {
 }
 
 class _UsageFooter extends StatelessWidget {
-  const _UsageFooter({required this.usage});
+  const _UsageFooter({required this.usage, this.center});
 
   final UsageInfo? usage;
+  final Widget? center;
 
   @override
   Widget build(BuildContext context) {
@@ -1191,6 +1197,8 @@ class _UsageFooter extends StatelessWidget {
         ? (used * 100 / limit).toStringAsFixed(1)
         : null;
     final String? cost = usage?.cost;
+    final bool hasCost = cost != null && cost.isNotEmpty;
+    final Widget? centerWidget = center;
 
     // Reserve the same line even before usage arrives or when a provider only
     // reports turn totals. Width changes must never add a second line. Scale
@@ -1201,45 +1209,150 @@ class _UsageFooter extends StatelessWidget {
               style.height! +
           6,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+        padding: EdgeInsets.fromLTRB(
+          12,
+          0,
+          12,
+          centerWidget == null ? 6 : 2,
+        ),
         child: DefaultTextStyle(
           style: style,
           maxLines: 1,
           softWrap: false,
           overflow: TextOverflow.ellipsis,
           child: LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) => Row(
-              children: <Widget>[
-                Expanded(
-                  child: hasContext
-                      ? Tooltip(
-                          message: 'Context: $used / $limit tokens ($percent%)',
-                          child: Text(
-                            'Context ${compactTokens(used)} / '
-                            '${compactTokens(limit)} · $percent%',
-                          ),
-                        )
-                      : const SizedBox.shrink(),
+            builder: (BuildContext context, BoxConstraints constraints) {
+              if (centerWidget != null && !hasContext && !hasCost) {
+                return Center(child: centerWidget);
+              }
+              final Widget contextLabel = hasContext
+                  ? Tooltip(
+                      message: 'Context: $used / $limit tokens ($percent%)',
+                      child: Text(
+                        'Context ${compactTokens(used)} / '
+                        '${compactTokens(limit)} · $percent%',
+                      ),
+                    )
+                  : const SizedBox.shrink();
+              final Widget? costLabel = hasCost
+                  ? ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth:
+                            constraints.maxWidth *
+                            (centerWidget == null ? 0.35 : 0.28),
+                      ),
+                      child: Tooltip(
+                        message: 'Estimated cost: \$$cost',
+                        child: Text('≈ \$$cost'),
+                      ),
+                    )
+                  : null;
+              if (centerWidget == null) {
+                return Row(
+                  children: <Widget>[
+                    Expanded(child: contextLabel),
+                    if (costLabel != null) ...<Widget>[
+                      const SizedBox(width: 8),
+                      costLabel,
+                    ],
+                  ],
+                );
+              }
+              return CustomMultiChildLayout(
+                delegate: _UsageFooterLayoutDelegate(
+                  hasContext: hasContext,
+                  hasCost: hasCost,
                 ),
-                if (cost != null && cost.isNotEmpty) ...<Widget>[
-                  const SizedBox(width: 8),
-                  ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: constraints.maxWidth * 0.35,
-                    ),
-                    child: Tooltip(
-                      message: 'Estimated cost: \$$cost',
-                      child: Text('≈ \$$cost'),
-                    ),
-                  ),
+                children: <Widget>[
+                  if (hasContext)
+                    LayoutId(id: _UsageFooterSlot.context, child: contextLabel),
+                  LayoutId(id: _UsageFooterSlot.center, child: centerWidget),
+                  if (costLabel != null)
+                    LayoutId(id: _UsageFooterSlot.cost, child: costLabel),
                 ],
-              ],
-            ),
+              );
+            },
           ),
         ),
       ),
     );
   }
+}
+
+enum _UsageFooterSlot { context, center, cost }
+
+/// Places the context label on the left, the cost on the right, and keeps the
+/// compact center control dead-center whenever it fits — only nudging it into
+/// the open gap before truncating the context label.
+class _UsageFooterLayoutDelegate extends MultiChildLayoutDelegate {
+  _UsageFooterLayoutDelegate({
+    required this.hasContext,
+    required this.hasCost,
+  });
+
+  final bool hasContext;
+  final bool hasCost;
+
+  static const double _gap = 6;
+
+  @override
+  void performLayout(Size size) {
+    final Size centerSize = layoutChild(
+      _UsageFooterSlot.center,
+      BoxConstraints.loose(size),
+    );
+    final Size costSize = hasCost
+        ? layoutChild(
+            _UsageFooterSlot.cost,
+            BoxConstraints(
+              maxWidth: math.max(0, size.width - centerSize.width - _gap),
+              maxHeight: size.height,
+            ),
+          )
+        : Size.zero;
+    final double leftReserve = hasCost ? costSize.width + _gap : 0;
+    final double maxContextWidth = math.max(
+      0,
+      size.width - centerSize.width - leftReserve - (hasContext ? _gap : 0),
+    );
+    final Size contextSize = hasContext
+        ? layoutChild(
+            _UsageFooterSlot.context,
+            BoxConstraints(maxWidth: maxContextWidth, maxHeight: size.height),
+          )
+        : Size.zero;
+
+    if (hasContext) {
+      positionChild(
+        _UsageFooterSlot.context,
+        Offset(0, (size.height - contextSize.height) / 2),
+      );
+    }
+    if (hasCost) {
+      positionChild(
+        _UsageFooterSlot.cost,
+        Offset(
+          size.width - costSize.width,
+          (size.height - costSize.height) / 2,
+        ),
+      );
+    }
+    final double minCenterX = hasContext ? contextSize.width + _gap : 0;
+    final double maxCenterX = math.max(
+      minCenterX,
+      size.width - costSize.width - centerSize.width - (hasCost ? _gap : 0),
+    );
+    final double idealCenterX = (size.width - centerSize.width) / 2;
+    final double centerX = idealCenterX.clamp(minCenterX, maxCenterX);
+    positionChild(
+      _UsageFooterSlot.center,
+      Offset(centerX, (size.height - centerSize.height) / 2),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_UsageFooterLayoutDelegate oldDelegate) =>
+      oldDelegate.hasContext != hasContext || oldDelegate.hasCost != hasCost;
 }
 
 /// Horizontally scrollable row of pending-attachment chips, shown above the

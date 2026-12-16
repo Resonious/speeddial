@@ -512,8 +512,14 @@ lib/src/state/               stores: ConnectionsStore (daemon add/remove/connect
                              error; superseded lookups cannot replace selection.
 lib/src/ui/shell.dart        responsive shell: >=1000px → three columns (left rail
                              draggable from 240–480px, chat flexible, right 360;
-                             side panes collapsible); <1000px →
-                             chat full-screen, left = Drawer, right = ModalBottomSheet.
+                             side panes collapsible) with a top-bar Home button
+                             (mirrored into Linux's GTK header bar) showing Home
+                             state and cross-daemon unread count; <1000px →
+                             chat full-screen, left = Drawer, right = ModalBottomSheet,
+                             and a tiny bottom Home chip (`home/home_chip.dart`,
+                             with the same unread badge) placed inline in the
+                             composer's usage footer (and tucked below the Buddy
+                             composer) while the keyboard is closed.
                              On mobile, right swipes across the full session width
                              reveal the left drawer using its native drag transition.
                              The chat gets a shorter touch slop than the drawer so

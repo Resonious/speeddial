@@ -14,6 +14,9 @@ struct TitleBar {
   FlMethodChannel* channel;
   GtkWidget* left_button;
   gulong left_handler;
+  GtkWidget* home_button;
+  GtkWidget* home_badge_label;
+  gulong home_handler;
   GtkWidget* right_button;
   gulong right_handler;
   GtkWidget* theme_button;
@@ -46,6 +49,13 @@ void left_toggled_cb(GtkToggleButton* button, gpointer user_data) {
   set_toggle(GTK_WIDGET(button), self->left_handler,
              !gtk_toggle_button_get_active(button));
   send(self, "toggleLeft");
+}
+
+void home_toggled_cb(GtkToggleButton* button, gpointer user_data) {
+  TitleBar* self = static_cast<TitleBar*>(user_data);
+  set_toggle(GTK_WIDGET(button), self->home_handler,
+             !gtk_toggle_button_get_active(button));
+  send(self, "goHome");
 }
 
 void right_toggled_cb(GtkToggleButton* button, gpointer user_data) {
@@ -85,6 +95,25 @@ void build_controls(TitleBar* self) {
   self->left_handler = g_signal_connect(self->left_button, "toggled",
                                         G_CALLBACK(left_toggled_cb), self);
   gtk_header_bar_pack_start(bar, self->left_button);
+
+  self->home_button = gtk_toggle_button_new();
+  GtkWidget* home_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+  GtkWidget* home_image =
+      gtk_image_new_from_icon_name("go-home-symbolic", GTK_ICON_SIZE_BUTTON);
+  self->home_badge_label = gtk_label_new(nullptr);
+  gtk_widget_set_no_show_all(self->home_badge_label, TRUE);
+  gtk_box_pack_start(GTK_BOX(home_box), home_image, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(home_box), self->home_badge_label, FALSE, FALSE,
+                     0);
+  gtk_container_add(GTK_CONTAINER(self->home_button), home_box);
+  gtk_style_context_add_class(
+      gtk_widget_get_style_context(self->home_button), "image-button");
+  gtk_widget_set_tooltip_text(self->home_button, "Home");
+  gtk_widget_set_valign(self->home_button, GTK_ALIGN_CENTER);
+  make_unfocusable(self->home_button);
+  self->home_handler = g_signal_connect(self->home_button, "toggled",
+                                        G_CALLBACK(home_toggled_cb), self);
+  gtk_header_bar_pack_start(bar, self->home_button);
 
   // pack_end fills from the right edge inwards.
   self->right_button =
@@ -146,6 +175,7 @@ gboolean lookup_bool(FlValue* map, const char* key) {
 gboolean attach(TitleBar* self) {
   if (self->header_bar == nullptr) return FALSE;
   gtk_widget_show_all(self->left_button);
+  gtk_widget_show_all(self->home_button);
   gtk_widget_show_all(self->right_button);
   gtk_widget_show_all(self->theme_button);
   gtk_widget_show(self->subtitle_label);
@@ -174,6 +204,27 @@ void update(TitleBar* self, FlValue* args) {
 
   set_toggle(self->left_button, self->left_handler,
              lookup_bool(args, "leftOpen"));
+  set_toggle(self->home_button, self->home_handler,
+             lookup_bool(args, "atHome"));
+  FlValue* home_unread_value = lookup(args, "homeUnread", FL_VALUE_TYPE_INT);
+  const int64_t home_unread =
+      home_unread_value == nullptr ? 0 : fl_value_get_int(home_unread_value);
+  if (home_unread > 0) {
+    g_autofree gchar* count =
+        home_unread > 99
+            ? g_strdup("99+")
+            : g_strdup_printf("%" G_GINT64_FORMAT, home_unread);
+    g_autofree gchar* badge =
+        g_markup_printf_escaped("<small><b>%s</b></small>", count);
+    gtk_label_set_markup(GTK_LABEL(self->home_badge_label), badge);
+    gtk_widget_show(self->home_badge_label);
+    g_autofree gchar* tooltip = g_strdup_printf(
+        "Home (%" G_GINT64_FORMAT " unread)", home_unread);
+    gtk_widget_set_tooltip_text(self->home_button, tooltip);
+  } else {
+    gtk_widget_hide(self->home_badge_label);
+    gtk_widget_set_tooltip_text(self->home_button, "Home");
+  }
   set_toggle(self->right_button, self->right_handler,
              lookup_bool(args, "rightOpen"));
 

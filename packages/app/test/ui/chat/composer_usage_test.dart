@@ -118,6 +118,88 @@ void main() {
     expect(find.text('Context 0 / 256k · 0.0%'), findsOneWidget);
   });
 
+  testWidgets(
+    'inline footer center chip fits inside usage footer without adding height',
+    (WidgetTester tester) async {
+      addTearDown(tester.view.reset);
+      for (final double scale in <double>[1, 2]) {
+        for (final double width in <double>[390, 320]) {
+          tester.view.physicalSize = Size(width, 800);
+          tester.view.devicePixelRatio = 1;
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildSpeedDialTheme(),
+              builder: (BuildContext context, Widget? child) => MediaQuery(
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: TextScaler.linear(scale)),
+                child: child!,
+              ),
+              home: Scaffold(
+                body: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Composer(
+                    status: SessionStatus.idle,
+                    usage: _usage,
+                    onSend: (_, _) async {},
+                    onStop: () {},
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final double baselineHeight = tester
+              .getSize(find.byType(Composer))
+              .height;
+
+          for (final UsageInfo? usage in <UsageInfo?>[
+            null,
+            _usage,
+            const UsageInfo(
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              contextUsedTokens: 1234567,
+              contextLimitTokens: 2000000,
+              cost: '1234567.123456789',
+            ),
+          ]) {
+            await tester.pumpWidget(
+              MaterialApp(
+                theme: buildSpeedDialTheme(),
+                builder: (BuildContext context, Widget? child) => MediaQuery(
+                  data: MediaQuery.of(
+                    context,
+                  ).copyWith(textScaler: TextScaler.linear(scale)),
+                  child: child!,
+                ),
+                home: Scaffold(
+                  body: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Composer(
+                      status: SessionStatus.idle,
+                      usage: usage,
+                      footerCenter: const Text(
+                        'Home 3',
+                        style: TextStyle(fontSize: 10.5, height: 1.15),
+                      ),
+                      onSend: (_, _) async {},
+                      onStop: () {},
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(tester.getSize(find.byType(Composer)).height, baselineHeight);
+            expect(tester.takeException(), isNull);
+          }
+        }
+      }
+    },
+  );
+
   for (final Brightness brightness in Brightness.values) {
     for (final double scale in <double>[1, 2]) {
       testWidgets(

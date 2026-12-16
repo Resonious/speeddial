@@ -7,6 +7,7 @@ import 'package:speeddial_app/main.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/ui/chat/chat_pane.dart';
+import 'package:speeddial_app/src/ui/chat/composer.dart';
 import 'package:speeddial_app/src/ui/connection_status_indicator.dart';
 import 'package:speeddial_app/src/ui/home/home_pane.dart';
 import 'package:speeddial_app/src/ui/left/left_rail.dart';
@@ -743,4 +744,323 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
     },
   );
+
+  testWidgets(
+    'desktop: Home button shows cross-daemon unread badge and returns to Home',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final DateTime now = DateTime.utc(2026, 12, 16, 12);
+      final _HomeNavFake daemonA = _HomeNavFake(
+        extraSessions: <Session>[
+          _navSession('s-done', 'Done session', done: true, at: now),
+          _navSession(
+            's-buddy-done',
+            'Buddy done session',
+            done: true,
+            buddyName: 'Ops Buddy',
+            at: now,
+          ),
+        ],
+        buddies: <Buddy>[_navBuddy('b-a', 'Ops Buddy', unread: 2, at: now)],
+      );
+      final _HomeNavFake daemonB = _HomeNavFake(
+        extraSessions: <Session>[
+          _navSession(
+            's-wait',
+            'Needs permission',
+            status: SessionStatus.waitingPermission,
+            at: now,
+          ),
+        ],
+        buddies: <Buddy>[_navBuddy('b-b', 'Release Buddy', unread: 1, at: now)],
+      );
+      final AppData data = AppData()
+        ..registerClient('a', daemonA)
+        ..registerClient('b', daemonB);
+      await data.connections.addEndpoint(
+        id: 'a',
+        name: 'Daemon A',
+        url: 'fake://a',
+        token: '',
+      );
+      await data.connections.addEndpoint(
+        id: 'b',
+        name: 'Daemon B',
+        url: 'fake://b',
+        token: '',
+      );
+      await data.projects.refresh('a');
+      await data.sessions.refresh('a');
+      await data.buddies.refresh('a');
+      await data.projects.refresh('b');
+      await data.sessions.refresh('b');
+      await data.buddies.refresh('b');
+      addTearDown(data.dispose);
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(SpeedDialApp(data: data));
+      // A permission-waiting session on Home runs a repeating chime glyph, so
+      // pump explicitly rather than waiting for settle.
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+
+      final Finder homeButton = find.byKey(const Key('desktop-home-button'));
+      final Finder homeBadge = find.byKey(
+        const Key('desktop-home-unread-badge'),
+      );
+      expect(homeButton, findsOneWidget);
+      expect(find.byKey(const Key('mobile-home-chip')), findsNothing);
+      expect(tester.widget<IconButton>(homeButton).isSelected, isTrue);
+      // 2 unread sessions on A + 2 Buddy messages on A + 1 waiting on B + 1
+      // Buddy message on B = 6.
+      expect(tester.widget<Badge>(homeBadge).isLabelVisible, isTrue);
+      expect(
+        find.descendant(of: homeBadge, matching: find.text('6')),
+        findsOneWidget,
+      );
+
+      // Hiding Buddy sessions drops the Buddy-created session from the count.
+      await data.settings.setHideBuddySessions(true);
+      await tester.pump();
+      expect(
+        find.descendant(of: homeBadge, matching: find.text('5')),
+        findsOneWidget,
+      );
+
+      // Opening a session clears the active state; tapping Home returns to Home
+      // while preserving selectedDaemonId and selectedProjectId.
+      data.selection.selectSession(
+        daemonId: 'a',
+        projectId: 'proj-demo',
+        sessionId: 'sess-1',
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(HomePane), findsNothing);
+      expect(tester.widget<IconButton>(homeButton).isSelected, isFalse);
+
+      await tester.tap(homeButton);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(HomePane), findsOneWidget);
+      expect(data.selection.selectedDaemonId, 'a');
+      expect(data.selection.selectedProjectId, 'proj-demo');
+      expect(data.selection.selectedSessionId, isNull);
+      expect(tester.widget<IconButton>(homeButton).isSelected, isTrue);
+
+      // Works from a Buddy conversation too.
+      data.selection.selectBuddy(daemonId: 'b', buddyId: 'b-b');
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(HomePane), findsNothing);
+
+      await tester.tap(homeButton);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(HomePane), findsOneWidget);
+      expect(data.selection.selectedBuddyId, isNull);
+      expect(data.selection.selectedDaemonId, 'b');
+
+      // Out-of-reach daemons cool the badge from ember to neutral.
+      data.connections.setStatus('a', ConnectionStatus.reconnecting);
+      data.connections.setStatus('b', ConnectionStatus.failed);
+      await tester.pump();
+      final ColorScheme scheme = Theme.of(
+        tester.element(homeButton),
+      ).colorScheme;
+      expect(
+        tester.widget<Badge>(homeBadge).backgroundColor,
+        scheme.surfaceContainerHighest,
+      );
+    },
+  );
+
+  testWidgets(
+    'mobile: bottom Home chip sits below composer, hides on Home/keyboard, and returns to Home',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final DateTime now = DateTime.utc(2026, 12, 16, 12);
+      final _HomeNavFake fake = _HomeNavFake(
+        extraSessions: <Session>[
+          _navSession('s-done', 'Finished task', done: true, at: now),
+        ],
+        buddies: <Buddy>[_navBuddy('b-ops', 'Ops Buddy', unread: 2, at: now)],
+      );
+      final AppData data = AppData()..registerClient('fake', fake);
+      await data.connections.addEndpoint(
+        id: 'fake',
+        name: 'Fake daemon',
+        url: 'fake://local',
+        token: '',
+      );
+      await data.projects.refresh('fake');
+      await data.sessions.refresh('fake');
+      await data.buddies.refresh('fake');
+      data.selection.selectedDaemonId = 'fake';
+      addTearDown(data.dispose);
+      addTearDown(
+        TestWidgetsFlutterBinding
+            .instance
+            .platformDispatcher
+            .clearAccessibilityFeaturesTestValue,
+      );
+
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(SpeedDialApp(data: data));
+      await tester.pumpAndSettle();
+
+      // Hidden while already on Home; desktop Home button is not shown.
+      final Finder chip = find.byKey(const Key('mobile-home-chip'));
+      final Finder badge = find.byKey(const Key('mobile-home-unread-badge'));
+      expect(find.byKey(const Key('desktop-home-button')), findsNothing);
+      expect(chip, findsNothing);
+
+      // Opening a session reveals the chip inline inside the composer's usage
+      // footer with the combined unread count (1 finished session + 2 Buddy
+      // messages = 3) without inflating the composer's height.
+      data.selection.selectSession(
+        daemonId: 'fake',
+        projectId: 'proj-demo',
+        sessionId: 'sess-1',
+      );
+      await tester.pumpAndSettle();
+      expect(chip, findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.text('3')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getTopLeft(chip).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(messageInput()).dy),
+      );
+      final double composerHeightWithChip =
+          tester.getSize(find.byType(Composer)).height;
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Opening the soft keyboard hides the chip immediately without changing
+      // the composer's vertical height.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump();
+      expect(chip, findsNothing);
+      expect(
+        tester.getSize(find.byType(Composer)).height,
+        composerHeightWithChip,
+      );
+
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(chip, findsOneWidget);
+
+      // Tapping the chip returns to Home and hides the chip.
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+      expect(find.byType(HomePane), findsOneWidget);
+      expect(chip, findsNothing);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Opening a Buddy also shows the chip tucked below the Buddy composer.
+      data.selection.selectBuddy(daemonId: 'fake', buddyId: 'b-ops');
+      await tester.pumpAndSettle();
+      expect(chip, findsOneWidget);
+      expect(
+        tester.getTopLeft(chip).dy,
+        greaterThanOrEqualTo(
+          tester
+              .getBottomLeft(find.byKey(const Key('buddy-composer-input')))
+              .dy,
+        ),
+      );
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
 }
+
+class _HomeNavFake extends FakeDaemonClient {
+  _HomeNavFake({
+    this.extraSessions = const <Session>[],
+    this.buddies = const <Buddy>[],
+  }) : super(eventDelay: const Duration(milliseconds: 1));
+
+  final List<Session> extraSessions;
+  final List<Buddy> buddies;
+
+  @override
+  Future<List<Session>> listSessions({
+    String? projectId,
+    bool includeArchived = false,
+  }) async => <Session>[
+    ...await super.listSessions(
+      projectId: projectId,
+      includeArchived: includeArchived,
+    ),
+    ...extraSessions,
+  ];
+
+  @override
+  Future<List<Buddy>> listBuddies() async => buddies;
+}
+
+Session _navSession(
+  String id,
+  String title, {
+  required DateTime at,
+  bool done = false,
+  SessionStatus status = SessionStatus.idle,
+  String? buddyName,
+}) => Session(
+  id: id,
+  projectId: 'proj-demo',
+  providerId: 'claude',
+  title: title,
+  status: status,
+  model: null,
+  cwd: '/demo',
+  baseBranch: null,
+  yolo: false,
+  archived: false,
+  done: done,
+  completionRevision: done ? 1 : 0,
+  createdByBuddyId: buddyName == null ? null : 'buddy-x',
+  createdByBuddyName: buddyName,
+  createdAt: at,
+  updatedAt: at,
+);
+
+Buddy _navBuddy(
+  String id,
+  String name, {
+  required DateTime at,
+  int unread = 0,
+}) => Buddy(
+  id: id,
+  name: name,
+  persona: '',
+  providerId: 'claude',
+  model: null,
+  models: const <String>[],
+  thinkingLevel: null,
+  thinkingLevels: const <String>[],
+  heartbeatMinutes: 60,
+  sessionIdleMinutes: 30,
+  maxContextTokens: 100000,
+  maxSessionTurns: 20,
+  quietHoursStart: null,
+  quietHoursEnd: null,
+  autoApproveWatchers: false,
+  paused: false,
+  status: BuddyStatus.idle,
+  dbPath: '/demo/buddy.db',
+  unreadCount: unread,
+  pendingWatcherApprovals: 0,
+  activeWatcherCount: 0,
+  memoCount: 0,
+  createdAt: at,
+  updatedAt: at,
+);
