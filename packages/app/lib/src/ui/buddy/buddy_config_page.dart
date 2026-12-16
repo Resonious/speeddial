@@ -4,6 +4,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
 import '../toast.dart';
+import 'buddy_color.dart';
 
 /// Create or configure a Buddy on a specific daemon.
 ///
@@ -48,6 +49,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
   String? _loadError;
 
   String? _providerId;
+  String? _color;
   String? _model;
   List<String> _advertisedModels = const <String>[];
   String? _thinkingLevel;
@@ -65,6 +67,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     final Buddy? b = widget.existing;
     _nameController = TextEditingController(text: b?.name ?? '');
     _personaController = TextEditingController(text: b?.persona ?? '');
+    _color = b?.color;
     _providerId = b?.providerId;
     _model = b?.model;
     _advertisedModels = b?.models ?? const <String>[];
@@ -256,6 +259,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
           widget.daemonId,
           name: _nameController.text.trim(),
           persona: _personaController.text.trim(),
+          color: _color,
           providerId: providerId,
           model: effectiveModel,
           thinkingLevel: _thinkingLevel,
@@ -276,6 +280,8 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
           widget.existing!.id,
           name: _nameController.text.trim(),
           persona: _personaController.text.trim(),
+          clearColor: _color == null,
+          color: _color,
           providerId: providerId,
           clearModel: effectiveModel == null,
           model: effectiveModel,
@@ -399,6 +405,11 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
                 }
                 return null;
               },
+            ),
+            const SizedBox(height: 16),
+            BuddyColorPicker(
+              value: _color,
+              onChanged: (String? next) => setState(() => _color = next),
             ),
             const SizedBox(height: 16),
             TextFormField(

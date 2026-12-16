@@ -2895,6 +2895,14 @@ class SpeedDialServer {
     final String name = _requiredString(params, 'name');
     final String providerId = _requiredString(params, 'providerId');
     final String persona = params['persona'] as String? ?? '';
+    final Object? rawColor = params['color'];
+    if (rawColor != null && rawColor is! String) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'color must be a string or null',
+      );
+    }
+    final String? color = rawColor as String?;
     final String? model = params['model'] as String?;
     final String? thinkingLevel = params['thinkingLevel'] as String?;
     final String? subSessionProviderId =
@@ -2921,6 +2929,7 @@ class SpeedDialServer {
       name: name,
       providerId: providerId,
       persona: persona,
+      color: color,
       model: model,
       thinkingLevel: thinkingLevel,
       subSessionProviderId: subSessionProviderId,
@@ -2939,6 +2948,14 @@ class SpeedDialServer {
 
   Future<Object?> _buddiesUpdate(Map<String, Object?> params) async {
     final String buddyId = _requiredString(params, 'buddyId');
+    final Object? rawColor = params['color'];
+    if (rawColor != null && rawColor is! String) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'color must be a string or null',
+      );
+    }
+    final bool clearColor = params.containsKey('color') && rawColor == null;
     final bool clearModel =
         params.containsKey('model') && params['model'] == null;
     final bool clearThinking =
@@ -2961,6 +2978,8 @@ class SpeedDialServer {
       buddyId,
       name: params['name'] as String?,
       persona: params['persona'] as String?,
+      clearColor: clearColor,
+      color: rawColor as String?,
       providerId: params['providerId'] as String?,
       clearModel: clearModel,
       model: params['model'] as String?,

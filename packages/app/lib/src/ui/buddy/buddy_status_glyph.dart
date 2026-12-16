@@ -24,6 +24,7 @@ class BuddyStatusGlyph extends StatelessWidget {
     this.size = 16,
     this.dormant = false,
     this.glow = false,
+    this.color,
   });
 
   final BuddyStatus status;
@@ -32,6 +33,9 @@ class BuddyStatusGlyph extends StatelessWidget {
 
   /// Warm light around the flame; for the larger, empty-chat Buddy.
   final bool glow;
+
+  /// Optional Buddy-configured flame color (`null` uses the theme's ember).
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
@@ -59,7 +63,7 @@ class BuddyStatusGlyph extends StatelessWidget {
           glow: glow,
           steady: !working,
           dormant: dormant || status == BuddyStatus.paused,
-          color: status == BuddyStatus.error && !dormant ? colors.error : null,
+          color: status == BuddyStatus.error && !dormant ? colors.error : color,
         ),
       ),
     );

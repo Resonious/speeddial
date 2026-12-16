@@ -890,6 +890,52 @@ void main() {
       expect(reverted.thinkingLevel, equals('medium'));
     });
 
+    test('persists, normalizes, updates, and clears Buddy color', () async {
+      await expectLater(
+        engine.createBuddy(
+          name: 'Bad Color Buddy',
+          providerId: 'omp',
+          color: 'not-a-hex',
+        ),
+        throwsA(isA<DaemonError>()),
+      );
+
+      final Buddy created = await engine.createBuddy(
+        name: 'Cobalt Buddy',
+        providerId: 'omp',
+        color: ' #3b82f6 ',
+      );
+      expect(created.color, equals('#3B82F6'));
+      expect(engine.getBuddy(created.id)?.color, equals('#3B82F6'));
+
+      // Updating unrelated fields preserves color.
+      final Buddy renamed = await engine.updateBuddy(
+        created.id,
+        name: 'Ocean Buddy',
+      );
+      expect(renamed.color, equals('#3B82F6'));
+
+      // Updating color validates and normalizes.
+      final Buddy green = await engine.updateBuddy(
+        created.id,
+        color: '#22b573',
+      );
+      expect(green.color, equals('#22B573'));
+
+      await expectLater(
+        engine.updateBuddy(created.id, color: '#123'),
+        throwsA(isA<DaemonError>()),
+      );
+
+      // Clearing color resets back to default (null).
+      final Buddy reset = await engine.updateBuddy(
+        created.id,
+        clearColor: true,
+      );
+      expect(reset.color, isNull);
+      expect(engine.getBuddy(created.id)?.color, isNull);
+    });
+
     test('wakes Buddy on sub-session completion with final reply and records sub_session turn', () async {
       final List<String> proactivePushes = <String>[];
       engine.onProactiveReply = (Buddy b, String text) {
@@ -1205,12 +1251,37 @@ void main() {
       try {
         final Map<String, Object?> created = (await peer.call(
           'buddies.create',
-          <String, Object?>{'name': 'WS Buddy', 'providerId': 'omp'},
+          <String, Object?>{
+            'name': 'WS Buddy',
+            'providerId': 'omp',
+            'color': '#9b6bff',
+          },
         ))! as Map<String, Object?>;
         final Buddy buddy = Buddy.fromJson(
           (created['buddy']! as Map).cast<String, Object?>(),
         );
         expect(buddy.name, equals('WS Buddy'));
+        expect(buddy.color, equals('#9B6BFF'));
+
+        final Map<String, Object?> recolored = (await peer.call(
+          'buddies.update',
+          <String, Object?>{'buddyId': buddy.id, 'color': '#14B8A6'},
+        ))! as Map<String, Object?>;
+        expect(
+          Buddy.fromJson((recolored['buddy']! as Map).cast<String, Object?>())
+              .color,
+          equals('#14B8A6'),
+        );
+
+        final Map<String, Object?> cleared = (await peer.call(
+          'buddies.update',
+          <String, Object?>{'buddyId': buddy.id, 'color': null},
+        ))! as Map<String, Object?>;
+        expect(
+          Buddy.fromJson((cleared['buddy']! as Map).cast<String, Object?>())
+              .color,
+          isNull,
+        );
 
         final Map<String, Object?> listRes = (await peer.call(
           'buddies.list',

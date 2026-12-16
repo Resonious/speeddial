@@ -104,6 +104,7 @@ class PushNotifier {
       title: buddy.name,
       body: body,
       buddyId: buddy.id,
+      buddyColor: buddy.color,
       senderName: buddy.name,
     );
   }
@@ -117,6 +118,7 @@ class PushNotifier {
       title: buddy.name,
       body: body,
       buddyId: buddy.id,
+      buddyColor: buddy.color,
       senderName: buddy.name,
     );
   }
@@ -156,6 +158,7 @@ class PushNotifier {
     String? sessionId,
     String? projectId,
     String? buddyId,
+    String? buddyColor,
     String? requestId,
     String? allowOptionId,
     String? rejectOptionId,
@@ -176,6 +179,7 @@ class PushNotifier {
               sessionId: sessionId,
               projectId: projectId,
               buddyId: buddyId,
+              buddyColor: buddyColor,
               requestId: requestId,
               allowOptionId: allowOptionId,
               rejectOptionId: rejectOptionId,
@@ -201,6 +205,7 @@ class PushNotifier {
     String? sessionId,
     String? projectId,
     String? buddyId,
+    String? buddyColor,
     String? requestId,
     String? allowOptionId,
     String? rejectOptionId,
@@ -230,6 +235,7 @@ class PushNotifier {
           'sessionId': ?sessionId,
           'projectId': ?projectId,
           'buddyId': ?buddyId,
+          'buddyColor': ?buddyColor,
           'requestId': ?requestId,
           'allowOptionId': ?allowOptionId,
           'rejectOptionId': ?rejectOptionId,

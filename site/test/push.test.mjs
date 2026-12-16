@@ -81,6 +81,13 @@ describe('speeddial.sh push relay', () => {
 
   it('validates payloads and rejects malformed inputs', () => {
     assert.ok(validatePushPayload(validBody()).payload);
+    assert.equal(
+      validatePushPayload(validBody({ buddyId: 'buddy-1', buddyColor: '#3b82f6' })).payload
+        .buddyColor,
+      '#3B82F6',
+    );
+    assert.ok(validatePushPayload(validBody({ buddyColor: 'blue' })).error);
+    assert.ok(validatePushPayload(validBody({ buddyColor: '#123' })).error);
     assert.ok(validatePushPayload(validBody({ token: 'short' })).error);
     assert.ok(validatePushPayload(validBody({ event: 'unknown' })).error);
     assert.ok(validatePushPayload(validBody({ title: '   ' })).error);
@@ -133,7 +140,7 @@ describe('speeddial.sh push relay', () => {
       new Request('https://speeddial.sh/api/push/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(validBody()),
+        body: JSON.stringify(validBody({ buddyId: 'buddy-1', buddyColor: '#22b573' })),
       });
 
     const first = await handlePushRequest(makeReq(), env, {
@@ -149,6 +156,8 @@ describe('speeddial.sh push relay', () => {
     assert.equal(lastFcmBody.message.data.event, 'turn_complete');
     assert.equal(lastFcmBody.message.data.sessionId, 'sess-123');
     assert.equal(lastFcmBody.message.data.projectId, 'proj-456');
+    assert.equal(lastFcmBody.message.data.buddyId, 'buddy-1');
+    assert.equal(lastFcmBody.message.data.buddyColor, '#22B573');
     assert.equal(lastFcmBody.message.data.completionRevision, '3');
     assert.equal(lastFcmBody.message.data.senderName, 'Claude');
     assert.equal(lastFcmBody.message.notification, undefined);

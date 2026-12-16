@@ -11,6 +11,7 @@ void main() {
         id: 'buddy-1',
         name: 'Ops Buddy',
         persona: 'Watch deployments and summarize incidents.',
+        color: '#3B82F6',
         providerId: 'claude',
         model: 'claude-sonnet-4',
         models: const <String>['claude-sonnet-4', 'claude-opus-4'],
@@ -130,6 +131,23 @@ void main() {
       expect(isValidBuddyQuietTime('8:30'), isFalse);
       expect(isValidBuddyQuietTime('12:60'), isFalse);
       expect(isValidBuddyQuietTime('noon'), isFalse);
+    });
+
+    test('isValidBuddyColor and normalizeBuddyColor validate #RRGGBB hex', () {
+      expect(isValidBuddyColor('#3B82F6'), isTrue);
+      expect(isValidBuddyColor('#abcdef'), isTrue);
+      expect(isValidBuddyColor('#000000'), isTrue);
+      expect(isValidBuddyColor('3B82F6'), isFalse);
+      expect(isValidBuddyColor('#FFF'), isFalse);
+      expect(isValidBuddyColor('#12345678'), isFalse);
+      expect(isValidBuddyColor('#GGGGGG'), isFalse);
+      expect(isValidBuddyColor('blue'), isFalse);
+
+      expect(normalizeBuddyColor('  #3b82f6  '), equals('#3B82F6'));
+      expect(normalizeBuddyColor(''), isNull);
+      expect(normalizeBuddyColor('   '), isNull);
+      expect(normalizeBuddyColor('#XYZ123'), isNull);
+      expect(normalizeBuddyColor(null), isNull);
     });
 
     test('Session carries optional Buddy initiator metadata', () {

@@ -103,6 +103,20 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
     duration: const Duration(milliseconds: 350),
     value: widget.dormant ? 1 : 0,
   );
+
+  /// 0 -> 1 when easing between flame colors.
+  late final AnimationController _tint = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 280),
+    value: 1,
+  );
+  late final Animation<double> _tintCurve = CurvedAnimation(
+    parent: _tint,
+    curve: Curves.easeOut,
+  );
+
+  _FlameColors? _fromColors;
+  _FlameColors? _targetColors;
   bool _still = false;
 
   static double _heatFor(FlameIntensity intensity) => switch (intensity) {
@@ -118,12 +132,17 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _still = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (_still && _tint.isAnimating) {
+      _fromColors = null;
+      _tint.value = 1;
+    }
     _syncFlicker();
   }
 
   @override
   void didUpdateWidget(Flame oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _still = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (widget.intensity != oldWidget.intensity) {
       final double heat = _heatFor(widget.intensity);
       final double chill = _chillFor(widget.intensity);
@@ -146,6 +165,19 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
     } else if (widget.steady != oldWidget.steady) {
       _syncFlicker();
     }
+    if (widget.color != oldWidget.color) {
+      if (_still) {
+        _fromColors = null;
+        _tint.value = 1;
+      } else {
+        final _FlameColors? from = _fromColors;
+        final _FlameColors? to = _targetColors;
+        if (from != null && to != null) {
+          _fromColors = _FlameColors.lerp(from, to, _tintCurve.value);
+        }
+        _tint.forward(from: 0);
+      }
+    }
   }
 
   bool get _live => !_still && !widget.steady && !widget.dormant;
@@ -167,17 +199,63 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
     _heat.dispose();
     _chill.dispose();
     _dormancy.dispose();
+    _tint.dispose();
     super.dispose();
+  }
+
+  static _FlameColors _resolveColors(ThemeData theme, Color? color) {
+    final SpeedDialColors colors = theme.speedDialColors;
+    if (color == null) {
+      final Color root = colors.flameRoot;
+      return _FlameColors(
+        body: theme.colorScheme.primary,
+        root: root,
+        tip: colors.flameTip,
+        core: colors.flameCore,
+        ink: Color.lerp(root, const Color(0xFF000000), 0.75)!,
+        faceLight: colors.flameCore,
+      );
+    }
+    final bool dark = theme.brightness == Brightness.dark;
+    final HSLColor hsl = HSLColor.fromColor(color);
+    // Keep custom picks luminous on dark Graphite and legible on light Paper.
+    final double bodyL = dark
+        ? hsl.lightness.clamp(0.44, 0.72)
+        : hsl.lightness.clamp(0.36, 0.56);
+    final Color body = hsl.withLightness(bodyL).toColor();
+    final Color root = hsl
+        .withLightness((bodyL - 0.13).clamp(0.16, 0.48))
+        .withSaturation((hsl.saturation * 1.08).clamp(0.0, 1.0))
+        .toColor();
+    final Color tip = Color.lerp(
+      body,
+      const Color(0xFFFFFFFF),
+      dark ? 0.34 : 0.24,
+    )!;
+    final Color core = Color.lerp(
+      body,
+      const Color(0xFFFFFFFF),
+      dark ? 0.80 : 0.68,
+    )!;
+    return _FlameColors(
+      body: body,
+      root: root,
+      tip: tip,
+      core: core,
+      ink: Color.lerp(root, const Color(0xFF000000), 0.75)!,
+      faceLight: core,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final SpeedDialColors colors = theme.speedDialColors;
-    final Color? color = widget.color;
-    final Color root = color == null
-        ? colors.flameRoot
-        : Color.lerp(color, colors.flameRoot, 0.35)!;
+    final _FlameColors next = _resolveColors(theme, widget.color);
+    if (_fromColors == null || _tint.value >= 1) {
+      _fromColors = next;
+    }
+    _targetColors = next;
     return RepaintBoundary(
       child: CustomPaint(
         size: Size(widget.size * 0.75, widget.size),
@@ -186,25 +264,17 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
           heat: _heatCurve,
           chill: _chillCurve,
           dormancy: _dormancy,
+          tint: _tintCurve,
           phase: widget.phase,
           glow: widget.glow,
           glowStrength: theme.brightness == Brightness.dark ? 1 : 0.45,
-          body: color ?? theme.colorScheme.primary,
-          root: root,
-          tip: color == null
-              ? colors.flameTip
-              : Color.lerp(color, colors.flameTip, 0.45)!,
-          core: color == null
-              ? colors.flameCore
-              : Color.lerp(color, colors.flameCore, 0.75)!,
+          fromColors: _fromColors!,
+          toColors: next,
           face: widget.face,
           live: _live,
-          // Burnt umber: dark against every warm or blue core.
-          ink: Color.lerp(root, const Color(0xFF000000), 0.75)!,
           // A grey core darkens toward the ink on light themes, so a grey
           // face is drawn toward the canvas instead.
           ashInk: Color.lerp(colors.idle, theme.colorScheme.surface, 0.8)!,
-          faceLight: colors.flameCore,
           pilot: colors.running,
           // Greys on either side of the idle grey: toward the canvas at the
           // root, toward the ink in the core.
@@ -215,6 +285,48 @@ class _FlameState extends State<Flame> with TickerProviderStateMixin {
       ),
     );
   }
+}
+
+@immutable
+class _FlameColors {
+  const _FlameColors({
+    required this.body,
+    required this.root,
+    required this.tip,
+    required this.core,
+    required this.ink,
+    required this.faceLight,
+  });
+
+  final Color body;
+  final Color root;
+  final Color tip;
+  final Color core;
+  final Color ink;
+  final Color faceLight;
+
+  static _FlameColors lerp(_FlameColors a, _FlameColors b, double t) =>
+      _FlameColors(
+        body: Color.lerp(a.body, b.body, t)!,
+        root: Color.lerp(a.root, b.root, t)!,
+        tip: Color.lerp(a.tip, b.tip, t)!,
+        core: Color.lerp(a.core, b.core, t)!,
+        ink: Color.lerp(a.ink, b.ink, t)!,
+        faceLight: Color.lerp(a.faceLight, b.faceLight, t)!,
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      other is _FlameColors &&
+      other.body == body &&
+      other.root == root &&
+      other.tip == tip &&
+      other.core == core &&
+      other.ink == ink &&
+      other.faceLight == faceLight;
+
+  @override
+  int get hashCode => Object.hash(body, root, tip, core, ink, faceLight);
 }
 
 /// Paints the flame as a body with a side tongue around a teardrop core,
@@ -230,18 +342,15 @@ class _FlamePainter extends CustomPainter {
     required this.heat,
     required this.chill,
     required this.dormancy,
+    required this.tint,
     required this.phase,
     required this.glow,
     required this.glowStrength,
-    required this.body,
-    required this.root,
-    required this.tip,
-    required this.core,
+    required this.fromColors,
+    required this.toColors,
     required this.face,
     required this.live,
-    required this.ink,
     required this.ashInk,
-    required this.faceLight,
     required this.pilot,
     required this.ash,
     required this.soot,
@@ -252,6 +361,7 @@ class _FlamePainter extends CustomPainter {
            heat,
            chill,
            dormancy,
+           tint,
          ]),
        );
 
@@ -263,13 +373,14 @@ class _FlamePainter extends CustomPainter {
   /// 1 for the pilot light's blue; sets colour.
   final Animation<double> chill;
 
+  /// 0 -> 1 easing from [fromColors] to [toColors].
+  final Animation<double> tint;
+
   final FlameFace? face;
 
   /// Whether the flicker loop is running, so the face may blink and talk.
   final bool live;
-  final Color ink;
   final Color ashInk;
-  final Color faceLight;
 
   /// 1 when the flame has gone fully grey.
   final Animation<double> dormancy;
@@ -278,10 +389,8 @@ class _FlamePainter extends CustomPainter {
 
   /// Cast light reads as a stain on light surfaces; keep it fainter there.
   final double glowStrength;
-  final Color body;
-  final Color root;
-  final Color tip;
-  final Color core;
+  final _FlameColors fromColors;
+  final _FlameColors toColors;
   final Color pilot;
 
   /// Greys a dormant flame takes on for its body, root and core.
@@ -295,11 +404,13 @@ class _FlamePainter extends CustomPainter {
   final Paint _spot = Paint();
   final FlameFacePainter _face = FlameFacePainter();
 
-  // Gradients live in the normalized space and depend only on heat and
-  // dormancy, so they survive the flicker (and any resize).
+  // Gradients live in the normalized space and depend only on heat, chill,
+  // dormancy and tint, so they survive the flicker (and any resize).
   double? _shadedChill;
   double? _shadedHeat;
   double? _shadedDormancy;
+  double? _shadedTint;
+  late _FlameColors _activeColors;
   late ui.Shader _bodyShader;
   late ui.Shader _coreShader;
   late ui.Shader _glowShader;
@@ -331,7 +442,8 @@ class _FlamePainter extends CustomPainter {
 
     final double dormancy = this.dormancy.value;
     final double chill = this.chill.value;
-    _shade(heat, chill, dormancy);
+    final double tint = this.tint.value;
+    _shade(heat, chill, dormancy, tint);
 
     final double halfWidth = w * 0.5 * ui.lerpDouble(0.62, 0.94, heat)!;
     final double height = h * ui.lerpDouble(0.55, 0.97, heat)!;
@@ -381,9 +493,11 @@ class _FlamePainter extends CustomPainter {
         unit: unit,
         loop: flicker.value + phase,
         live: live,
-        ink: Color.lerp(ink, ashInk, dormancy)!,
-        light: faceLight.withValues(alpha: 0.9 * (1 - dormancy)),
-        blush: root.withValues(alpha: 0.45 * (1 - chill) * (1 - dormancy)),
+        ink: Color.lerp(_activeColors.ink, ashInk, dormancy)!,
+        light: _activeColors.faceLight.withValues(alpha: 0.9 * (1 - dormancy)),
+        blush: _activeColors.root.withValues(
+          alpha: 0.45 * (1 - chill) * (1 - dormancy),
+        ),
       );
     }
 
@@ -410,20 +524,32 @@ class _FlamePainter extends CustomPainter {
           w * (i - 1) * 0.18 +
           w * 0.1 * math.sin(_tau * (rise * 1.5 + i * 0.3));
       final double y = tipY + h * 0.22 - rise * h * 0.62;
-      _spot.color = tip.withValues(alpha: 0.9 * fade * (heat - 0.5) * 2);
+      _spot.color = _activeColors.tip.withValues(
+        alpha: 0.9 * fade * (heat - 0.5) * 2,
+      );
       canvas.drawCircle(Offset(x, y), w * 0.055 * (1 - 0.5 * rise), _spot);
     }
   }
 
-  void _shade(double heat, double chill, double dormancy) {
+  void _shade(double heat, double chill, double dormancy, double tint) {
     if (heat == _shadedHeat &&
         chill == _shadedChill &&
-        dormancy == _shadedDormancy) {
+        dormancy == _shadedDormancy &&
+        tint == _shadedTint) {
       return;
     }
     _shadedHeat = heat;
     _shadedChill = chill;
     _shadedDormancy = dormancy;
+    _shadedTint = tint;
+    final _FlameColors palette = tint >= 1 || fromColors == toColors
+        ? toColors
+        : _FlameColors.lerp(fromColors, toColors, tint);
+    _activeColors = palette;
+    final Color body = palette.body;
+    final Color root = palette.root;
+    final Color tip = palette.tip;
+    final Color core = palette.core;
     final double cool = chill;
     Color grey(Color color, Color to) => Color.lerp(color, to, dormancy)!;
     final Color pilotCore = Color.lerp(pilot, const Color(0xFFFFFFFF), 0.6)!;
@@ -520,11 +646,10 @@ class _FlamePainter extends CustomPainter {
       oldDelegate.flicker != flicker ||
       oldDelegate.heat != heat ||
       oldDelegate.chill != chill ||
+      oldDelegate.tint != tint ||
       oldDelegate.face != face ||
       oldDelegate.live != live ||
-      oldDelegate.ink != ink ||
       oldDelegate.ashInk != ashInk ||
-      oldDelegate.faceLight != faceLight ||
       oldDelegate.dormancy != dormancy ||
       oldDelegate.ash != ash ||
       oldDelegate.soot != soot ||
@@ -532,9 +657,7 @@ class _FlamePainter extends CustomPainter {
       oldDelegate.phase != phase ||
       oldDelegate.glow != glow ||
       oldDelegate.glowStrength != glowStrength ||
-      oldDelegate.body != body ||
-      oldDelegate.root != root ||
-      oldDelegate.tip != tip ||
-      oldDelegate.core != core ||
+      oldDelegate.fromColors != fromColors ||
+      oldDelegate.toColors != toColors ||
       oldDelegate.pilot != pilot;
 }

@@ -17,6 +17,7 @@ const ALLOWED_EVENTS = new Set([
 ]);
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_INT_RE = /^[0-9]{1,12}$/;
+const SAFE_HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -106,6 +107,13 @@ export function validatePushPayload(data) {
   if (projectId && typeof projectId === 'object') return { error: projectId.invalid };
   const buddyId = optionalId('buddyId');
   if (buddyId && typeof buddyId === 'object') return { error: buddyId.invalid };
+  let buddyColor = null;
+  if (data.buddyColor !== undefined && data.buddyColor !== null && data.buddyColor !== '') {
+    if (typeof data.buddyColor !== 'string' || !SAFE_HEX_COLOR_RE.test(data.buddyColor.trim())) {
+      return { error: 'buddyColor must be a #RRGGBB hex color' };
+    }
+    buddyColor = data.buddyColor.trim().toUpperCase();
+  }
   const requestId = optionalId('requestId');
   if (requestId && typeof requestId === 'object') return { error: requestId.invalid };
   const allowOptionId = optionalId('allowOptionId');
@@ -156,6 +164,7 @@ export function validatePushPayload(data) {
       sessionId,
       projectId,
       buddyId,
+      buddyColor,
       requestId,
       allowOptionId,
       rejectOptionId,

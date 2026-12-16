@@ -1178,6 +1178,7 @@ Buddy = {
   id: string,
   name: string,                  // 1–80 UTF-16 code units
   persona: string,               // 0–4000 UTF-16 code units
+  color: string | null,          // optional "#RRGGBB" hex sprite/push color (null = default ember)
   providerId: string,
   model: string | null,
   models: string[],              // last advertised selectable models for provider
@@ -1261,8 +1262,8 @@ BuddyTurn = {
 ```
 
 - `buddies.list {}` → `{buddies: Buddy[]}`
-- `buddies.create {name: string, providerId: string, persona?: string, model?: string, thinkingLevel?: string, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
-- `buddies.update {buddyId: string, name?: string, persona?: string, providerId?: string, model?: string | null, thinkingLevel?: string | null, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
+- `buddies.create {name: string, providerId: string, persona?: string, color?: string | null, model?: string, thinkingLevel?: string, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
+- `buddies.update {buddyId: string, name?: string, persona?: string, color?: string | null, providerId?: string, model?: string | null, thinkingLevel?: string | null, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
 
 Buddy sessions also receive two Buddy-only built-in MCP tools on the `speeddial` bridge:
 - `start_session {projectId: string, prompt: string, title?: string, baseBranch?: string, providerId?: string, model?: string, thinkingLevel?: string}` — creates a regular SpeedDial session tagged with `createdByBuddyId`/`createdByBuddyName` (defaulting to the Buddy's configured sub-session or own harness/model/thinking level, always `yolo: true`) and sends `prompt`.

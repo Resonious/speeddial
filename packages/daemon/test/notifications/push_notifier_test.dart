@@ -28,12 +28,13 @@ Session _session({String title = 'Fix login'}) {
   );
 }
 
-Buddy _buddy({String name = 'Chef'}) {
+Buddy _buddy({String name = 'Chef', String? color}) {
   final DateTime now = DateTime.utc(2026, 12, 14);
   return Buddy(
     id: 'buddy-1',
     name: name,
     persona: '',
+    color: color,
     providerId: 'fake',
     heartbeatMinutes: 60,
     sessionIdleMinutes: 30,
@@ -139,10 +140,17 @@ void main() {
         ),
       );
       await notifier.publishTurnError(_session(), 'Process exited with code 1');
-      await notifier.publishBuddyReply(_buddy(), 'CI just went red.');
-      await notifier.publishBuddyError(_buddy(), 'Buddy agent crashed');
+      await notifier.publishBuddyReply(
+        _buddy(color: '#3B82F6'),
+        'CI just went red.',
+      );
+      await notifier.publishBuddyError(
+        _buddy(color: '#3B82F6'),
+        'Buddy agent crashed',
+      );
+      await notifier.publishBuddyReply(_buddy(), 'Default ember reply.');
 
-      expect(received, hasLength(6));
+      expect(received, hasLength(7));
       expect(received[0]['event'], 'turn_complete');
       expect(received[0]['sessionId'], 'sess-1');
       expect(received[0]['projectId'], 'proj-1');
@@ -162,12 +170,18 @@ void main() {
 
       expect(received[4]['event'], 'buddy_reply');
       expect(received[4]['buddyId'], 'buddy-1');
+      expect(received[4]['buddyColor'], '#3B82F6');
       expect(received[4]['title'], 'Chef');
 
       expect(received[5]['event'], 'session_error');
       expect(received[5]['buddyId'], 'buddy-1');
+      expect(received[5]['buddyColor'], '#3B82F6');
       expect(received[5]['title'], 'Chef');
       expect(received[5]['body'], 'Buddy agent crashed');
+
+      expect(received[6]['event'], 'buddy_reply');
+      expect(received[6]['buddyId'], 'buddy-1');
+      expect(received[6].containsKey('buddyColor'), isFalse);
     });
 
     test('respects mobilePushEnabled setting but still allows sendTest', () async {

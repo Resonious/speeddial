@@ -2063,6 +2063,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     required String name,
     required String providerId,
     String persona = '',
+    String? color,
     String? model,
     String? thinkingLevel,
     String? subSessionProviderId,
@@ -2082,6 +2083,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'name': name,
         'providerId': providerId,
         'persona': persona,
+        'color': ?color,
         'model': ?model,
         'thinkingLevel': ?thinkingLevel,
         'subSessionProviderId': ?subSessionProviderId,
@@ -2104,6 +2106,8 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String buddyId, {
     String? name,
     String? persona,
+    bool clearColor = false,
+    String? color,
     String? providerId,
     bool clearModel = false,
     String? model,
@@ -2129,6 +2133,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       'buddyId': buddyId,
       'name': ?name,
       'persona': ?persona,
+      if (clearColor) 'color': null else 'color': ?color,
       'providerId': ?providerId,
       if (clearModel) 'model': null else 'model': ?model,
       if (clearThinkingLevel)

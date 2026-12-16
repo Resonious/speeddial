@@ -18,6 +18,7 @@ import '../chat/oven.dart';
 import '../chat/replies.dart';
 import '../chat/timeline.dart';
 import '../toast.dart';
+import 'buddy_color.dart';
 import 'buddy_config_page.dart';
 import 'buddy_status_glyph.dart';
 
@@ -442,6 +443,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
         );
         final ConnectionStatus conn = data.connections.statusOf(widget.daemonId);
         final bool dormant = conn.outOfReach;
+        final Color? buddyColor = parseBuddyColor(buddy.color);
         final List<SessionEvent> events = data.buddies.eventsFor(
           widget.daemonId,
           widget.buddyId,
@@ -506,6 +508,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                     status: buddy.status,
                     size: 17,
                     dormant: dormant,
+                    color: buddyColor,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -681,6 +684,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                               size: 64,
                               dormant: dormant,
                               glow: true,
+                              color: buddyColor,
                             ),
                             const SizedBox(height: 14),
                             Text(
@@ -727,6 +731,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                               widget.buddyId,
                             ),
                             unreachable: dormant ? 'Daemon unreachable' : null,
+                            flameColor: buddyColor,
                             openLocalFile: _openLocalFile,
                             onReply: (String quote, String reply) =>
                                 data.replies.add(

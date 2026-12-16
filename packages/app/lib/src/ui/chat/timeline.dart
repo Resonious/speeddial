@@ -984,7 +984,11 @@ class Timeline extends StatefulWidget {
     this.unreachable,
     this.catchingUp = false,
     this.historyReplacementRevision = 0,
+    this.flameColor,
   });
+
+  /// Optional custom color for the live [TurnFlameRow] (used by Buddies).
+  final Color? flameColor;
 
   /// The session's working directory: tool rows show paths under it as
   /// relative ones.
@@ -1417,6 +1421,7 @@ class _TimelineState extends State<Timeline> {
                 unreachable: widget.unreachable,
                 crew: liveCrew?.subagents ?? const <Subagent>[],
                 cwd: widget.cwd,
+                flameColor: widget.flameColor,
                 forkable: widget.onFork != null,
                 // The turn's flame row is the live end as much as the
                 // newest row (opening its subagents, say).
@@ -1788,6 +1793,7 @@ class _TimelineTail extends StatelessWidget {
     required this.unreachable,
     required this.crew,
     required this.cwd,
+    required this.flameColor,
     required this.forkable,
     required this.onTouch,
   });
@@ -1801,6 +1807,7 @@ class _TimelineTail extends StatelessWidget {
 
   /// See [Timeline.cwd].
   final String? cwd;
+  final Color? flameColor;
   final bool forkable;
   final PointerDownEventListener onTouch;
 
@@ -1826,6 +1833,7 @@ class _TimelineTail extends StatelessWidget {
             crew: crew,
             backgroundTasks: backgroundTasks,
             cwd: cwd,
+            flameColor: flameColor,
           ),
         ],
       ),

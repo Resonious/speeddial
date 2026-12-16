@@ -30,6 +30,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
             sessionId = intent.getStringExtra(ChatNotificationManager.EXTRA_SESSION_ID),
             projectId = intent.getStringExtra(ChatNotificationManager.EXTRA_PROJECT_ID),
             buddyId = intent.getStringExtra(ChatNotificationManager.EXTRA_BUDDY_ID),
+            buddyColor = intent.getStringExtra(ChatNotificationManager.EXTRA_BUDDY_COLOR),
             completionRevision = if (intent.hasExtra(ChatNotificationManager.EXTRA_COMPLETION_REVISION)) {
                 intent.getIntExtra(ChatNotificationManager.EXTRA_COMPLETION_REVISION, -1)
                     .takeIf { it >= 0 }

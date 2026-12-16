@@ -74,6 +74,7 @@ class StoredBuddyConfig {
     required this.id,
     required this.name,
     required this.persona,
+    this.color,
     required this.providerId,
     required this.model,
     required this.models,
@@ -98,6 +99,7 @@ class StoredBuddyConfig {
   final String id;
   final String name;
   final String persona;
+  final String? color;
   final String providerId;
   final String? model;
   final List<String> models;
@@ -515,6 +517,7 @@ class DaemonStore {
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         persona TEXT NOT NULL DEFAULT '',
+        color TEXT,
         provider_id TEXT NOT NULL,
         model TEXT,
         models TEXT NOT NULL DEFAULT '[]',
@@ -541,6 +544,7 @@ class DaemonStore {
         .map((Row row) => row['name'] as String)
         .toSet();
     for (final String col in const <String>[
+      'color',
       'sub_session_provider_id',
       'sub_session_model',
       'sub_session_thinking_level',
@@ -2401,18 +2405,19 @@ class DaemonStore {
     _db.execute(
       '''
       INSERT INTO buddies (
-        id, name, persona, provider_id, model, models, thinking_level,
+        id, name, persona, color, provider_id, model, models, thinking_level,
         thinking_levels, sub_session_provider_id, sub_session_model,
         sub_session_thinking_level, heartbeat_minutes, session_idle_minutes,
         max_context_tokens, max_session_turns, quiet_hours_start,
         quiet_hours_end, auto_approve_watchers, paused, unread_count,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ''',
       <Object?>[
         config.id,
         config.name,
         config.persona,
+        config.color,
         config.providerId,
         config.model,
         jsonEncode(config.models),
@@ -2440,7 +2445,7 @@ class DaemonStore {
     _db.execute(
       '''
       UPDATE buddies SET
-        name = ?, persona = ?, provider_id = ?, model = ?, models = ?,
+        name = ?, persona = ?, color = ?, provider_id = ?, model = ?, models = ?,
         thinking_level = ?, thinking_levels = ?,
         sub_session_provider_id = ?, sub_session_model = ?,
         sub_session_thinking_level = ?, heartbeat_minutes = ?,
@@ -2452,6 +2457,7 @@ class DaemonStore {
       <Object?>[
         config.name,
         config.persona,
+        config.color,
         config.providerId,
         config.model,
         jsonEncode(config.models),
@@ -2556,6 +2562,7 @@ class DaemonStore {
     id: row['id']! as String,
     name: row['name']! as String,
     persona: row['persona'] as String? ?? '',
+    color: normalizeBuddyColor(row['color'] as String?),
     providerId: row['provider_id']! as String,
     model: row['model'] as String?,
     models: _models(row['models'] as String?),

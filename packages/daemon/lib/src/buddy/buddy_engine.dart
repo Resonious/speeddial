@@ -235,6 +235,7 @@ class BuddyEngine {
     required String name,
     required String providerId,
     String persona = '',
+    String? color,
     String? model,
     String? thinkingLevel,
     String? subSessionProviderId,
@@ -250,6 +251,7 @@ class BuddyEngine {
   }) async {
     final String trimmedName = _validateName(name);
     final String trimmedPersona = _validatePersona(persona);
+    final String? validatedColor = _validateColor(color);
     _requireProvider(providerId);
     final String? normalizedSubProvider = _normalizeNullable(
       subSessionProviderId,
@@ -273,6 +275,7 @@ class BuddyEngine {
       id: id,
       name: trimmedName,
       persona: trimmedPersona,
+      color: validatedColor,
       providerId: providerId,
       model: _normalizeNullable(model),
       models: initialModels,
@@ -308,6 +311,8 @@ class BuddyEngine {
     String buddyId, {
     String? name,
     String? persona,
+    bool clearColor = false,
+    String? color,
     String? providerId,
     bool clearModel = false,
     String? model,
@@ -334,6 +339,9 @@ class BuddyEngine {
     final String nextPersona = persona == null
         ? existing.persona
         : _validatePersona(persona);
+    final String? nextColor = clearColor
+        ? null
+        : (color != null ? _validateColor(color) : existing.color);
     final String nextProviderId = providerId ?? existing.providerId;
     if (providerId != null) _requireProvider(providerId);
     final bool providerChanged = nextProviderId != existing.providerId;
@@ -380,6 +388,7 @@ class BuddyEngine {
       id: existing.id,
       name: nextName,
       persona: nextPersona,
+      color: nextColor,
       providerId: nextProviderId,
       model: clearModel
           ? null
@@ -2379,6 +2388,7 @@ class BuddyEngine {
       id: config.id,
       name: config.name,
       persona: config.persona,
+      color: config.color,
       providerId: config.providerId,
       model: config.model,
       models: config.models,
@@ -2473,6 +2483,7 @@ class BuddyEngine {
     id: existing.id,
     name: existing.name,
     persona: existing.persona,
+    color: existing.color,
     providerId: existing.providerId,
     model: model ?? existing.model,
     models: models,
@@ -2542,6 +2553,19 @@ class BuddyEngine {
       );
     }
     return trimmed;
+  }
+
+  static String? _validateColor(String? color) {
+    if (color == null) return null;
+    final String trimmed = color.trim();
+    if (trimmed.isEmpty) return null;
+    if (!isValidBuddyColor(trimmed)) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Buddy color must be a #RRGGBB hex color',
+      );
+    }
+    return trimmed.toUpperCase();
   }
 
   static void _validateTimingAndLimits({

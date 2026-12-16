@@ -10,7 +10,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -21,6 +26,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.drawable.IconCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,6 +53,7 @@ object ChatNotificationManager {
     const val EXTRA_SESSION_ID = "session_id"
     const val EXTRA_PROJECT_ID = "project_id"
     const val EXTRA_BUDDY_ID = "buddy_id"
+    const val EXTRA_BUDDY_COLOR = "buddy_color"
     const val EXTRA_REQUEST_ID = "request_id"
     const val EXTRA_OPTION_ID = "option_id"
     const val EXTRA_OPTION_LABEL = "option_label"
@@ -82,6 +89,7 @@ object ChatNotificationManager {
         val sessionId: String? = null,
         val projectId: String? = null,
         val buddyId: String? = null,
+        val buddyColor: String? = null,
         val requestId: String? = null,
         val allowOptionId: String? = null,
         val rejectOptionId: String? = null,
@@ -97,6 +105,7 @@ object ChatNotificationManager {
         val sessionId = data["sessionId"]?.takeIf { it.isNotBlank() }
         val projectId = data["projectId"]?.takeIf { it.isNotBlank() }
         val buddyId = data["buddyId"]?.takeIf { it.isNotBlank() }
+        val buddyColor = normalizeHexColor(data["buddyColor"])
         val requestId = data["requestId"]?.takeIf { it.isNotBlank() }
         val allowOptionId = data["allowOptionId"]?.takeIf { it.isNotBlank() }
         val rejectOptionId = data["rejectOptionId"]?.takeIf { it.isNotBlank() }
@@ -128,6 +137,7 @@ object ChatNotificationManager {
             sessionId = sessionId,
             projectId = projectId,
             buddyId = buddyId,
+            buddyColor = buddyColor,
             requestId = requestId,
             allowOptionId = allowOptionId,
             rejectOptionId = rejectOptionId,
@@ -227,17 +237,27 @@ object ChatNotificationManager {
             "permission_request", "session_error" -> NotificationCompat.PRIORITY_HIGH
             else -> NotificationCompat.PRIORITY_DEFAULT
         }
-        val accentColor = when (meta.event) {
-            "permission_request" -> AMBER_COLOR
-            "session_error" -> ERROR_COLOR
+        val isBuddy = meta.buddyId != null
+        val parsedBuddyColor = parseHexColorInt(meta.buddyColor)
+        val buddyAccent = parsedBuddyColor ?: EMBER_COLOR
+        val accentColor = when {
+            isBuddy -> buddyAccent
+            meta.event == "permission_request" -> AMBER_COLOR
+            meta.event == "session_error" -> ERROR_COLOR
             else -> EMBER_COLOR
         }
 
-        val isBuddy = meta.buddyId != null
-        val avatarIcon = createAvatarIcon(
-            label = if (isBuddy) meta.senderName else meta.title,
-            backgroundColor = accentColor,
-        )
+        val avatarIcon = if (isBuddy) {
+            createBuddyAvatarIcon(
+                baseColor = buddyAccent,
+                upset = meta.event == "session_error",
+            )
+        } else {
+            createAvatarIcon(
+                label = meta.title,
+                backgroundColor = accentColor,
+            )
+        }
         val senderPerson = Person.Builder()
             .setKey(if (isBuddy) "buddy:${meta.buddyId}" else "agent:${meta.senderName}")
             .setName(meta.senderName)
@@ -472,6 +492,7 @@ object ChatNotificationManager {
         meta.sessionId?.let { putExtra(EXTRA_SESSION_ID, it) }
         meta.projectId?.let { putExtra(EXTRA_PROJECT_ID, it) }
         meta.buddyId?.let { putExtra(EXTRA_BUDDY_ID, it) }
+        meta.buddyColor?.let { putExtra(EXTRA_BUDDY_COLOR, it) }
     }
 
     private fun publishConversationShortcut(
@@ -626,6 +647,240 @@ object ChatNotificationManager {
         val metrics = textPaint.fontMetrics
         val baseline = size / 2f - (metrics.ascent + metrics.descent) / 2f
         canvas.drawText(initial, size / 2f, baseline, textPaint)
+        return IconCompat.createWithBitmap(bitmap)
+    }
+
+    private fun normalizeHexColor(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.length != 7 || trimmed[0] != '#') return null
+        for (i in 1 until 7) {
+            val c = trimmed[i]
+            val valid = (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F')
+            if (!valid) return null
+        }
+        return trimmed.uppercase()
+    }
+
+    private fun parseHexColorInt(hex: String?): Int? {
+        val normalized = normalizeHexColor(hex) ?: return null
+        return try {
+            Color.parseColor(normalized)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /**
+     * Paints the Buddy flame character in its configured color inside a dark,
+     * color-tinted circular badge for Android chat notifications and shortcuts.
+     */
+    private fun createBuddyAvatarIcon(baseColor: Int, upset: Boolean): IconCompat {
+        val size = 128
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val cx = size / 2f
+        val cy = size / 2f
+
+        val hsl = FloatArray(3)
+        ColorUtils.colorToHSL(baseColor, hsl)
+        val bodyL = hsl[2].coerceIn(0.44f, 0.70f)
+        val bodyColor = ColorUtils.HSLToColor(floatArrayOf(hsl[0], hsl[1], bodyL))
+        val rootColor = ColorUtils.HSLToColor(
+            floatArrayOf(
+                hsl[0],
+                (hsl[1] * 1.08f).coerceAtMost(1f),
+                (bodyL - 0.13f).coerceIn(0.16f, 0.48f),
+            ),
+        )
+        val tipColor = ColorUtils.blendARGB(bodyColor, Color.WHITE, 0.34f)
+        val coreColor = ColorUtils.blendARGB(bodyColor, Color.WHITE, 0.80f)
+        val inkColor = ColorUtils.blendARGB(rootColor, Color.BLACK, 0.75f)
+
+        // Deep tinted backdrop circle so the Buddy's color reads at a glance.
+        val bgColor = ColorUtils.HSLToColor(
+            floatArrayOf(hsl[0], hsl[1].coerceIn(0.40f, 0.75f), 0.16f),
+        )
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = bgColor
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, cx, bgPaint)
+
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                cx,
+                cy + size * 0.04f,
+                cx,
+                intArrayOf(
+                    ColorUtils.setAlphaComponent(bodyColor, 95),
+                    ColorUtils.setAlphaComponent(bodyColor, 0),
+                ),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawCircle(cx, cy, cx, glowPaint)
+
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ColorUtils.setAlphaComponent(bodyColor, 145)
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f
+        }
+        canvas.drawCircle(cx, cy, cx - 2f, ringPaint)
+
+        // Flame body & teardrop core in the same normalized space as Flame.
+        val baseY = size * 0.84f
+        val halfWidth = size * 0.28f
+        val height = size * 0.68f
+        canvas.save()
+        canvas.translate(cx, baseY)
+        canvas.scale(halfWidth, -height)
+
+        val tipX = 0.10f
+        val tipY = 0.96f
+        val tongueX = -0.60f
+        val tongueY = 0.66f
+        val bodyPath = Path().apply {
+            moveTo(tipX, tipY)
+            cubicTo(tipX + 0.10f, tipY - 0.22f, 0.86f, 0.66f, 0.86f, 0.34f)
+            cubicTo(0.86f, 0.13f, 0.50f, 0f, 0f, 0f)
+            cubicTo(-0.50f, 0f, -0.86f, 0.13f, -0.86f, 0.34f)
+            cubicTo(-0.86f, 0.50f, tongueX - 0.10f, tongueY - 0.22f, tongueX, tongueY)
+            cubicTo(
+                tongueX + 0.06f,
+                tongueY - 0.14f,
+                -0.32f,
+                tongueY - 0.20f,
+                -0.20f,
+                tongueY - 0.16f,
+            )
+            cubicTo(
+                -0.20f + (tipX - (-0.20f)) * 0.40f,
+                tongueY - 0.08f,
+                tipX - 0.03f,
+                tipY - 0.25f,
+                tipX,
+                tipY,
+            )
+            close()
+        }
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f,
+                0f,
+                0f,
+                1f,
+                intArrayOf(
+                    rootColor,
+                    bodyColor,
+                    ColorUtils.blendARGB(bodyColor, tipColor, 0.30f),
+                ),
+                floatArrayOf(0f, 0.50f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawPath(bodyPath, bodyPaint)
+
+        val coreTipX = 0.04f
+        val coreTipY = 0.60f
+        val corePath = Path().apply {
+            moveTo(coreTipX, coreTipY)
+            cubicTo(coreTipX + 0.06f, coreTipY - 0.14f, 0.50f, 0.42f, 0.50f, 0.25f)
+            cubicTo(0.50f, 0.12f, 0.28f, 0.05f, 0f, 0.05f)
+            cubicTo(-0.28f, 0.05f, -0.50f, 0.12f, -0.50f, 0.25f)
+            cubicTo(-0.50f, 0.42f, coreTipX - 0.06f, coreTipY - 0.14f, coreTipX, coreTipY)
+            close()
+        }
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f,
+                0f,
+                0f,
+                0.66f,
+                intArrayOf(coreColor, tipColor),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawPath(corePath, corePaint)
+        canvas.restore()
+
+        // Buddy face features.
+        val unit = halfWidth
+        val faceCx = cx + halfWidth * 0.03f
+        val faceCy = baseY - height * 0.30f
+        val eyeGap = unit * 0.36f
+        val eyeW = unit * 0.21f
+        val eyeH = unit * 0.29f
+        val line = (unit * 0.085f).coerceAtLeast(2.2f)
+
+        val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = inkColor
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = inkColor
+            style = Paint.Style.STROKE
+            strokeWidth = line
+            strokeCap = Paint.Cap.ROUND
+        }
+        val lightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ColorUtils.setAlphaComponent(coreColor, 230)
+            style = Paint.Style.FILL
+        }
+
+        if (!upset) {
+            val blushPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = ColorUtils.setAlphaComponent(rootColor, 115)
+                style = Paint.Style.FILL
+            }
+            for (side in floatArrayOf(-1f, 1f)) {
+                val bx = faceCx + side * unit * 0.60f
+                val by = faceCy + unit * 0.20f
+                val bw = unit * 0.13f
+                val bh = unit * 0.065f
+                canvas.drawOval(RectF(bx - bw, by - bh, bx + bw, by + bh), blushPaint)
+            }
+        }
+
+        for (side in floatArrayOf(-1f, 1f)) {
+            val ex = faceCx + side * eyeGap
+            val ey = faceCy
+            canvas.drawOval(
+                RectF(ex - eyeW / 2f, ey - eyeH / 2f, ex + eyeW / 2f, ey + eyeH / 2f),
+                inkPaint,
+            )
+            canvas.drawCircle(
+                ex + eyeW * 0.18f,
+                ey - eyeH * 0.20f,
+                eyeW * 0.20f,
+                lightPaint,
+            )
+        }
+
+        val mouthY = faceCy + unit * 0.27f
+        val mw = unit * 0.24f
+        val mouthPath = Path()
+        if (upset) {
+            for (side in floatArrayOf(-1f, 1f)) {
+                val bx = faceCx + side * eyeGap
+                val by = faceCy - eyeH * 0.95f
+                canvas.drawLine(
+                    bx - side * eyeW * 0.60f,
+                    by - eyeH * 0.25f,
+                    bx + side * eyeW * 0.60f,
+                    by + eyeH * 0.05f,
+                    strokePaint,
+                )
+            }
+            mouthPath.moveTo(faceCx - mw / 2f, mouthY + unit * 0.07f)
+            mouthPath.quadTo(faceCx, mouthY - unit * 0.07f, faceCx + mw / 2f, mouthY + unit * 0.07f)
+        } else {
+            mouthPath.moveTo(faceCx - mw / 2f, mouthY - unit * 0.03f)
+            mouthPath.quadTo(faceCx, mouthY + unit * 0.11f, faceCx + mw / 2f, mouthY - unit * 0.03f)
+        }
+        canvas.drawPath(mouthPath, strokePaint)
+
         return IconCompat.createWithBitmap(bitmap)
     }
 

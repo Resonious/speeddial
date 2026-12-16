@@ -44,9 +44,22 @@ const int kMaxBuddyWatcherTimeoutSeconds = 60;
 const String kBuddyNoReplySentinel = 'NO_REPLY';
 
 final RegExp _kQuietTimePattern = RegExp(r'^([01]\d|2[0-3]):[0-5]\d$');
+final RegExp _kBuddyColorPattern = RegExp(r'^#[0-9A-Fa-f]{6}$');
 
 /// Returns true when [value] is a valid 24-hour `HH:MM` local clock string.
 bool isValidBuddyQuietTime(String value) => _kQuietTimePattern.hasMatch(value);
+
+/// Returns true when [value] is a valid `#RRGGBB` hex color string.
+bool isValidBuddyColor(String value) => _kBuddyColorPattern.hasMatch(value);
+
+/// Trims and uppercases a valid `#RRGGBB` color string; returns `null` when
+/// [value] is `null`, blank, or invalid.
+String? normalizeBuddyColor(String? value) {
+  if (value == null) return null;
+  final String trimmed = value.trim();
+  if (trimmed.isEmpty || !_kBuddyColorPattern.hasMatch(trimmed)) return null;
+  return trimmed.toUpperCase();
+}
 
 /// Runtime status of a Buddy on its owning daemon.
 enum BuddyStatus {
@@ -149,6 +162,7 @@ class Buddy {
     required this.createdAt,
     required this.updatedAt,
     this.persona = '',
+    this.color,
     this.model,
     this.models = const <String>[],
     this.thinkingLevel,
@@ -178,6 +192,10 @@ class Buddy {
   final String id;
   final String name;
   final String persona;
+
+  /// Optional `#RRGGBB` hex color used for this Buddy's sprite and push
+  /// notifications. `null` uses SpeedDial's default theme ember.
+  final String? color;
   final String providerId;
   final String? model;
   final List<String> models;
@@ -213,6 +231,7 @@ class Buddy {
   Buddy copyWith({
     String? name,
     String? persona,
+    String? Function()? color,
     String? providerId,
     String? Function()? model,
     List<String>? models,
@@ -244,6 +263,7 @@ class Buddy {
     id: id,
     name: name ?? this.name,
     persona: persona ?? this.persona,
+    color: color == null ? this.color : color(),
     providerId: providerId ?? this.providerId,
     model: model == null ? this.model : model(),
     models: models ?? this.models,
@@ -291,6 +311,7 @@ class Buddy {
     id: json['id']! as String,
     name: json['name']! as String,
     persona: json['persona'] as String? ?? '',
+    color: normalizeBuddyColor(json['color'] as String?),
     providerId: json['providerId']! as String,
     model: json['model'] as String?,
     models: _parseStringList(json['models']),
@@ -333,6 +354,7 @@ class Buddy {
     'id': id,
     'name': name,
     'persona': persona,
+    'color': color,
     'providerId': providerId,
     'model': model,
     'models': models,
@@ -369,6 +391,7 @@ class Buddy {
       other.id == id &&
       other.name == name &&
       other.persona == persona &&
+      other.color == color &&
       other.providerId == providerId &&
       other.model == model &&
       _listEquals(other.models, models) &&
@@ -403,6 +426,7 @@ class Buddy {
     id,
     name,
     persona,
+    color,
     providerId,
     model,
     Object.hashAll(models),

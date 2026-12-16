@@ -418,6 +418,7 @@ abstract class DaemonClient {
     required String name,
     required String providerId,
     String persona = '',
+    String? color,
     String? model,
     String? thinkingLevel,
     String? subSessionProviderId,
@@ -436,6 +437,8 @@ abstract class DaemonClient {
     String buddyId, {
     String? name,
     String? persona,
+    bool clearColor = false,
+    String? color,
     String? providerId,
     bool clearModel = false,
     String? model,

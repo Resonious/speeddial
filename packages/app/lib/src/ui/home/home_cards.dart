@@ -4,6 +4,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 import '../../scope.dart';
 import '../../state/sessions_store.dart';
 import '../../theme.dart';
+import '../buddy/buddy_color.dart';
 import '../buddy/buddy_status_glyph.dart';
 import '../flame.dart';
 import '../left/session_list.dart';
@@ -387,6 +388,7 @@ class HomeBuddyCard extends StatelessWidget {
                 status: buddy.status,
                 size: 32,
                 dormant: dormant,
+                color: parseBuddyColor(buddy.color),
               ),
               const SizedBox(width: 12),
               Expanded(

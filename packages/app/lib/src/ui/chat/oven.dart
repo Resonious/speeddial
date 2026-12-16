@@ -85,6 +85,7 @@ class TurnFlameRow extends StatefulWidget {
     this.crew = const <Subagent>[],
     this.backgroundTasks = const <String>[],
     this.cwd,
+    this.flameColor,
   });
 
   final TurnHeat heat;
@@ -106,6 +107,9 @@ class TurnFlameRow extends StatefulWidget {
   /// The session's working directory, which their actions' paths shorten
   /// against.
   final String? cwd;
+
+  /// Optional custom flame color (used by Buddy timelines).
+  final Color? flameColor;
 
   @override
   State<TurnFlameRow> createState() => _TurnFlameRowState();
@@ -256,6 +260,7 @@ class _TurnFlameRowState extends State<TurnFlameRow>
                         ? FlameIntensity.pilot
                         : FlameIntensity.blaze,
                     dormant: unreachable != null,
+                    color: widget.flameColor,
                   ),
                 ),
               ),

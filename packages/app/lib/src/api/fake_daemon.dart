@@ -2976,6 +2976,7 @@ class FakeDaemonClient implements DaemonClient {
     required String name,
     required String providerId,
     String persona = '',
+    String? color,
     String? model,
     String? thinkingLevel,
     String? subSessionProviderId,
@@ -2996,6 +2997,7 @@ class FakeDaemonClient implements DaemonClient {
       id: id,
       name: name.trim(),
       persona: persona.trim(),
+      color: normalizeBuddyColor(color),
       providerId: providerId,
       model: model,
       models: const <String>['claude-sonnet-4', 'claude-opus-4'],
@@ -3033,6 +3035,8 @@ class FakeDaemonClient implements DaemonClient {
     String buddyId, {
     String? name,
     String? persona,
+    bool clearColor = false,
+    String? color,
     String? providerId,
     bool clearModel = false,
     String? model,
@@ -3063,6 +3067,9 @@ class FakeDaemonClient implements DaemonClient {
       existing.copyWith(
         name: name,
         persona: persona,
+        color: clearColor
+            ? () => null
+            : (color != null ? () => normalizeBuddyColor(color) : null),
         providerId: providerId,
         model: clearModel ? () => null : (model != null ? () => model : null),
         thinkingLevel: clearThinkingLevel

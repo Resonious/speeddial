@@ -11,6 +11,7 @@ import 'package:speeddial_app/src/state/buddies_store.dart';
 import 'package:speeddial_app/src/state/chat_store.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
+import 'package:speeddial_app/src/ui/buddy/buddy_config_page.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_right_panel.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
 import 'package:speeddial_app/src/ui/chat/replies.dart';
@@ -1093,6 +1094,129 @@ void main() {
       );
     },
   );
+
+  testWidgets('BuddyStatusGlyph eases sprite color changes and honors reduced motion', (
+    WidgetTester tester,
+  ) async {
+    Widget glyph(Color? color, {bool disableAnimations = false}) => MediaQuery(
+      data: MediaQueryData(disableAnimations: disableAnimations),
+      child: Theme(
+        data: buildSpeedDialTheme(),
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: BuddyStatusGlyph(
+            status: BuddyStatus.idle,
+            size: 48,
+            color: color,
+          ),
+        ),
+      ),
+    );
+
+    // First build holds still.
+    await tester.pumpWidget(glyph(null));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.hasRunningAnimations, isFalse);
+
+    // Changing color plays a short finite tint transition, then stops.
+    await tester.pumpWidget(glyph(const Color(0xFF3B82F6)));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.hasRunningAnimations, isTrue);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.hasRunningAnimations, isFalse);
+
+    // Reduced motion swaps immediately without starting a ticker.
+    await tester.pumpWidget(
+      glyph(const Color(0xFF22B573), disableAnimations: true),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(tester.hasRunningAnimations, isFalse);
+  });
+
+  testWidgets('BuddyConfigPage picks preset, custom hex, and resets Buddy color', (
+    WidgetTester tester,
+  ) async {
+    final AppData data = await _createTestAppData();
+    addTearDown(data.dispose);
+    final Buddy existing = data.buddies.buddiesFor('test').first;
+    expect(existing.color, isNull);
+
+    Future<void> openConfig(Buddy buddy) async {
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            key: ValueKey<String>('config-${buddy.color ?? 'default'}'),
+            theme: buildSpeedDialTheme(),
+            home: Builder(
+              builder: (BuildContext context) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    key: const Key('open-buddy-config'),
+                    onPressed: () {
+                      Navigator.of(context).push<Buddy>(
+                        MaterialPageRoute<Buddy>(
+                          builder: (BuildContext _) => AppScope(
+                            data: data,
+                            child: BuddyConfigPage(
+                              daemonId: 'test',
+                              existing: buddy,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open-buddy-config')));
+      await tester.pumpAndSettle();
+    }
+
+    // Tap the Cobalt preset swatch and save.
+    await openConfig(existing);
+    await tester.tap(find.byKey(const Key('buddy-color-preset-#3B82F6')));
+    await tester.pumpAndSettle();
+    expect(find.text('Cobalt'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('buddy-config-save')));
+    await tester.pumpAndSettle();
+
+    final Buddy updated = data.buddies.buddyById('test', existing.id)!;
+    expect(updated.color, equals('#3B82F6'));
+
+    // Reopen config and set a custom hex color.
+    await openConfig(updated);
+    await tester.tap(find.byKey(const Key('buddy-color-custom')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('buddy-color-hex-input')),
+      '#12ab34',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('#12AB34'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('buddy-config-save')));
+    await tester.pumpAndSettle();
+    expect(
+      data.buddies.buddyById('test', existing.id)?.color,
+      equals('#12AB34'),
+    );
+
+    // Reopen config and reset back to default Ember.
+    final Buddy customSaved = data.buddies.buddyById('test', existing.id)!;
+    await openConfig(customSaved);
+    await tester.tap(find.byKey(const Key('buddy-color-preset-default')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('buddy-config-save')));
+    await tester.pumpAndSettle();
+    expect(data.buddies.buddyById('test', existing.id)?.color, isNull);
+  });
 }
 
 class _FailingTurnsBuddyClient extends FakeDaemonClient {

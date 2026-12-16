@@ -5,6 +5,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 import '../../scope.dart';
 import '../../state/projects_store.dart';
 import '../../state/settings_store.dart';
+import '../buddy/buddy_color.dart';
 import '../buddy/buddy_config_page.dart';
 import '../buddy/buddy_status_glyph.dart';
 import '../connection_status_indicator.dart';
@@ -1661,6 +1662,7 @@ class _BuddiesSectionState extends State<_BuddiesSection> {
                                 status: buddy.status,
                                 size: 18,
                                 dormant: dormant,
+                                color: parseBuddyColor(buddy.color),
                               ),
                               const SizedBox(width: 10),
                               Expanded(
