@@ -135,6 +135,7 @@ class BuddyEngine {
     BuddyAgentSpawner? agentSpawner,
     Duration watcherPollInterval = const Duration(seconds: 15),
     Duration reflectionCooldown = kDefaultReflectionCooldown,
+    Duration reflectionNoopCooldown = kDefaultReflectionNoopCooldown,
     int reflectionHeavyToolThreshold = kDefaultReflectionHeavyToolThreshold,
     this.uploads,
     this.mcpServersForBuddy,
@@ -155,6 +156,7 @@ class BuddyEngine {
        _agentSpawner = agentSpawner, // ignore: prefer_initializing_formals — public API name
        _watcherPollInterval = watcherPollInterval, // ignore: prefer_initializing_formals — public API name
        _reflectionCooldown = reflectionCooldown, // ignore: prefer_initializing_formals — public API name
+       _reflectionNoopCooldown = reflectionNoopCooldown, // ignore: prefer_initializing_formals — public API name
        _reflectionHeavyToolThreshold = reflectionHeavyToolThreshold; // ignore: prefer_initializing_formals — public API name
 
   final DaemonStore _store;
@@ -164,6 +166,7 @@ class BuddyEngine {
   final BuddyAgentSpawner? _agentSpawner;
   final Duration _watcherPollInterval;
   final Duration _reflectionCooldown;
+  final Duration _reflectionNoopCooldown;
   final int _reflectionHeavyToolThreshold;
 
   UploadStore? uploads;
@@ -1601,22 +1604,30 @@ class BuddyEngine {
           !runtime.client!.isClosed &&
           !_needsRotation(runtime, liveConfig, _now().toUtc())) {
         final DateTime nowUtc = _now().toUtc();
-        final DateTime? lastReflection = runtime.store
-            .lastTurnStartedAtForSource(BuddyTurnSource.reflection);
+        final ({DateTime startedAt, bool ranTools})? lastReflection = runtime
+            .store
+            .lastReflectionTurn();
+        final Duration requiredCooldown = (lastReflection?.ranTools ?? true)
+            ? _reflectionCooldown
+            : _reflectionNoopCooldown;
         final bool cooldownElapsed =
             lastReflection == null ||
-            nowUtc.difference(lastReflection) >= _reflectionCooldown;
+            nowUtc.difference(lastReflection.startedAt) >= requiredCooldown;
         if (cooldownElapsed) {
           final List<RecordedBuddyToolCall> recentCalls = runtime.store
               .listRecentToolCalls(
                 maxSessions: 10,
                 since: nowUtc.subtract(const Duration(days: 7)),
               );
+          final List<BuddyMemo> activeMemos = runtime.store.listActiveMemos(
+            now: nowUtc,
+          );
           runtime.pendingReflection = analyzeBuddyRedundancy(
             recentToolCalls: recentCalls,
             currentSessionId: providerSessionId,
             currentTurnId: turnId,
             triggerSource: source,
+            activeMemos: activeMemos,
             heavyProactiveToolThreshold: _reflectionHeavyToolThreshold,
           );
         }

@@ -14,8 +14,15 @@ import 'buddy_store.dart';
 /// turn to trigger an efficiency reflection pass.
 const int kDefaultReflectionHeavyToolThreshold = 8;
 
-/// Default minimum spacing between automatic reflection turns per Buddy.
+/// Default minimum spacing after a reflection turn that acted (ran tools).
 const Duration kDefaultReflectionCooldown = Duration(hours: 24);
+
+/// Default minimum spacing after a no-op reflection turn (0 tool calls).
+const Duration kDefaultReflectionNoopCooldown = Duration(hours: 4);
+
+/// Minimum distinct sessions required before flagging generic non-discovery
+/// command repeats (discovery lookups still trigger at 2 sessions).
+const int kDefaultReflectionGenericMinSessions = 3;
 
 /// Maximum number of repeated patterns surfaced in a reflection prompt.
 const int kMaxReflectionReportedPatterns = 6;
@@ -78,10 +85,16 @@ BuddyRedundancyReport? analyzeBuddyRedundancy({
   required String currentSessionId,
   required String currentTurnId,
   required BuddyTurnSource triggerSource,
+  List<BuddyMemo> activeMemos = const <BuddyMemo>[],
   int heavyProactiveToolThreshold = kDefaultReflectionHeavyToolThreshold,
+  int genericMinSessions = kDefaultReflectionGenericMinSessions,
 }) {
   if (triggerSource == BuddyTurnSource.reflection) return null;
   if (recentToolCalls.isEmpty) return null;
+
+  final String memoText = activeMemos
+      .map((BuddyMemo m) => m.content.toLowerCase())
+      .join('\n');
 
   int currentTurnToolCount = 0;
   final Map<String, _PatternBucket> buckets = <String, _PatternBucket>{};
@@ -90,7 +103,10 @@ BuddyRedundancyReport? analyzeBuddyRedundancy({
     if (call.turnId == currentTurnId) {
       currentTurnToolCount += 1;
     }
-    final List<_ExtractedPattern> extracted = _extractPatterns(call);
+    final List<_ExtractedPattern> extracted = _extractPatterns(
+      call,
+      memoText: memoText,
+    );
     for (final _ExtractedPattern pat in extracted) {
       final _PatternBucket bucket = buckets.putIfAbsent(
         pat.key,
@@ -120,7 +136,8 @@ BuddyRedundancyReport? analyzeBuddyRedundancy({
 
   final List<RepeatedToolPattern> repeated = <RepeatedToolPattern>[
     for (final _PatternBucket b in buckets.values)
-      if (b.inCurrentSession && b.sessions.length >= 2)
+      if (b.inCurrentSession &&
+          b.sessions.length >= (b.isDiscovery ? 2 : genericMinSessions))
         RepeatedToolPattern(
           key: b.key,
           sample: b.sample,
@@ -191,6 +208,7 @@ const Set<String> _kIgnoredShellHead = <String>{
   'cd',
   'pwd',
   'ls',
+  'date',
   'echo',
   'printf',
   'true',
@@ -211,11 +229,31 @@ const Set<String> _kIgnoredShellHead = <String>{
   'do',
 };
 
-List<_ExtractedPattern> _extractPatterns(RecordedBuddyToolCall call) {
+const Set<String> _kScriptRunners = <String>{
+  'python',
+  'python3',
+  'bash',
+  'sh',
+  'zsh',
+  'node',
+  'ruby',
+  'perl',
+  'dart',
+};
+
+final RegExp _kLocalAssetToken = RegExp(
+  r'^(?:\./)?([A-Za-z0-9_.-]+\.(?:py|sh|md|txt|js|ts|rb|pl|dart|sql|json|yaml|yml))$',
+  caseSensitive: false,
+);
+
+List<_ExtractedPattern> _extractPatterns(
+  RecordedBuddyToolCall call, {
+  required String memoText,
+}) {
   final Map<String, Object?>? input = call.rawInput;
   final String? shellCommand = _extractShellCommand(input);
   if (shellCommand != null && shellCommand.trim().isNotEmpty) {
-    return _extractShellPatterns(shellCommand);
+    return _extractShellPatterns(shellCommand, memoText: memoText);
   }
   // Non-shell tool calls (e.g., direct MCP tools or file readers).
   final String label = call.title.trim();
@@ -270,7 +308,10 @@ bool _looksLikeDocOrSchemaPath(String path) {
       lower.contains('/migrations');
 }
 
-List<_ExtractedPattern> _extractShellPatterns(String command) {
+List<_ExtractedPattern> _extractShellPatterns(
+  String command, {
+  required String memoText,
+}) {
   final List<_ExtractedPattern> out = <_ExtractedPattern>[];
   final Set<String> seenInCall = <String>{};
 
@@ -349,6 +390,10 @@ List<_ExtractedPattern> _extractShellPatterns(String command) {
     if (parts.isEmpty) continue;
     final String head = parts.first.split('/').last;
     if (_kIgnoredShellHead.contains(head)) continue;
+    // Skip intentional local workspace helper scripts (e.g. `python3 helper.py`,
+    // `./check.sh`) and commands referencing files already documented in memos.
+    if (_isLocalWorkspaceScript(parts)) continue;
+    if (_isConsolidatedInMemos(primary, parts, memoText)) continue;
 
     final String normalized = _normalizeShellCommand(primary);
     if (normalized.length < 6) continue;
@@ -389,6 +434,48 @@ String _normalizeTokens(String text) {
       .replaceAll(_kNumberToken, '<n>')
       .replaceAll(_kWhitespace, ' ')
       .trim();
+}
+
+bool _isLocalWorkspaceScript(List<String> parts) {
+  if (parts.isEmpty) return false;
+  final String first = parts.first;
+  if (first.startsWith('./') && first.length > 2) return true;
+  final String head = first.split('/').last;
+  if (!_kScriptRunners.contains(head)) return false;
+  for (int i = 1; i < parts.length; i++) {
+    final String arg = parts[i];
+    if (arg == '-c' || arg == '-e' || arg == '-m') return false;
+    if (arg == 'run' && head == 'dart') continue;
+    if (arg.startsWith('-')) continue;
+    final String unquoted = arg.replaceAll('"', '').replaceAll("'", '');
+    // Relative script file in the Buddy workspace (no parent traversal, no
+    // absolute path).
+    if (!unquoted.startsWith('/') &&
+        !unquoted.contains('..') &&
+        _kLocalAssetToken.hasMatch(unquoted)) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool _isConsolidatedInMemos(
+  String primary,
+  List<String> parts,
+  String memoText,
+) {
+  if (memoText.isEmpty) return false;
+  final String lowerPrimary = primary.toLowerCase();
+  if (lowerPrimary.length >= 8 && memoText.contains(lowerPrimary)) return true;
+  for (final String rawToken in parts.skip(1)) {
+    final String token = rawToken.replaceAll('"', '').replaceAll("'", '');
+    final RegExpMatch? m = _kLocalAssetToken.firstMatch(token);
+    if (m != null && memoText.contains(m.group(1)!.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 String _truncate(String s, {int max = 140}) {

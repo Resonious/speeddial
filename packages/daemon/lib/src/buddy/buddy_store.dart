@@ -923,6 +923,30 @@ class BuddyStore {
     return _tryParseDate(rows.first['started_at'] as String?);
   }
 
+  /// Returns the most recent `reflection` turn's start timestamp and whether it
+  /// executed at least one tool call (used to distinguish acted reflections
+  /// from no-op `NO_REPLY` reflections for tiered cooldowns).
+  ({DateTime startedAt, bool ranTools})? lastReflectionTurn() {
+    final ResultSet rows = _db.select('''
+      SELECT t.started_at,
+             EXISTS(
+               SELECT 1 FROM events e
+               WHERE e.turn_id = t.id AND e.json LIKE '%"toolCall"%'
+             ) AS ran_tools
+      FROM turns t
+      WHERE t.source = 'reflection'
+      ORDER BY t.started_at DESC, t.rowid DESC
+      LIMIT 1
+    ''');
+    if (rows.isEmpty) return null;
+    final DateTime? startedAt = _tryParseDate(
+      rows.first['started_at'] as String?,
+    );
+    if (startedAt == null) return null;
+    final int ranTools = rows.first['ran_tools'] as int? ?? 0;
+    return (startedAt: startedAt, ranTools: ranTools != 0);
+  }
+
   /// Returns deduplicated tool calls recorded across the most recent distinct
   /// non-reflection provider sessions, ordered chronologically.
   List<RecordedBuddyToolCall> listRecentToolCalls({

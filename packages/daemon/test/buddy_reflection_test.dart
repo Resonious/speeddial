@@ -263,53 +263,119 @@ void main() {
       );
     });
 
-    test('ignores own buddy.db sqlite3 lookups', () {
+    test('ignores own buddy.db sqlite3 lookups, date, workspace scripts, and memoized assets', () {
+      final DateTime now = DateTime.utc(2026, 12, 16, 2, 0);
+      final List<BuddyMemo> memos = <BuddyMemo>[
+        BuddyMemo(
+          id: 1,
+          key: 'heartbeat_slack_requests',
+          content:
+              'EVERY heartbeat: run `python3 slack_requests.py scan` and follow slack_requests.md',
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ];
       final List<RecordedBuddyToolCall> calls = <RecordedBuddyToolCall>[
-        shellCall(
-          session: 'sess-1',
-          turn: 't1',
-          id: 'c1',
-          command:
-              'sqlite3 -cmd ".timeout 5000" buddy.db "SELECT id FROM messages LIMIT 5"',
-        ),
-        shellCall(
-          session: 'sess-2',
-          turn: 't2',
-          id: 'c2',
-          command:
-              'sqlite3 -cmd ".timeout 5000" buddy.db "SELECT id FROM messages LIMIT 10"',
-        ),
+        for (int s = 1; s <= 3; s++) ...<RecordedBuddyToolCall>[
+          shellCall(
+            session: 'sess-$s',
+            turn: 't$s',
+            id: 'c$s-db',
+            command:
+                'sqlite3 -cmd ".timeout 5000" buddy.db "SELECT id FROM messages LIMIT $s"',
+          ),
+          shellCall(
+            session: 'sess-$s',
+            turn: 't$s',
+            id: 'c$s-date',
+            command: 'date -u +%s',
+          ),
+          shellCall(
+            session: 'sess-$s',
+            turn: 't$s',
+            id: 'c$s-script',
+            command:
+                'cat slack_requests.md && python3 slack_requests.py scan && ./helper.sh',
+          ),
+          shellCall(
+            session: 'sess-$s',
+            turn: 't$s',
+            id: 'c$s-finish',
+            command: 'python3 slack_requests.py finish 179735752$s',
+          ),
+        ],
       ];
 
       final BuddyRedundancyReport? report = analyzeBuddyRedundancy(
         recentToolCalls: calls,
-        currentSessionId: 'sess-2',
-        currentTurnId: 't2',
+        currentSessionId: 'sess-3',
+        currentTurnId: 't3',
         triggerSource: BuddyTurnSource.heartbeat,
+        activeMemos: memos,
       );
       expect(report, isNull);
-    });
 
-    test('requires >= 2 non-discovery repeated commands to trigger', () {
-      final List<RecordedBuddyToolCall> oneRepeat = <RecordedBuddyToolCall>[
+      // Genuine MCP schema discovery still triggers at 2 sessions even when
+      // the tool name appears in active memos.
+      final List<RecordedBuddyToolCall> discoveryCalls = <RecordedBuddyToolCall>[
         shellCall(
           session: 'sess-1',
           turn: 't1',
-          id: 'c1',
-          command:
-              'node_modules/.bin/wrangler d1 execute accounter --remote --json --command "SELECT 1"',
+          id: 'd1',
+          command: 'freehand mcp tools speeddial Fastmail__search_email',
         ),
         shellCall(
           session: 'sess-2',
           turn: 't2',
-          id: 'c2',
-          command:
-              'node_modules/.bin/wrangler d1 execute accounter --remote --json --command "SELECT 2"',
+          id: 'd2',
+          command: 'freehand mcp tools speeddial Fastmail__search_email',
         ),
       ];
+      final BuddyRedundancyReport? discoveryReport = analyzeBuddyRedundancy(
+        recentToolCalls: discoveryCalls,
+        currentSessionId: 'sess-2',
+        currentTurnId: 't2',
+        triggerSource: BuddyTurnSource.heartbeat,
+        activeMemos: <BuddyMemo>[
+          BuddyMemo(
+            id: 2,
+            key: 'sources',
+            content: 'Use Fastmail__search_email via speeddial MCP.',
+            createdAt: now,
+            updatedAt: now,
+          ),
+        ],
+      );
+      expect(discoveryReport, isNotNull);
+      expect(
+        discoveryReport!.repeatedPatterns.single.key,
+        equals('mcp_tools:speeddial:Fastmail__search_email'),
+      );
+    });
+
+    test('requires >= 2 non-discovery repeated commands across >= 3 sessions to trigger', () {
+      final List<RecordedBuddyToolCall> twoSessions = <RecordedBuddyToolCall>[
+        for (int s = 1; s <= 2; s++) ...<RecordedBuddyToolCall>[
+          shellCall(
+            session: 'sess-$s',
+            turn: 't$s',
+            id: 'c$s-a',
+            command:
+                'node_modules/.bin/wrangler d1 execute accounter --remote --json --command "SELECT $s"',
+          ),
+          shellCall(
+            session: 'sess-$s',
+            turn: 't$s',
+            id: 'c$s-b',
+            command:
+                'freehand mcp call speeddial Fastmail__search_email \'{"query":"q$s"}\'',
+          ),
+        ],
+      ];
+      // Only 2 sessions of generic non-discovery commands should not trigger.
       expect(
         analyzeBuddyRedundancy(
-          recentToolCalls: oneRepeat,
+          recentToolCalls: twoSessions,
           currentSessionId: 'sess-2',
           currentTurnId: 't2',
           triggerSource: BuddyTurnSource.heartbeat,
@@ -317,27 +383,44 @@ void main() {
         isNull,
       );
 
-      final List<RecordedBuddyToolCall> twoRepeats = <RecordedBuddyToolCall>[
-        ...oneRepeat,
-        shellCall(
-          session: 'sess-1',
-          turn: 't1',
-          id: 'c3',
-          command:
-              'freehand mcp call speeddial Fastmail__search_email \'{"query":"a"}\'',
+      // Adding a 3rd session of only 1 command still does not trigger.
+      final List<RecordedBuddyToolCall> oneRepeat3Sessions =
+          <RecordedBuddyToolCall>[
+            ...twoSessions,
+            shellCall(
+              session: 'sess-3',
+              turn: 't3',
+              id: 'c3-a',
+              command:
+                  'node_modules/.bin/wrangler d1 execute accounter --remote --json --command "SELECT 3"',
+            ),
+          ];
+      expect(
+        analyzeBuddyRedundancy(
+          recentToolCalls: oneRepeat3Sessions,
+          currentSessionId: 'sess-3',
+          currentTurnId: 't3',
+          triggerSource: BuddyTurnSource.heartbeat,
         ),
-        shellCall(
-          session: 'sess-2',
-          turn: 't2',
-          id: 'c4',
-          command:
-              'freehand mcp call speeddial Fastmail__search_email \'{"query":"b"}\'',
-        ),
-      ];
+        isNull,
+      );
+
+      // 2 distinct generic commands across 3 sessions triggers reflection.
+      final List<RecordedBuddyToolCall> twoRepeats3Sessions =
+          <RecordedBuddyToolCall>[
+            ...oneRepeat3Sessions,
+            shellCall(
+              session: 'sess-3',
+              turn: 't3',
+              id: 'c3-b',
+              command:
+                  'freehand mcp call speeddial Fastmail__search_email \'{"query":"q3"}\'',
+            ),
+          ];
       final BuddyRedundancyReport? report = analyzeBuddyRedundancy(
-        recentToolCalls: twoRepeats,
-        currentSessionId: 'sess-2',
-        currentTurnId: 't2',
+        recentToolCalls: twoRepeats3Sessions,
+        currentSessionId: 'sess-3',
+        currentTurnId: 't3',
         triggerSource: BuddyTurnSource.heartbeat,
       );
       expect(report, isNotNull);
@@ -588,7 +671,7 @@ void main() {
             .join();
         expect(visibleText, isNot(contains('Saved wrangler flags to memos.')));
 
-        // 3. Advance 1h (still inside 24h reflection cooldown) -> heartbeat on
+        // 3. Advance 1h (inside 4h no-op reflection cooldown) -> heartbeat on
         // spawn-3-1 repeats the same curl, must NOT trigger another reflection.
         clock = clock.add(const Duration(hours: 1));
         await engine.nudge(created.id);
@@ -599,6 +682,52 @@ void main() {
               .listTurns(created.id)
               .where((BuddyTurn t) => t.source == BuddyTurnSource.reflection),
           hasLength(1),
+        );
+
+        // 4. Advance another 3.5h (4.5h total > 4h no-op cooldown) -> previous
+        // reflection ran 0 tools, so a new redundant turn CAN trigger reflection
+        // again. Script this second reflection to run a tool (acted).
+        scripted.addAll(<_ScriptedCall>[
+          _ScriptedCall(
+            reply: 'Checked a fourth time.',
+            toolCommands: const <String>[
+              'curl -fsSL https://developers.cloudflare.com/d1/wrangler-commands/',
+            ],
+          ),
+          _ScriptedCall(
+            reply: kBuddyNoReplySentinel,
+            toolCommands: const <String>[
+              'sqlite3 buddy.db "INSERT INTO memos(key,content) VALUES (\'wrangler\',\'flags\')"',
+            ],
+          ),
+          _ScriptedCall(
+            reply: 'Checked a fifth time.',
+            toolCommands: const <String>[
+              'curl -fsSL https://developers.cloudflare.com/d1/wrangler-commands/',
+            ],
+          ),
+        ]);
+        clock = clock.add(const Duration(hours: 3, minutes: 30));
+        await engine.nudge(created.id);
+        await _waitForIdle(engine);
+        expect(
+          engine
+              .listTurns(created.id)
+              .where((BuddyTurn t) => t.source == BuddyTurnSource.reflection),
+          hasLength(2),
+        );
+
+        // 5. Advance 5h (> 4h no-op cooldown, < 24h acted cooldown) -> because
+        // reflection #2 ran a tool call, the full 24h cooldown applies and
+        // reflection must NOT fire yet.
+        clock = clock.add(const Duration(hours: 5));
+        await engine.nudge(created.id);
+        await _waitForIdle(engine);
+        expect(
+          engine
+              .listTurns(created.id)
+              .where((BuddyTurn t) => t.source == BuddyTurnSource.reflection),
+          hasLength(2),
         );
       },
     );
