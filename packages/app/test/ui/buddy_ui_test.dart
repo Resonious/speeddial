@@ -1217,6 +1217,177 @@ void main() {
     await tester.pumpAndSettle();
     expect(data.buddies.buddyById('test', existing.id)?.color, isNull);
   });
+
+  testWidgets(
+    'reconnect resync does not clear unread for a previously opened unseen Buddy',
+    (WidgetTester tester) async {
+      final _UnreadTrackingBuddyClient client = _UnreadTrackingBuddyClient();
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', client);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      // Opening Buddy subscribes its event stream and marks it read.
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialLightTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.markReadCalls, equals(1));
+      expect(data.buddies.buddyById('test', buddy.id)!.unreadCount, equals(0));
+
+      // Navigate away so BuddyChatPane is no longer mounted, then receive new
+      // unread messages and simulate a WebSocket reconnect resync.
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialLightTheme(),
+            home: const Scaffold(body: SizedBox.shrink()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      client.setUnreadAndResync(buddy, 2);
+      await tester.pumpAndSettle();
+
+      expect(client.markReadCalls, equals(1));
+      expect(data.buddies.buddyById('test', buddy.id)!.unreadCount, equals(2));
+    },
+  );
+
+  testWidgets(
+    'BuddyChatPane waits for AppLifecycleState.resumed before marking unread read',
+    (WidgetTester tester) async {
+      final _UnreadTrackingBuddyClient client = _UnreadTrackingBuddyClient(
+        initialUnread: 0,
+      );
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      data.registerClient('test', client);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialLightTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.markReadCalls, equals(0));
+
+      // Background the app through the real lifecycle transitions, then deliver
+      // a new Buddy reply.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      client.emitUnreadUpdate(buddy, 1);
+      await tester.pumpAndSettle();
+
+      expect(client.markReadCalls, equals(0));
+      expect(data.buddies.buddyById('test', buddy.id)!.unreadCount, equals(1));
+
+      // Returning to the foreground clears the unread count only on resumed.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(client.markReadCalls, equals(0));
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(client.markReadCalls, equals(1));
+      expect(data.buddies.buddyById('test', buddy.id)!.unreadCount, equals(0));
+    },
+  );
+}
+
+class _UnreadTrackingBuddyClient extends FakeDaemonClient {
+  _UnreadTrackingBuddyClient({int initialUnread = 1}) : _unread = initialUnread;
+
+  final StreamController<Buddy> _updates = StreamController<Buddy>.broadcast();
+  final StreamController<void> _resyncs = StreamController<void>.broadcast();
+  int _unread;
+  int markReadCalls = 0;
+
+  @override
+  Stream<Buddy> get buddyUpdates => _updates.stream;
+
+  @override
+  Stream<void> get resynced => _resyncs.stream;
+
+  @override
+  Future<List<Buddy>> listBuddies() async {
+    final List<Buddy> base = await super.listBuddies();
+    return <Buddy>[
+      for (final Buddy b in base) b.copyWith(unreadCount: _unread),
+    ];
+  }
+
+  @override
+  Future<Buddy> markBuddyRead(String buddyId) async {
+    markReadCalls++;
+    _unread = 0;
+    final Buddy updated = (await super.markBuddyRead(
+      buddyId,
+    )).copyWith(unreadCount: 0);
+    return updated;
+  }
+
+  void emitUnreadUpdate(Buddy buddy, int count) {
+    _unread = count;
+    _updates.add(buddy.copyWith(unreadCount: count));
+  }
+
+  void setUnreadAndResync(Buddy buddy, int count) {
+    _unread = count;
+    _updates.add(buddy.copyWith(unreadCount: count));
+    _resyncs.add(null);
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _updates.close();
+    await _resyncs.close();
+    await super.dispose();
+  }
 }
 
 class _FailingTurnsBuddyClient extends FakeDaemonClient {

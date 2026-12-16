@@ -293,7 +293,9 @@ class BuddiesStore extends ChangeNotifier {
   ///
   /// Each endpoint settles independently so a failure in a secondary panel
   /// (for example `buddies.turns` failing to decode a newer turn source) never
-  /// discards the chat timeline or skips `markRead`.
+  /// discards the chat timeline. Does not call [markRead] — only an actively
+  /// viewed foreground [BuddyChatPane] marks a Buddy read so background
+  /// reconnect resyncs never wipe unreads for unseen Buddies.
   Future<void> loadBuddyDetails(String daemonId, String buddyId) async {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
     final int generation = (_loadGeneration[key] ?? 0) + 1;
@@ -368,16 +370,6 @@ class BuddiesStore extends ChangeNotifier {
         _hasMoreHistory[key] = page.hasMore;
         _historyLoaded[key] = true;
         _historyError.remove(key);
-
-        final Buddy? current = buddyById(daemonId, buddyId);
-        if (current != null && current.unreadCount > 0) {
-          unawaited(
-            markRead(
-              daemonId,
-              buddyId,
-            ).then<void>((_) {}, onError: (Object _) {}),
-          );
-        }
       } else {
         _historyError[key] = historyRes.error;
       }
@@ -692,6 +684,11 @@ class BuddiesStore extends ChangeNotifier {
   }
 
   Future<Buddy> markRead(String daemonId, String buddyId) async {
+    final Buddy? previous = buddyById(daemonId, buddyId);
+    if (previous != null && previous.unreadCount > 0 && !_disposed) {
+      _upsertBuddyLocal(daemonId, previous.copyWith(unreadCount: 0));
+      notifyListeners();
+    }
     try {
       final Buddy updated = await _clientFor(daemonId).markBuddyRead(buddyId);
       if (!_disposed) {
@@ -700,6 +697,15 @@ class BuddiesStore extends ChangeNotifier {
       }
       return updated;
     } on Object catch (error) {
+      if (!_disposed && previous != null && previous.unreadCount > 0) {
+        final Buddy? current = buddyById(daemonId, buddyId);
+        if (current != null && current.unreadCount == 0) {
+          _upsertBuddyLocal(
+            daemonId,
+            current.copyWith(unreadCount: previous.unreadCount),
+          );
+        }
+      }
       _lastError = error;
       _errorByDaemon[daemonId] = error;
       if (!_disposed) notifyListeners();

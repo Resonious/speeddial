@@ -349,6 +349,15 @@ class HomeBuddyCard extends StatelessWidget {
 
   String get _status {
     if (dormant) return 'Out of reach';
+    if (buddy.status == BuddyStatus.idle && buddy.unreadCount > 0) {
+      final String label = buddy.unreadCount == 1
+          ? '1 new message'
+          : '${buddy.unreadCount} new messages';
+      return switch (buddy.lastTurnAt) {
+        final DateTime at => '$label · ${_ago(at, now)}',
+        null => label,
+      };
+    }
     return switch (buddy.status) {
       BuddyStatus.running => 'Speaking…',
       BuddyStatus.checking => 'Checking in…',
@@ -378,7 +387,9 @@ class HomeBuddyCard extends StatelessWidget {
       child: HomeCard(
         borderColor: pending > 0
             ? colors.waitingPermission.withValues(alpha: 0.7)
-            : null,
+            : (buddy.unreadCount > 0 && !dormant
+                  ? scheme.primary.withValues(alpha: 0.45)
+                  : null),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -412,7 +423,11 @@ class HomeBuddyCard extends StatelessWidget {
                       style: textTheme.bodySmall?.copyWith(
                         color: buddy.status == BuddyStatus.error && !dormant
                             ? colors.error
-                            : scheme.onSurfaceVariant,
+                            : (buddy.status == BuddyStatus.idle &&
+                                      buddy.unreadCount > 0 &&
+                                      !dormant
+                                  ? scheme.onSurface
+                                  : scheme.onSurfaceVariant),
                       ),
                     ),
                   ],

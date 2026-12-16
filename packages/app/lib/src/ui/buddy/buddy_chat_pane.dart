@@ -52,7 +52,8 @@ class BuddyChatPane extends StatefulWidget {
   State<BuddyChatPane> createState() => _BuddyChatPaneState();
 }
 
-class _BuddyChatPaneState extends State<BuddyChatPane> {
+class _BuddyChatPaneState extends State<BuddyChatPane>
+    with WidgetsBindingObserver {
   final TextEditingController _composerController = TextEditingController();
   final FocusNode _composerFocus = FocusNode();
   final List<OutgoingAttachment> _attachments = <OutgoingAttachment>[];
@@ -76,6 +77,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pasteImageAction = PasteImageAction(_pasteImage);
   }
 
@@ -85,11 +87,21 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
     final AppData data = AppScope.of(context);
     if (!identical(_data, data)) {
       _data?.connections.removeListener(_onConnectionsChanged);
+      _data?.buddies.removeListener(_onBuddiesChanged);
       _data = data;
       _lastConnStatus = data.connections.statusOf(widget.daemonId);
       data.connections.addListener(_onConnectionsChanged);
+      data.buddies.addListener(_onBuddiesChanged);
     }
     _ensureLoaded();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _lastMarkReadAttemptedUnread = 0;
+      _maybeMarkRead();
+    }
   }
 
   @override
@@ -121,6 +133,61 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
                 HistoryStatus.failed) &&
         !data.buddies.isLoadingHistoryFor(widget.daemonId, widget.buddyId)) {
       _retryLoadHistory();
+    } else if (!next.outOfReach) {
+      _maybeMarkRead();
+    }
+  }
+
+  void _onBuddiesChanged() {
+    _maybeMarkRead();
+  }
+
+  bool get _isAppForeground {
+    final AppLifecycleState? state = WidgetsBinding.instance.lifecycleState;
+    return state == null || state == AppLifecycleState.resumed;
+  }
+
+  void _maybeMarkRead({bool defer = false}) {
+    final AppData? data = _data;
+    if (data == null || !mounted || !_isAppForeground) return;
+    final bool dormant = data.connections.statusOf(widget.daemonId).outOfReach;
+    final Buddy? buddy = data.buddies.buddyById(widget.daemonId, widget.buddyId);
+    if (buddy == null) return;
+    if (buddy.unreadCount == 0) {
+      if (!_markingRead) _lastMarkReadAttemptedUnread = 0;
+      return;
+    }
+    if (dormant ||
+        _markingRead ||
+        buddy.unreadCount == _lastMarkReadAttemptedUnread ||
+        !data.buddies.hasLoadedHistoryFor(widget.daemonId, widget.buddyId)) {
+      return;
+    }
+    _markingRead = true;
+    _lastMarkReadAttemptedUnread = buddy.unreadCount;
+    final String daemonId = widget.daemonId;
+    final String buddyId = widget.buddyId;
+    Future<void> run() async {
+      try {
+        if (!mounted ||
+            !_isAppForeground ||
+            widget.daemonId != daemonId ||
+            widget.buddyId != buddyId) {
+          return;
+        }
+        await data.buddies.markRead(daemonId, buddyId);
+        _lastMarkReadAttemptedUnread = 0;
+      } on Object {
+        // Keep _lastMarkReadAttemptedUnread so a failing markRead never loops.
+      } finally {
+        _markingRead = false;
+      }
+    }
+
+    if (defer) {
+      Future<void>.microtask(run);
+    } else {
+      unawaited(run());
     }
   }
 
@@ -135,32 +202,6 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
           .loadBuddyDetails(daemonId, buddyId)
           .catchError((Object _) {}),
     );
-  }
-
-  void _scheduleMarkReadIfNeeded(AppData data, Buddy buddy, bool dormant) {
-    if (dormant ||
-        _markingRead ||
-        buddy.unreadCount <= 0 ||
-        buddy.unreadCount == _lastMarkReadAttemptedUnread ||
-        !data.buddies.hasLoadedHistoryFor(widget.daemonId, widget.buddyId)) {
-      return;
-    }
-    _markingRead = true;
-    _lastMarkReadAttemptedUnread = buddy.unreadCount;
-    final String daemonId = widget.daemonId;
-    final String buddyId = widget.buddyId;
-    Future<void>.microtask(() async {
-      try {
-        if (!mounted || widget.daemonId != daemonId || widget.buddyId != buddyId) {
-          return;
-        }
-        await data.buddies.markRead(daemonId, buddyId);
-      } on Object {
-        // Keep _lastMarkReadAttemptedUnread so a failing markRead never loops.
-      } finally {
-        _markingRead = false;
-      }
-    });
   }
 
   void _ensureLoaded() {
@@ -189,7 +230,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _data?.connections.removeListener(_onConnectionsChanged);
+    _data?.buddies.removeListener(_onBuddiesChanged);
     _uploadProgress.dispose();
     _composerController.dispose();
     _composerFocus.dispose();
@@ -487,9 +530,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane> {
           widget.buddyId,
         );
         if (buddy.unreadCount == 0) {
-          _lastMarkReadAttemptedUnread = 0;
+          if (!_markingRead) _lastMarkReadAttemptedUnread = 0;
         } else {
-          _scheduleMarkReadIfNeeded(data, buddy, dormant);
+          _maybeMarkRead(defer: true);
         }
         final bool bare = items.isEmpty && !active;
         final bool historyFailed = historyStatus == HistoryStatus.failed;

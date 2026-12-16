@@ -419,10 +419,14 @@ void main() {
         providerId: 'omp',
       );
 
-      // 1) Normal user exchange first.
+      // 1) Normal user exchange first — Buddy's reply marks unread until
+      // acknowledged by an active client (just like regular sessions).
       turns.add(_ScriptedTurn(reply: 'All systems nominal.'));
       await engine.sendMessage(buddy.id, text: 'Status?');
       await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(1));
+      engine.markRead(buddy.id);
+      expect(engine.getBuddy(buddy.id)!.unreadCount, equals(0));
 
       // 2) Silent heartbeat that writes a memo via external SQLite connection and replies NO_REPLY.
       turns.add(

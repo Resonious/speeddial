@@ -519,7 +519,7 @@ class BuddyEngine {
     return runtime.store.listTurns(limit: limit);
   }
 
-  /// Clears unread proactive count for [buddyId].
+  /// Clears unread reply count for [buddyId].
   Buddy markRead(String buddyId) {
     _requireConfig(buddyId);
     _store.clearBuddyUnread(buddyId);
@@ -1572,14 +1572,15 @@ class BuddyEngine {
       );
 
       final String pushBody = spokenTexts.join('\n\n').trim();
-      if (isProactive && spoke && !cancelled) {
+      if (spoke && !cancelled) {
         _store.incrementBuddyUnread(runtime.id);
-        if (pushBody.isNotEmpty) {
-          onProactiveReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
+        final Buddy updated = _decorate(_requireConfig(runtime.id));
+        if (isProactive && pushBody.isNotEmpty) {
+          onProactiveReply?.call(updated, pushBody);
         }
-      }
-      if (spoke && !cancelled && pushBody.isNotEmpty) {
-        onReply?.call(_decorate(_requireConfig(runtime.id)), pushBody);
+        if (pushBody.isNotEmpty) {
+          onReply?.call(updated, pushBody);
+        }
       }
 
       runtime.sessionTurnCount += 1;

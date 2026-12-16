@@ -283,6 +283,7 @@ void main() {
     expect(inHome(find.text('Ops Buddy')), findsOneWidget);
     expect(inHome(find.text('Release Buddy')), findsOneWidget);
     expect(find.byKey(const Key('home-buddy-unread-b-rel')), findsOneWidget);
+    expect(inHome(find.textContaining('2 new messages')), findsOneWidget);
     expect(inHome(find.text('Fix the flaky test')), findsOneWidget);
     expect(inHome(find.text('Migrate settings')), findsOneWidget);
     expect(inHome(find.text('Quiet idle session')), findsNothing);
