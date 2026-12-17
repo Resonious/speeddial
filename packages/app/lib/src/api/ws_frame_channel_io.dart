@@ -16,7 +16,7 @@ DaemonFrameChannel connectWebSocketFrameChannel(
 /// Native `dart:io` WebSocket channel with an abortable per-attempt
 /// [io.HttpClient], bounded handshake timeout, and protocol-level keepalive
 /// pings.
-class _IoWebSocketDaemonFrameChannel implements DaemonFrameChannel {
+class _IoWebSocketDaemonFrameChannel implements CloseInfoDaemonFrameChannel {
   _IoWebSocketDaemonFrameChannel(
     Uri uri, {
     required Duration connectTimeout,
@@ -50,6 +50,8 @@ class _IoWebSocketDaemonFrameChannel implements DaemonFrameChannel {
   io.WebSocket? _webSocket;
   StreamSubscription<Object?>? _socketSub;
   Timer? _connectTimer;
+  int? _closeCode;
+  String? _closeReason;
   final Completer<void> _ready = Completer<void>();
   final StreamController<Object?> _incoming = StreamController<Object?>();
   bool _closed = false;
@@ -103,6 +105,8 @@ class _IoWebSocketDaemonFrameChannel implements DaemonFrameChannel {
           if (!_incoming.isClosed) _incoming.addError(error, stackTrace);
         },
         onDone: () {
+          _closeCode = socket.closeCode;
+          _closeReason = socket.closeReason;
           if (!_incoming.isClosed) unawaited(_incoming.close());
         },
       );
@@ -137,6 +141,12 @@ class _IoWebSocketDaemonFrameChannel implements DaemonFrameChannel {
 
   @override
   Future<void> get ready => _ready.future;
+
+  @override
+  int? get closeCode => _closeCode ?? _webSocket?.closeCode;
+
+  @override
+  String? get closeReason => _closeReason ?? _webSocket?.closeReason;
 
   @override
   Stream<Object?> get stream => _incoming.stream;

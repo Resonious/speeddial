@@ -24,6 +24,7 @@ class _FakeRelayServer {
   final Map<String, Map<int, WebSocket>> _clientsByRoom =
       <String, Map<int, WebSocket>>{};
   int _nextConnId = 1;
+  bool dropDaemonPongs = false;
 
   Uri get baseWsUri =>
       Uri.parse('ws://127.0.0.1:${_http.port}/api/relay/v1');
@@ -98,7 +99,7 @@ class _FakeRelayServer {
       ws.listen(
         (Object? data) {
           if (data is String) {
-            if (data == 'ping') ws.add('pong');
+            if (data == 'ping' && !dropDaemonPongs) ws.add('pong');
             return;
           }
           if (data is! List<int>) return;
@@ -432,6 +433,46 @@ void main() {
       addTearDown(client2.close);
       final Object? info = await client2.peer.call('daemon.info');
       expect((info! as Map<String, Object?>)['authRequired'], isTrue);
+    });
+
+    test('reconnects when keepalive pong times out on a half-dead socket', () async {
+      server = SpeedDialServer(
+        engine: engine,
+        store: store,
+        providers: ProviderRegistry(),
+      );
+      final NoiseKeyPair keyPair = store.getOrCreateRelayKeyPair();
+      final Completer<void> disconnected = Completer<void>();
+      final Completer<void> reconnected = Completer<void>();
+      int connects = 0;
+
+      final RelayConnector connector = RelayConnector(
+        server: server,
+        keyPair: keyPair,
+        relayUrl: relay.baseWsUri,
+        reconnectBase: const Duration(milliseconds: 25),
+        pingInterval: const Duration(milliseconds: 60),
+        pongTimeout: const Duration(milliseconds: 80),
+        onConnected: () {
+          connects++;
+          if (connects == 2 && !reconnected.isCompleted) {
+            reconnected.complete();
+          }
+        },
+        onDisconnected: () {
+          relay.dropDaemonPongs = false;
+          if (!disconnected.isCompleted) disconnected.complete();
+        },
+      );
+      addTearDown(connector.close);
+      connector.start();
+      await connector.waitUntilConnected().timeout(const Duration(seconds: 5));
+
+      // Simulate a half-open socket that stops answering text pings.
+      relay.dropDaemonPongs = true;
+      await disconnected.future.timeout(const Duration(seconds: 3));
+      await reconnected.future.timeout(const Duration(seconds: 3));
+      expect(connector.isConnected, isTrue);
     });
 
     test('persists and rotates relay static keypair in DaemonStore', () {

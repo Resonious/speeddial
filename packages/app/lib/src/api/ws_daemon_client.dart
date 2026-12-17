@@ -95,7 +95,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     // The explicit initializers (rather than `this.` formals) keep each
     // field's default next to its declaration.
     Duration reconnectBase = const Duration(milliseconds: 500),
-    Duration livenessProbeTimeout = const Duration(seconds: 3),
+    Duration? livenessProbeTimeout,
     Duration connectTimeout = const Duration(seconds: 10),
     Duration? pingInterval = const Duration(seconds: 25),
     this.historyDetail = SessionHistoryDetail.full,
@@ -108,8 +108,14 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
              pingInterval: pingInterval,
            )),
        reconnectBase = reconnectBase, // ignore: prefer_initializing_formals
-       // ignore: prefer_initializing_formals
-       livenessProbeTimeout = livenessProbeTimeout,
+       // Relay hops traverse a hibernatable Cloudflare Durable Object plus the
+       // daemon's outbound link, so allow a wider liveness window on app resume
+       // than a direct loopback/LAN socket.
+       livenessProbeTimeout =
+           livenessProbeTimeout ??
+           (RelayAddress.isRelayEndpointUrl(url)
+               ? const Duration(seconds: 8)
+               : const Duration(seconds: 3)),
        connectTimeout = connectTimeout, // ignore: prefer_initializing_formals
        pingInterval = pingInterval; // ignore: prefer_initializing_formals
 
@@ -484,6 +490,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       channel = NoiseRelayFrameChannel(
         address: relayAddress,
         rawChannelFactory: _channelFactory,
+        pingInterval: pingInterval,
       );
     } else if (uri.scheme == 'ws' || uri.scheme == 'wss') {
       channel = _channelFactory(uri);

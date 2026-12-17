@@ -13,4 +13,12 @@ abstract interface class DaemonFrameChannel {
   Future<void> close();
 }
 
+/// Optional WebSocket close metadata exposed by WebSocket-backed
+/// [DaemonFrameChannel] implementations for clearer disconnect diagnostics.
+abstract interface class CloseInfoDaemonFrameChannel
+    implements DaemonFrameChannel {
+  int? get closeCode;
+  String? get closeReason;
+}
+
 typedef DaemonFrameChannelFactory = DaemonFrameChannel Function(Uri uri);

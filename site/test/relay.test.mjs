@@ -11,20 +11,24 @@ import {
 } from '../src/relay_room_core.js';
 
 class FakeWebSocket {
-  constructor() {
+  constructor({ deferCloseRemoval = false } = {}) {
     this.sent = [];
     this.closed = null;
     this.accepted = false;
+    this.legacyAccepted = false;
+    this.readyState = 1; // OPEN
     this._attachment = null;
     this.peer = null;
+    this._deferCloseRemoval = deferCloseRemoval;
   }
 
   accept() {
     this.accepted = true;
+    this.legacyAccepted = true;
   }
 
   send(data) {
-    if (this.closed) throw new Error('socket closed');
+    if (this.readyState !== 1) throw new Error('socket not open');
     const copy = data instanceof Uint8Array ? new Uint8Array(data) : data;
     this.sent.push(copy);
   }
@@ -32,6 +36,15 @@ class FakeWebSocket {
   close(code = 1000, reason = '') {
     if (this.closed) return;
     this.closed = { code, reason };
+    if (this._deferCloseRemoval) {
+      this.readyState = 2; // CLOSING (still present in ctx.getWebSockets until handshake completes)
+      return;
+    }
+    this.completeClose();
+  }
+
+  completeClose() {
+    this.readyState = 3; // CLOSED
     if (this._onClose) this._onClose(this);
   }
 
@@ -47,7 +60,10 @@ class FakeWebSocket {
 function makeFakeRoom(options = {}) {
   const metaRow = { value: null };
   const sockets = [];
+  const sqlCalls = [];
+  const logs = [];
   let alarmAt = null;
+  const deferCloseRemoval = Boolean(options.deferCloseRemoval);
 
   const ctx = {
     blockConcurrencyWhile(fn) {
@@ -64,12 +80,13 @@ function makeFakeRoom(options = {}) {
     },
     getWebSockets(tag) {
       return sockets
-        .filter((e) => !e.ws.closed && (!tag || e.tags.includes(tag)))
+        .filter((e) => e.ws.readyState !== 3 && (!tag || e.tags.includes(tag)))
         .map((e) => e.ws);
     },
     storage: {
       sql: {
         exec(query, ...params) {
+          sqlCalls.push(query.trim());
           if (query.includes('CREATE TABLE')) {
             return { toArray: () => [] };
           }
@@ -112,8 +129,8 @@ function makeFakeRoom(options = {}) {
     {},
     {
       createWebSocketPair() {
-        const client = new FakeWebSocket();
-        const server = new FakeWebSocket();
+        const client = new FakeWebSocket({ deferCloseRemoval });
+        const server = new FakeWebSocket({ deferCloseRemoval });
         client.peer = server;
         server.peer = client;
         lastServerWs = server;
@@ -123,6 +140,9 @@ function makeFakeRoom(options = {}) {
         return { status: 101, webSocket, serverWebSocket: lastServerWs };
       },
       now: options.now || (() => 1_700_000_000_000),
+      log(level, payload) {
+        logs.push({ level, ...payload });
+      },
     },
   );
 
@@ -131,6 +151,8 @@ function makeFakeRoom(options = {}) {
     ctx,
     getMeta: () => metaRow.value,
     getAlarm: () => alarmAt,
+    sqlCalls,
+    logs,
   };
 }
 
@@ -347,5 +369,103 @@ describe('speeddial.sh anonymous Noise relay', () => {
     // Arbitrary text frame on daemon -> 1003 close.
     await room.webSocketMessage(daemonRes.serverWebSocket, 'not-binary');
     assert.equal(daemonRes.serverWebSocket.closed.code, 1003);
+  });
+
+  it('routes to the new daemon even while a replaced daemon lingers in CLOSING', async () => {
+    const { room, ctx } = makeFakeRoom({ deferCloseRemoval: true });
+
+    const d1Res = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=daemon`, {
+        'X-SpeedDial-Relay-Host': HOST_SECRET_A,
+      }),
+    );
+    const d1 = d1Res.serverWebSocket;
+    const oldClientRes = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=client`),
+    );
+    const oldClient = oldClientRes.serverWebSocket;
+
+    // Daemon reconnects while d1 is half-dead (stays in CLOSING in getWebSockets).
+    const d2Res = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=daemon`, {
+        'X-SpeedDial-Relay-Host': HOST_SECRET_A,
+      }),
+    );
+    const d2 = d2Res.serverWebSocket;
+    d2.sent.length = 0;
+
+    assert.equal(d1.readyState, 2); // CLOSING
+    assert.equal(oldClient.readyState, 2); // CLOSING
+    assert.equal(ctx.getWebSockets('daemon').length, 2);
+    assert.equal(ctx.getWebSockets('daemon')[0], d1);
+    assert.equal(ctx.getWebSockets('daemon')[1], d2);
+
+    // New client connects and sends data while d1 is STILL in CLOSING.
+    const c2Res = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=client`),
+    );
+    const c2 = c2Res.serverWebSocket;
+    assert.equal(c2.closed, null);
+    assert.equal(d2.sent.length, 1);
+    const open = decodeMuxHeader(d2.sent[0]);
+    assert.equal(open.type, RELAY_MUX.CLIENT_OPEN);
+
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    room.webSocketMessage(c2, payload);
+    assert.equal(d2.sent.length, 2);
+    const data = decodeMuxHeader(d2.sent[1]);
+    assert.equal(data.type, RELAY_MUX.CLIENT_DATA);
+    assert.equal(data.connId, open.connId);
+    assert.deepEqual(data.payload, payload);
+
+    // Late frame from the replaced d1 must be ignored and not touch c2.
+    room.webSocketMessage(d1, encodeMuxFrame(RELAY_MUX.CLIENT_CLOSE, open.connId));
+    assert.equal(c2.closed, null);
+
+    // Old client finishing its close must NOT send spurious CLIENT_CLOSE to d2.
+    oldClient.completeClose();
+    await room.webSocketClose(oldClient, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon reconnected', true);
+    assert.equal(d2.sent.length, 2);
+
+    // Old daemon finishing its close must NOT disconnect c2.
+    d1.completeClose();
+    await room.webSocketClose(d1, RELAY_CLOSE.REPLACED, 'daemon replaced', true);
+    assert.equal(c2.closed, null);
+  });
+
+  it('avoids SQLite on hibernation wakeups and client connects, and never uses ws.accept()', async () => {
+    const { room, sqlCalls } = makeFakeRoom();
+    // Constructor must not touch SQLite (hot-path hibernation wakeups stay zero-SQL).
+    assert.equal(sqlCalls.length, 0);
+
+    // Rejecting offline client uses Hibernation acceptWebSocket, never ws.accept().
+    const rejected = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=client`),
+    );
+    assert.equal(rejected.serverWebSocket.legacyAccepted, false);
+    assert.equal(rejected.serverWebSocket.accepted, true);
+    assert.equal(rejected.serverWebSocket.closed.code, RELAY_CLOSE.DAEMON_OFFLINE);
+    assert.equal(sqlCalls.length, 0);
+
+    // Daemon connect writes host proof once.
+    const daemonRes = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=daemon`, {
+        'X-SpeedDial-Relay-Host': HOST_SECRET_A,
+      }),
+    );
+    assert.ok(sqlCalls.length > 0);
+    const sqlAfterDaemon = sqlCalls.length;
+
+    // Client connect and message forwarding must not touch SQLite.
+    const clientRes = await room.fetch(
+      wsUpgradeRequest(`/api/relay/v1/${VALID_ROOM}?role=client`),
+    );
+    room.webSocketMessage(clientRes.serverWebSocket, new Uint8Array([9, 8, 7]));
+    const open = decodeMuxHeader(daemonRes.serverWebSocket.sent[1]);
+    room.webSocketMessage(
+      daemonRes.serverWebSocket,
+      encodeMuxFrame(RELAY_MUX.CLIENT_DATA, open.connId, new Uint8Array([6, 5])),
+    );
+    assert.equal(sqlCalls.length, sqlAfterDaemon);
   });
 });

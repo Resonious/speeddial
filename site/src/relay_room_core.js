@@ -2,6 +2,10 @@ const MAX_FRAME_BYTES = 128 * 1024;
 const MAX_CLIENTS_PER_ROOM = 64;
 const MUX_HEADER_BYTES = 5;
 const ROOM_IDLE_CLEANUP_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const WS_OPEN =
+  typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number'
+    ? WebSocket.OPEN
+    : 1;
 
 export const RELAY_MUX = Object.freeze({
   CLIENT_OPEN: 0x01,
@@ -97,11 +101,36 @@ function safeClose(ws, code, reason) {
 }
 
 function safeSend(ws, data) {
+  if (!isSocketOpen(ws)) return false;
   try {
     ws.send(data);
     return true;
   } catch {
     return false;
+  }
+}
+
+function isSocketOpen(ws) {
+  if (!ws) return false;
+  if (typeof ws.readyState === 'number' && ws.readyState !== WS_OPEN) {
+    return false;
+  }
+  return true;
+}
+
+function safeSerializeAttachment(ws, value) {
+  try {
+    ws.serializeAttachment(value);
+  } catch {
+    // Socket already closed or detached.
+  }
+}
+
+function safeDeserializeAttachment(ws) {
+  try {
+    return ws.deserializeAttachment();
+  } catch {
+    return null;
   }
 }
 
@@ -124,6 +153,17 @@ export class RelayRoomCore {
       options.createUpgradeResponse ||
       ((webSocket) => new Response(null, { status: 101, webSocket }));
     this._now = options.now || (() => Date.now());
+    this._logFn =
+      options.log ||
+      ((level, payload) => {
+        const line = JSON.stringify(payload);
+        if (level === 'warn') {
+          console.warn(line);
+        } else {
+          console.log(line);
+        }
+      });
+    this._schemaReady = false;
 
     if (
       typeof WebSocketRequestResponsePair !== 'undefined' &&
@@ -133,19 +173,26 @@ export class RelayRoomCore {
         new WebSocketRequestResponsePair('ping', 'pong'),
       );
     }
+  }
 
-    this.ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS room_meta (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          host_proof_hash TEXT,
-          next_conn_id INTEGER NOT NULL DEFAULT 1
-        )
-      `);
-    });
+  _log(level, message, fields = {}) {
+    this._logFn(level, { message, ...fields });
+  }
+
+  _ensureSchema() {
+    if (this._schemaReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS room_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        host_proof_hash TEXT,
+        next_conn_id INTEGER NOT NULL DEFAULT 1
+      )
+    `);
+    this._schemaReady = true;
   }
 
   _readMeta() {
+    this._ensureSchema();
     const rows = this.ctx.storage.sql
       .exec('SELECT host_proof_hash, next_conn_id FROM room_meta WHERE id = 1')
       .toArray();
@@ -154,6 +201,7 @@ export class RelayRoomCore {
   }
 
   _writeHostProofHash(proofHash) {
+    this._ensureSchema();
     this.ctx.storage.sql.exec(
       `INSERT INTO room_meta (id, host_proof_hash, next_conn_id)
        VALUES (1, ?, 1)
@@ -163,16 +211,63 @@ export class RelayRoomCore {
   }
 
   _allocateConnId() {
-    const meta = this._readMeta();
-    const current = meta ? Number(meta.next_conn_id) : 1;
-    const next = current >= 0x7fffffff ? 1 : current + 1;
-    this.ctx.storage.sql.exec(
-      `INSERT INTO room_meta (id, host_proof_hash, next_conn_id)
-       VALUES (1, NULL, ?)
-       ON CONFLICT(id) DO UPDATE SET next_conn_id = excluded.next_conn_id`,
-      next,
-    );
-    return current;
+    const buf = new Uint32Array(1);
+    for (let attempt = 0; attempt < 16; attempt++) {
+      crypto.getRandomValues(buf);
+      const connId = (buf[0] & 0x7fffffff) || 1;
+      if (this.ctx.getWebSockets(`c:${connId}`).length === 0) {
+        return connId;
+      }
+    }
+    let fallback = 1;
+    while (this.ctx.getWebSockets(`c:${fallback}`).length > 0) {
+      fallback = fallback >= 0x7fffffff ? 1 : fallback + 1;
+    }
+    return fallback;
+  }
+
+  _getActiveDaemon(excludeWs = null) {
+    const sockets = this.ctx.getWebSockets('daemon');
+    for (let i = sockets.length - 1; i >= 0; i--) {
+      const ws = sockets[i];
+      if (ws === excludeWs || !isSocketOpen(ws)) continue;
+      const attachment = safeDeserializeAttachment(ws);
+      if (attachment && attachment.role === 'daemon') {
+        return ws;
+      }
+    }
+    return null;
+  }
+
+  _getActiveClients() {
+    return this.ctx.getWebSockets('client').filter((ws) => {
+      if (!isSocketOpen(ws)) return false;
+      const attachment = safeDeserializeAttachment(ws);
+      return Boolean(attachment && attachment.role === 'client');
+    });
+  }
+
+  _getActiveClient(connId) {
+    const sockets = this.ctx.getWebSockets(`c:${connId}`);
+    for (let i = sockets.length - 1; i >= 0; i--) {
+      const ws = sockets[i];
+      if (!isSocketOpen(ws)) continue;
+      const attachment = safeDeserializeAttachment(ws);
+      if (attachment && attachment.role === 'client') {
+        return ws;
+      }
+    }
+    return null;
+  }
+
+  _rejectUpgrade(code, reason) {
+    const pair = this._createWebSocketPair();
+    const clientWs = pair[0];
+    const serverWs = pair[1];
+    this.ctx.acceptWebSocket(serverWs, ['rejected']);
+    safeSerializeAttachment(serverWs, { role: 'closing' });
+    safeClose(serverWs, code, reason);
+    return this._createUpgradeResponse(clientWs);
   }
 
   async fetch(request) {
@@ -193,18 +288,20 @@ export class RelayRoomCore {
     if (role === 'daemon') {
       return await this._handleDaemonConnect(request);
     }
-    return await this._handleClientConnect();
+    return this._handleClientConnect();
   }
 
   async _handleDaemonConnect(request) {
     const hostSecret = (request.headers.get('X-SpeedDial-Relay-Host') || '').trim();
     if (!RELAY_HOST_SECRET_RE.test(hostSecret)) {
+      this._log('warn', 'relay daemon auth failed', { status: 401 });
       return jsonError('MISSING_HOST_PROOF', 401);
     }
     const proofHash = await sha256Hex(hostSecret);
     const meta = this._readMeta();
     if (meta && meta.host_proof_hash) {
       if (!constantTimeEqualHex(meta.host_proof_hash, proofHash)) {
+        this._log('warn', 'relay daemon auth failed', { status: 403 });
         return jsonError('FORBIDDEN', 403);
       }
     } else {
@@ -215,59 +312,88 @@ export class RelayRoomCore {
       await this.ctx.storage.deleteAlarm();
     }
 
-    // Replace any previous daemon socket and drop stale client streams so
-    // clients establish fresh Noise sessions with the reconnected daemon.
+    // Mark and close previous daemon sockets and stale client streams before
+    // accepting the replacement daemon. Marking attachments prevents lingering
+    // CLOSING sockets from being picked as the active daemon or emitting
+    // spurious CLIENT_CLOSE frames to the new daemon.
+    let replacedDaemons = 0;
     for (const oldDaemon of this.ctx.getWebSockets('daemon')) {
+      safeSerializeAttachment(oldDaemon, { role: 'replaced' });
       safeClose(oldDaemon, RELAY_CLOSE.REPLACED, 'daemon replaced');
+      replacedDaemons++;
     }
+    let droppedClients = 0;
     for (const oldClient of this.ctx.getWebSockets('client')) {
+      safeSerializeAttachment(oldClient, { role: 'closing' });
       safeClose(oldClient, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon reconnected');
+      droppedClients++;
     }
 
     const pair = this._createWebSocketPair();
     const clientWs = pair[0];
     const serverWs = pair[1];
     this.ctx.acceptWebSocket(serverWs, ['daemon']);
-    serverWs.serializeAttachment({ role: 'daemon' });
+    safeSerializeAttachment(serverWs, { role: 'daemon' });
     safeSend(serverWs, encodeMuxFrame(RELAY_MUX.DAEMON_READY, 0));
+
+    this._log('info', 'relay daemon connected', {
+      replacedDaemons,
+      droppedClients,
+    });
 
     return this._createUpgradeResponse(clientWs);
   }
 
-  async _handleClientConnect() {
+  _handleClientConnect() {
+    const daemon = this._getActiveDaemon();
+    if (!daemon) {
+      this._log('info', 'relay client rejected', { reason: 'daemon_offline' });
+      return this._rejectUpgrade(RELAY_CLOSE.DAEMON_OFFLINE, 'daemon offline');
+    }
+
+    const existingClients = this._getActiveClients();
+    if (existingClients.length >= MAX_CLIENTS_PER_ROOM) {
+      this._log('warn', 'relay client rejected', {
+        reason: 'room_full',
+        activeClients: existingClients.length,
+      });
+      return this._rejectUpgrade(RELAY_CLOSE.ROOM_FULL, 'room full');
+    }
+
     const pair = this._createWebSocketPair();
     const clientWs = pair[0];
     const serverWs = pair[1];
-
-    const daemons = this.ctx.getWebSockets('daemon');
-    if (daemons.length === 0) {
-      serverWs.accept();
-      safeClose(serverWs, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon offline');
-      return this._createUpgradeResponse(clientWs);
-    }
-
-    const existingClients = this.ctx.getWebSockets('client');
-    if (existingClients.length >= MAX_CLIENTS_PER_ROOM) {
-      serverWs.accept();
-      safeClose(serverWs, RELAY_CLOSE.ROOM_FULL, 'room full');
-      return this._createUpgradeResponse(clientWs);
-    }
-
     const connId = this._allocateConnId();
     this.ctx.acceptWebSocket(serverWs, ['client', `c:${connId}`]);
-    serverWs.serializeAttachment({ role: 'client', connId });
+    safeSerializeAttachment(serverWs, { role: 'client', connId });
 
-    const daemon = daemons[0];
     if (!safeSend(daemon, encodeMuxFrame(RELAY_MUX.CLIENT_OPEN, connId))) {
+      this._log('warn', 'relay send failed', {
+        direction: 'client_open',
+        connId,
+      });
+      safeSerializeAttachment(serverWs, { role: 'closing' });
       safeClose(serverWs, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon offline');
+    } else {
+      this._log('info', 'relay client connected', {
+        connId,
+        activeClients: existingClients.length + 1,
+      });
     }
 
     return this._createUpgradeResponse(clientWs);
   }
 
-  async webSocketMessage(ws, message) {
-    const attachment = ws.deserializeAttachment();
-    if (!attachment || (attachment.role !== 'daemon' && attachment.role !== 'client')) {
+  webSocketMessage(ws, message) {
+    const attachment = safeDeserializeAttachment(ws);
+    if (!attachment) {
+      safeClose(ws, 1008, 'unknown socket role');
+      return;
+    }
+    if (attachment.role === 'replaced' || attachment.role === 'closing') {
+      return;
+    }
+    if (attachment.role !== 'daemon' && attachment.role !== 'client') {
       safeClose(ws, 1008, 'unknown socket role');
       return;
     }
@@ -295,13 +421,19 @@ export class RelayRoomCore {
     }
 
     if (attachment.role === 'client') {
-      const daemons = this.ctx.getWebSockets('daemon');
-      if (daemons.length === 0) {
+      const daemon = this._getActiveDaemon();
+      if (!daemon) {
+        safeSerializeAttachment(ws, { role: 'closing' });
         safeClose(ws, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon offline');
         return;
       }
       const wrapped = encodeMuxFrame(RELAY_MUX.CLIENT_DATA, attachment.connId, bytes);
-      if (!safeSend(daemons[0], wrapped)) {
+      if (!safeSend(daemon, wrapped)) {
+        this._log('warn', 'relay send failed', {
+          direction: 'client_to_daemon',
+          connId: attachment.connId,
+        });
+        safeSerializeAttachment(ws, { role: 'closing' });
         safeClose(ws, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon offline');
       }
       return;
@@ -322,13 +454,18 @@ export class RelayRoomCore {
       return;
     }
     if (decoded.type === RELAY_MUX.CLIENT_DATA) {
-      const targets = this.ctx.getWebSockets(`c:${decoded.connId}`);
-      if (targets.length === 0) {
+      const target = this._getActiveClient(decoded.connId);
+      if (!target) {
         safeSend(ws, encodeMuxFrame(RELAY_MUX.CLIENT_CLOSE, decoded.connId));
         return;
       }
-      if (!safeSend(targets[0], decoded.payload)) {
-        safeClose(targets[0], 1011, 'delivery failed');
+      if (!safeSend(target, decoded.payload)) {
+        this._log('warn', 'relay send failed', {
+          direction: 'daemon_to_client',
+          connId: decoded.connId,
+        });
+        safeSerializeAttachment(target, { role: 'closing' });
+        safeClose(target, 1011, 'delivery failed');
         safeSend(ws, encodeMuxFrame(RELAY_MUX.CLIENT_CLOSE, decoded.connId));
       }
       return;
@@ -336,6 +473,7 @@ export class RelayRoomCore {
     if (decoded.type === RELAY_MUX.CLIENT_CLOSE) {
       const targets = this.ctx.getWebSockets(`c:${decoded.connId}`);
       for (const target of targets) {
+        safeSerializeAttachment(target, { role: 'closing' });
         safeClose(target, RELAY_CLOSE.REJECTED, 'closed by daemon');
       }
       return;
@@ -344,33 +482,45 @@ export class RelayRoomCore {
     safeClose(ws, 1002, 'unknown mux frame type');
   }
 
-  async webSocketClose(ws) {
-    await this._handleSocketClosed(ws);
+  async webSocketClose(ws, code, reason, wasClean) {
+    await this._handleSocketClosed(ws, { code, reason, wasClean });
   }
 
-  async webSocketError(ws) {
-    await this._handleSocketClosed(ws);
+  async webSocketError(ws, error) {
+    await this._handleSocketClosed(ws, {
+      error: error instanceof Error ? error.message : String(error ?? 'socket error'),
+    });
   }
 
-  async _handleSocketClosed(ws) {
-    const attachment = ws.deserializeAttachment();
+  async _handleSocketClosed(ws, details = {}) {
+    const attachment = safeDeserializeAttachment(ws);
     if (!attachment) return;
+    if (attachment.role === 'replaced' || attachment.role === 'closing') {
+      return;
+    }
+
+    this._log(details.error ? 'warn' : 'info', 'relay socket closed', {
+      role: attachment.role,
+      connId: attachment.connId ?? null,
+      code: details.code ?? null,
+      reason: details.reason || null,
+      wasClean: details.wasClean ?? null,
+      error: details.error ?? null,
+    });
 
     if (attachment.role === 'client') {
-      const daemons = this.ctx.getWebSockets('daemon');
-      if (daemons.length > 0) {
-        safeSend(daemons[0], encodeMuxFrame(RELAY_MUX.CLIENT_CLOSE, attachment.connId));
+      const daemon = this._getActiveDaemon();
+      if (daemon) {
+        safeSend(daemon, encodeMuxFrame(RELAY_MUX.CLIENT_CLOSE, attachment.connId));
       }
       return;
     }
 
     if (attachment.role === 'daemon') {
       // Only drop clients if no replacement daemon socket is active.
-      const remainingDaemons = this.ctx
-        .getWebSockets('daemon')
-        .filter((socket) => socket !== ws);
-      if (remainingDaemons.length === 0) {
+      if (!this._getActiveDaemon(ws)) {
         for (const client of this.ctx.getWebSockets('client')) {
+          safeSerializeAttachment(client, { role: 'closing' });
           safeClose(client, RELAY_CLOSE.DAEMON_OFFLINE, 'daemon disconnected');
         }
         if (typeof this.ctx.storage.setAlarm === 'function') {
@@ -381,10 +531,8 @@ export class RelayRoomCore {
   }
 
   async alarm() {
-    if (
-      this.ctx.getWebSockets('daemon').length === 0 &&
-      this.ctx.getWebSockets('client').length === 0
-    ) {
+    if (!this._getActiveDaemon() && this._getActiveClients().length === 0) {
+      this._ensureSchema();
       this.ctx.storage.sql.exec('DELETE FROM room_meta WHERE id = 1');
     }
   }

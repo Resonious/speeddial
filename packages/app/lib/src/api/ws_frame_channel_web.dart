@@ -8,7 +8,7 @@ DaemonFrameChannel connectWebSocketFrameChannel(
   Duration? pingInterval,
 }) => _WebSocketDaemonFrameChannel(uri);
 
-class _WebSocketDaemonFrameChannel implements DaemonFrameChannel {
+class _WebSocketDaemonFrameChannel implements CloseInfoDaemonFrameChannel {
   _WebSocketDaemonFrameChannel(Uri uri)
     : _channel = WebSocketChannel.connect(uri);
 
@@ -16,6 +16,12 @@ class _WebSocketDaemonFrameChannel implements DaemonFrameChannel {
 
   @override
   Future<void> get ready => _channel.ready;
+
+  @override
+  int? get closeCode => _channel.closeCode;
+
+  @override
+  String? get closeReason => _channel.closeReason;
 
   @override
   Stream<Object?> get stream => _channel.stream;

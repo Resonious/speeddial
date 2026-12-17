@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:speeddial_app/src/api/relay_frame_channel.dart';
 import 'package:speeddial_app/src/api/ws_daemon_client.dart';
 import 'package:speeddial_app/src/scope.dart';
 import 'package:speeddial_app/src/theme.dart';
@@ -13,7 +14,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 /// In-memory [DaemonFrameChannel] playing the daemon side of Noise_NK over the
 /// relay, answering JSON-RPC calls inside the encrypted tunnel.
-class _FakeNoiseRelayDaemonChannel implements DaemonFrameChannel {
+class _FakeNoiseRelayDaemonChannel implements CloseInfoDaemonFrameChannel {
   _FakeNoiseRelayDaemonChannel({
     required this.expectedUri,
     required this.daemonKeyPair,
@@ -24,6 +25,10 @@ class _FakeNoiseRelayDaemonChannel implements DaemonFrameChannel {
   final NoiseKeyPair daemonKeyPair;
   final Map<String, Object?>? Function(Map<String, Object?> request)
   onRpcMessage;
+  bool autoPong = true;
+  int pingsReceived = 0;
+  int? _closeCode;
+  String? _closeReason;
 
   final StreamController<Object?> _toClient = StreamController<Object?>();
   late final NoiseNkResponder _responder = NoiseNkResponder(
@@ -31,6 +36,12 @@ class _FakeNoiseRelayDaemonChannel implements DaemonFrameChannel {
   );
   NoiseTransport? _transport;
   bool _closed = false;
+
+  Future<void> closeWith(int code, String reason) async {
+    _closeCode = code;
+    _closeReason = reason;
+    await close();
+  }
 
   void pushNotification(String method, Map<String, Object?> params) {
     final NoiseTransport? transport = _transport;
@@ -49,11 +60,24 @@ class _FakeNoiseRelayDaemonChannel implements DaemonFrameChannel {
   Future<void> get ready => Future<void>.value();
 
   @override
+  int? get closeCode => _closeCode;
+
+  @override
+  String? get closeReason => _closeReason;
+
+  @override
   Stream<Object?> get stream => _toClient.stream;
 
   @override
   void add(Object? data) {
     if (_closed) return;
+    if (data is String) {
+      if (data == 'ping') {
+        pingsReceived++;
+        if (autoPong) _toClient.add('pong');
+      }
+      return;
+    }
     if (data is! List<int>) return;
     final NoiseTransport? transport = _transport;
     if (transport == null) {
@@ -195,6 +219,106 @@ void main() {
               (DaemonError e) => e.message,
               'message',
               contains('anonymous relay'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'NoiseRelayFrameChannel sends text pings and fails when pong times out',
+      () async {
+        final NoiseKeyPair daemonKeys = NoiseKeyPair.generate();
+        final RelayAddress relayAddr = RelayAddress(
+          publicKey: daemonKeys.publicKey,
+        );
+        late _FakeNoiseRelayDaemonChannel fakeServer;
+
+        final NoiseRelayFrameChannel channel = NoiseRelayFrameChannel(
+          address: relayAddr,
+          pingInterval: const Duration(milliseconds: 40),
+          pongTimeout: const Duration(milliseconds: 60),
+          rawChannelFactory: (Uri uri) {
+            fakeServer = _FakeNoiseRelayDaemonChannel(
+              expectedUri: relayAddr.clientWebSocketUri(),
+              daemonKeyPair: daemonKeys,
+              onRpcMessage: (_) => null,
+            );
+            return fakeServer;
+          },
+        );
+        addTearDown(channel.close);
+        await channel.ready;
+
+        final Completer<Object> errorSeen = Completer<Object>();
+        final StreamSubscription<Object?> sub = channel.stream.listen(
+          (_) {},
+          onError: (Object error) {
+            if (!errorSeen.isCompleted) errorSeen.complete(error);
+          },
+        );
+        addTearDown(sub.cancel);
+
+        // Wait long enough for at least one ping/pong exchange to succeed.
+        await Future<void>.delayed(const Duration(milliseconds: 110));
+        expect(fakeServer.pingsReceived, greaterThanOrEqualTo(1));
+        expect(errorSeen.isCompleted, isFalse);
+
+        // Stop answering pongs -> watchdog fires with keepalive timeout.
+        fakeServer.autoPong = false;
+        final Object error = await errorSeen.future.timeout(
+          const Duration(seconds: 2),
+        );
+        expect(
+          error,
+          isA<DaemonConnectionError>().having(
+            (DaemonConnectionError e) => e.message,
+            'message',
+            contains('keepalive timed out'),
+          ),
+        );
+      },
+    );
+
+    test(
+      'NoiseRelayFrameChannel surfaces relay close code instead of peer closed',
+      () async {
+        final NoiseKeyPair daemonKeys = NoiseKeyPair.generate();
+        final RelayAddress relayAddr = RelayAddress(
+          publicKey: daemonKeys.publicKey,
+        );
+        late _FakeNoiseRelayDaemonChannel fakeServer;
+
+        final WsDaemonClient client = WsDaemonClient(
+          url: relayAddr.toEndpointUri().toString(),
+          pingInterval: null,
+          channelFactory: (Uri uri) {
+            fakeServer = _FakeNoiseRelayDaemonChannel(
+              expectedUri: relayAddr.clientWebSocketUri(),
+              daemonKeyPair: daemonKeys,
+              onRpcMessage: (_) => null, // Hold RPC open until drop.
+            );
+            return fakeServer;
+          },
+        );
+        addTearDown(client.dispose);
+
+        expect(client.livenessProbeTimeout, const Duration(seconds: 8));
+        await client.connect();
+
+        final Future<List<Project>> pending = client.listProjects();
+        await fakeServer.closeWith(
+          kRelayCloseDaemonOffline,
+          'daemon disconnected',
+        );
+
+        await expectLater(
+          pending,
+          throwsA(
+            isA<DaemonConnectionError>().having(
+              (DaemonConnectionError e) => e.message,
+              'message',
+              allOf(contains('daemon disconnected'), contains('4404')),
             ),
           ),
         );

@@ -39,34 +39,38 @@ class RelayConnector {
     RelayWebSocketConnector? webSocketConnector,
     this.reconnectBase = const Duration(milliseconds: 500),
     this.maxReconnectDelay = const Duration(seconds: 15),
+    this.connectTimeout = const Duration(seconds: 10),
     this.pingInterval = const Duration(seconds: 25),
+    this.pongTimeout = const Duration(seconds: 10),
     this.onLog,
     this.onConnected,
     this.onDisconnected,
   }) : address = RelayAddress(publicKey: keyPair.publicKey, relayUrl: relayUrl),
        _hostSecret = deriveRelayHostSecret(keyPair.privateKey),
-       _connectWebSocket =
-           webSocketConnector ??
-           ((Uri uri, {Map<String, Object?>? headers}) =>
-               WebSocket.connect(uri.toString(), headers: headers));
+       _customConnectWebSocket = webSocketConnector;
 
   final SpeedDialServer server;
   final NoiseKeyPair keyPair;
   final RelayAddress address;
   final String _hostSecret;
-  final RelayWebSocketConnector _connectWebSocket;
+  final RelayWebSocketConnector? _customConnectWebSocket;
   final Duration reconnectBase;
   final Duration maxReconnectDelay;
+  final Duration connectTimeout;
   final Duration? pingInterval;
+  final Duration pongTimeout;
   final void Function(String message)? onLog;
   final void Function()? onConnected;
   final void Function()? onDisconnected;
 
   final Map<int, _RelayClientSession> _peers = <int, _RelayClientSession>{};
+  HttpClient? _connectingHttpClient;
   WebSocket? _socket;
   StreamSubscription<Object?>? _socketSub;
   Timer? _reconnectTimer;
   Timer? _keepaliveTimer;
+  Timer? _pongTimer;
+  Timer? _readyTimer;
   int _reconnectAttempt = 0;
   bool _started = false;
   bool _closed = false;
@@ -98,6 +102,11 @@ class RelayConnector {
     _reconnectTimer = null;
     _keepaliveTimer?.cancel();
     _keepaliveTimer = null;
+    _pongTimer?.cancel();
+    _pongTimer = null;
+    _readyTimer?.cancel();
+    _readyTimer = null;
+    _closeConnectingHttpClient(force: true);
     final Completer<void>? pending = _initialConnect;
     if (pending != null && !pending.isCompleted) {
       pending.completeError(StateError('RelayConnector closed'));
@@ -118,12 +127,73 @@ class RelayConnector {
     }
   }
 
+  void _closeConnectingHttpClient({required bool force}) {
+    final HttpClient? client = _connectingHttpClient;
+    _connectingHttpClient = null;
+    if (client == null) return;
+    try {
+      client.close(force: force);
+    } on Object {
+      // Best-effort cleanup.
+    }
+  }
+
+  Future<WebSocket> _openWebSocket(
+    Uri uri, {
+    required Map<String, Object?> headers,
+  }) async {
+    final RelayWebSocketConnector? custom = _customConnectWebSocket;
+    if (custom != null) {
+      return custom(uri, headers: headers).timeout(connectTimeout);
+    }
+    final HttpClient client = HttpClient()..connectionTimeout = connectTimeout;
+    _connectingHttpClient = client;
+    Timer? handshakeTimer;
+    var timedOut = false;
+    handshakeTimer = Timer(connectTimeout, () {
+      timedOut = true;
+      if (identical(_connectingHttpClient, client)) {
+        _closeConnectingHttpClient(force: true);
+      } else {
+        try {
+          client.close(force: true);
+        } on Object {
+          // Best-effort cleanup.
+        }
+      }
+    });
+    try {
+      final WebSocket socket = await WebSocket.connect(
+        uri.toString(),
+        headers: headers,
+        customClient: client,
+      );
+      handshakeTimer.cancel();
+      if (identical(_connectingHttpClient, client)) {
+        _closeConnectingHttpClient(force: false);
+      }
+      return socket;
+    } on Object {
+      handshakeTimer.cancel();
+      if (identical(_connectingHttpClient, client)) {
+        _closeConnectingHttpClient(force: true);
+      }
+      if (timedOut) {
+        throw TimeoutException(
+          'Relay WebSocket handshake timed out',
+          connectTimeout,
+        );
+      }
+      rethrow;
+    }
+  }
+
   Future<void> _connectLoopAttempt() async {
     if (_closed) return;
     final Uri uri = address.daemonWebSocketUri();
     WebSocket? socket;
     try {
-      socket = await _connectWebSocket(
+      socket = await _openWebSocket(
         uri,
         headers: <String, Object?>{kRelayHostHeader: _hostSecret},
       );
@@ -139,40 +209,71 @@ class RelayConnector {
       return;
     }
 
-    _socket = socket;
+    final WebSocket connectedSocket = socket;
+    _socket = connectedSocket;
     if (pingInterval != null) {
-      socket.pingInterval = pingInterval;
+      connectedSocket.pingInterval = pingInterval;
     }
-    _reconnectAttempt = 0;
+
+    _readyTimer?.cancel();
+    _readyTimer = Timer(connectTimeout, () {
+      if (_closed || _connected || !identical(_socket, connectedSocket)) return;
+      onLog?.call('Relay DAEMON_READY timed out; reconnecting');
+      unawaited(connectedSocket.close().catchError((Object _) {}));
+      _handleRelayDisconnected(connectedSocket);
+    });
 
     // Text "ping" leverages Cloudflare DO WebSocket auto-response without
-    // waking the hibernated Durable Object.
+    // waking the hibernated Durable Object, and the pong watchdog detects
+    // half-open sockets faster than OS TCP timeouts.
     _keepaliveTimer?.cancel();
+    _pongTimer?.cancel();
+    _pongTimer = null;
     if (pingInterval != null) {
       _keepaliveTimer = Timer.periodic(pingInterval!, (_) {
-        if (_closed || !identical(_socket, socket)) return;
+        if (_closed || !identical(_socket, connectedSocket)) return;
         try {
-          socket!.add('ping');
+          connectedSocket.add('ping');
         } on Object {
           // Handled by socket done/error.
+          return;
         }
+        _pongTimer ??= Timer(pongTimeout, () {
+          if (_closed || !identical(_socket, connectedSocket)) return;
+          onLog?.call('Relay keepalive timed out; reconnecting');
+          unawaited(connectedSocket.close().catchError((Object _) {}));
+          _handleRelayDisconnected(connectedSocket);
+        });
       });
     }
 
-    _socketSub = socket.listen(
-      (Object? data) => _handleRelayMessage(socket!, data),
+    _socketSub = connectedSocket.listen(
+      (Object? data) => _handleRelayMessage(connectedSocket, data),
       onError: (Object error) {
         onLog?.call('Relay socket error: $error');
-        _handleRelayDisconnected(socket!);
+        _handleRelayDisconnected(connectedSocket);
       },
-      onDone: () => _handleRelayDisconnected(socket!),
+      onDone: () {
+        final int? code = connectedSocket.closeCode;
+        final String? reason = connectedSocket.closeReason;
+        if (!_closed && code != null && code != WebSocketStatus.normalClosure) {
+          final String detail = (reason != null && reason.isNotEmpty)
+              ? ' ($code: $reason)'
+              : ' ($code)';
+          onLog?.call('Relay socket closed$detail');
+        }
+        _handleRelayDisconnected(connectedSocket);
+      },
     );
   }
 
   void _handleRelayMessage(WebSocket socket, Object? data) {
     if (_closed || !identical(_socket, socket)) return;
+    // Any inbound traffic proves the relay socket is alive.
+    _pongTimer?.cancel();
+    _pongTimer = null;
     if (data is String) {
-      // Ignore auto-response "pong" or plain "ping".
+      // Ignore auto-response "pong" or reply to plain "ping".
       if (data == 'ping') _sendRaw(socket, 'pong');
       return;
     }
@@ -187,6 +288,9 @@ class RelayConnector {
 
     switch (frame.type) {
       case RelayMuxType.daemonReady:
+        _readyTimer?.cancel();
+        _readyTimer = null;
+        _reconnectAttempt = 0;
         if (!_connected) {
           _connected = true;
           final Completer<void>? pending = _initialConnect;
@@ -322,6 +426,10 @@ class RelayConnector {
     _socket = null;
     _keepaliveTimer?.cancel();
     _keepaliveTimer = null;
+    _pongTimer?.cancel();
+    _pongTimer = null;
+    _readyTimer?.cancel();
+    _readyTimer = null;
     final StreamSubscription<Object?>? sub = _socketSub;
     _socketSub = null;
     if (sub != null) unawaited(sub.cancel());
