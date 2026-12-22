@@ -49,10 +49,12 @@ typedef BuddyAgentSpawner = AgentClient Function({
 });
 
 /// Callback returning MCP server descriptors (typically the built-in
-/// `speeddial` stdio bridge) for a Buddy's provider session.
+/// `speeddial` bridge — loopback HTTP when [supportsHttp] is true, stdio
+/// otherwise) for a Buddy's provider session.
 typedef BuddyMcpServersProvider = List<Map<String, Object?>> Function(
-  Buddy buddy,
-);
+  Buddy buddy, {
+  bool supportsHttp,
+});
 
 /// Prepared attachment ready to convert into provider prompt blocks.
 class _PreparedBuddyAttachment {
@@ -1952,10 +1954,18 @@ class BuddyEngine {
 
     try {
       final InitializeResult info = await client.initialized;
+      final Object? rawMcpCaps =
+          info.agentCapabilities['mcpCapabilities'] ??
+          info.agentCapabilities['mcp_capabilities'];
+      final bool supportsHttpMcp =
+          rawMcpCaps is Map && rawMcpCaps['http'] == true;
       final List<Map<String, Object?>> mcpServers =
           info.agentCapabilities['mcpServers'] == false
           ? const <Map<String, Object?>>[]
-          : (mcpServersForBuddy?.call(decorated) ??
+          : (mcpServersForBuddy?.call(
+                  decorated,
+                  supportsHttp: supportsHttpMcp,
+                ) ??
                 const <Map<String, Object?>>[]);
       if (mcpServers.isNotEmpty) {
         await prepareMcpAuth?.call();

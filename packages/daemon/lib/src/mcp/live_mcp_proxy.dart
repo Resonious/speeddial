@@ -21,8 +21,8 @@ class LiveMcpProxy {
   _Generation? _current;
   bool _closed = false;
 
-  Future<McpProxyListResult> listTools() =>
-      _use((McpProxySession proxy) => proxy.listTools());
+  Future<McpProxyListResult> listTools({Duration? waitBudget}) =>
+      _use((McpProxySession proxy) => proxy.listTools(waitBudget: waitBudget));
 
   Future<Map<String, Object?>> callTool(
     String name,

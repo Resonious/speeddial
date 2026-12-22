@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:speeddial_daemon/src/engine/session_engine.dart';
 import 'package:speeddial_daemon/src/git/git_service.dart';
+import 'package:speeddial_daemon/src/mcp/built_in_mcp_server.dart';
 import 'package:speeddial_daemon/src/providers/provider_registry.dart';
 import 'package:speeddial_daemon/src/store/daemon_store.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
@@ -102,9 +103,10 @@ ProviderRegistry fakeCodexProviders() => ProviderRegistry(
   },
 );
 
-void configureTestMcp(SessionEngine engine) {
+void configureTestMcp(SessionEngine engine, {String? httpUrl}) {
   engine.configureBuiltInMcp(
     daemonUrl: 'ws://127.0.0.1:7331/ws',
+    httpUrl: httpUrl,
     secretForSession: (Session session) => 'test-secret-${session.id}',
     command: '/bin/speeddial',
     args: const <String>['_internal-mcp'],
@@ -2656,6 +2658,37 @@ void main() {
     expect(environment['SPEEDDIAL_MCP_SESSION_ID'], session.id);
     expect(environment['SPEEDDIAL_MCP_SESSION_CWD'], tempDir.path);
   });
+
+  test(
+    'createSession injects loopback HTTP MCP server when agent supports http',
+    () async {
+      File(p.join(tempDir.path, 'agent.capture_mcp')).writeAsStringSync('');
+      File(p.join(tempDir.path, 'agent.http_mcp')).writeAsStringSync('');
+      configureTestMcp(engine, httpUrl: 'http://127.0.0.1:7331/mcp');
+
+      final Session session = await engine.createSession(
+        projectId: 'p1',
+        providerId: 'fake',
+      );
+      final List<Object?> servers = jsonDecode(
+        File(p.join(tempDir.path, 'agent.mcp_servers')).readAsStringSync(),
+      ) as List<Object?>;
+      final Map<String, Object?> config = (servers.single! as Map)
+          .cast<String, Object?>();
+      expect(config['type'], 'http');
+      expect(config['name'], 'speeddial');
+      expect(config['url'], 'http://127.0.0.1:7331/mcp');
+      expect(config.containsKey('command'), isFalse);
+      final Map<String, String> headers = <String, String>{};
+      for (final Object? raw in config['headers']! as List<Object?>) {
+        final Map<String, Object?> entry = (raw! as Map)
+            .cast<String, Object?>();
+        headers[entry['name']! as String] = entry['value']! as String;
+      }
+      expect(headers['Authorization'], 'Bearer test-secret-${session.id}');
+      expect(headers[kMcpSessionIdHeader], session.id);
+    },
+  );
   test('MCP changes reload an idle session before its next turn', () async {
     File(p.join(tempDir.path, 'agent.capture_mcp')).writeAsStringSync('');
     configureTestMcp(engine);

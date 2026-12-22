@@ -158,16 +158,23 @@ lib/src/freehand/   FreehandClient wraps `freehand acp` (AcpClient) to expose li
                     updating `config.json` and reloading the session via `session/load` while
                     suppressing replayed history updates. Native ACP config options take
                     precedence automatically if advertised.
-lib/src/mcp/        BuiltInMcpServer: daemon-owned stdio MCP JSON-RPC subprocess injected
-                    into every compatible provider session. ACP and Codex receive its
-                    descriptor directly; Ante receives it through its transient home.
+lib/src/mcp/        BuiltInMcpServer: daemon-owned MCP server injected into every
+                    compatible provider session. Agents advertising
+                    `mcpCapabilities.http: true` (such as Antigravity) connect directly
+                    to the daemon's loopback Streamable HTTP `/mcp` endpoint (zero
+                    subprocess startup, authenticated via session-bound `Authorization`
+                    and `X-SpeedDial-Session-Id` headers); stdio-only ACP agents,
+                    Codex, and Ante (via its transient home) launch the hidden stdio
+                    bridge (compiling a temporary `.dill` kernel snapshot in the
+                    background when running from source so stdio startup stays ~100ms).
                     Ante fresh sessions append the shared session-title instruction to the
                     configured system-prompt append, preserving user text. Resume restores
                     saved prompts without overrides, so resumed user turns carry a short
                     title-tool reminder as transport context (not a separate user event).
                     This guidance is only injected when the built-in MCP server is configured.
-                    Built-in tools bridge over an authenticated, session-bound loopback
-                    WebSocket to query projects/session history (including archived
+                    Built-in tools dispatch in-process (for HTTP `/mcp`) or bridge over
+                    an authenticated, session-bound loopback WebSocket (for stdio) to
+                    query projects/session history (including archived
                     sessions), browse message-only transcript pages, archive or restore
                     other sessions, set the calling session’s summary/title, persist an
                     attachment and emit an image event, or validate and emit an explainer
@@ -177,13 +184,17 @@ lib/src/mcp/        BuiltInMcpServer: daemon-owned stdio MCP JSON-RPC subprocess
                     McpProxySession owns
                     the matching managed upstreams for that bridge connection, starts stdio
                     servers in the session cwd, drives Streamable HTTP JSON/SSE sessions,
-                    qualifies, sanitizes,
+                    qualifies (capping names at 48 characters with a deterministic hash
+                    suffix so harness prefixes stay within 64-character model limits), sanitizes,
                     aggregates tool descriptors (stripping regex-lookaround `pattern` constraints
                     model providers reject), routes calls, and closes every upstream
                     with the bridge. Managed commands, URLs, environment values, headers,
                     and OAuth tokens never enter provider configuration. Each upstream has a
-                    15-second total connection/initialization/tool-listing budget so a slow
-                    server cannot exhaust the agent's 30-second bridge startup deadline.
+                    15-second total connection/initialization/tool-listing budget; initial
+                    `tools/list` waits at most 3.5 seconds so tight preload deadlines
+                    (such as Antigravity's 5-second preload) never drop built-in tools
+                    while slow upstreams finish connecting in the background for
+                    `discover_mcp_tools`.
                     Healthy tools survive with named warnings for failed upstreams; late
                     connections are closed and subsequent listings can retry. Always-advertised
                     discovery and invocation tools let agents retry missing upstreams, read

@@ -587,7 +587,11 @@ Daemon-wide and matching project profiles are combined. Names remain unique case
 across the daemon, and `speeddial` is reserved for the built-in bridge.
 
 Enabled matching profiles are not passed to agent processes. Every compatible agent receives only
-the daemon-owned `speeddial` stdio bridge. After that bridge authenticates, the daemon opens the
+the daemon-owned `speeddial` bridge: agents advertising `mcpCapabilities.http: true` connect
+directly to the daemon's loopback Streamable HTTP `/mcp` endpoint (authenticated with session-bound
+`Authorization: Bearer <secret>` and `X-SpeedDial-Session-Id` headers), while stdio-only agents
+spawn the daemon's stdio bridge (using a temporary kernel `.dill` snapshot when running from source
+to avoid per-session JIT startup). After that bridge authenticates, the daemon opens the
 matching upstream stdio processes in the session cwd or Streamable HTTP connections, performs MCP
 initialization, follows `tools/list` pagination, and forwards `tools/call`. HTTP supports JSON and
 SSE responses, resumable SSE event IDs, protocol/session headers, and best-effort session deletion.
@@ -596,7 +600,9 @@ Upstream commands, environment values, URLs, and headers are never included in a
 configuration.
 
 Managed tools appear inside the `speeddial` server as
-`<normalized-server-name>__<normalized-tool-name>`; deterministic numeric suffixes resolve
+`<normalized-server-name>__<normalized-tool-name>` (capped at 48 characters with a deterministic
+hash suffix so harness prefixes like `mcp_speeddial_` / `mcp__speeddial__` stay within model APIs'
+64-character tool-name limit); deterministic numeric suffixes resolve
 collisions. The bridge preserves each upstream descriptor and result while adding source metadata,
 except it strips JSON-schema `pattern` constraints that use regex lookaround: OpenAI- and
 Anthropic-family tool-schema validators reject lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`) with an
@@ -604,8 +610,11 @@ HTTP 400 that fails every turn, so unsupported constraints are dropped (server-s
 remains authoritative) and the affected server contributes a warning. A profile that fails to
 initialize contributes a warning without hiding the built-in tools or tools from healthy profiles.
 Each upstream has a 15-second total discovery budget, including connection, initialization,
-and all `tools/list` pages. Discovery runs concurrently; a slow upstream contributes a named
-warning instead of blocking healthy tools past the agent's bridge startup deadline. Timed-out
+and all `tools/list` pages. Initial `tools/list` requests wait at most 3.5 seconds for slow
+upstreams so harnesses with tight preload deadlines (such as Antigravity's 5-second preload) always
+receive built-in tools and fast upstreams on turn 1; slower upstreams finish discovering in the
+background up to their 15-second budget and report a pending warning pointing at `discover_mcp_tools`
+(which waits the full 15-second budget and reuses in-flight discoveries). Timed-out
 connections are discarded (including those that finish connecting late); a subsequent tool
 listing may retry them. The upstream connections close with their authenticated bridge connection.
 Exceptions while calling an upstream tool are returned as MCP `isError: true` results,

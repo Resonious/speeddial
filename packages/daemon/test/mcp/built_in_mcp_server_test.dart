@@ -199,6 +199,24 @@ void main() {
     });
     expect(discovered['warnings'], ['offline: connection refused']);
     expect(calls.single.method, 'internal.mcpListTools');
+    expect(calls.single.params, isNot(contains('waitBudgetMs')));
+  });
+
+  test('tools/list sends startup waitBudgetMs while discover_mcp_tools waits fully', () async {
+    await request(1, 'tools/list');
+    expect(calls.single.method, 'internal.mcpListTools');
+    expect(
+      calls.single.params['waitBudgetMs'],
+      kMcpStartupListWait.inMilliseconds,
+    );
+    calls.clear();
+
+    await request(2, 'tools/call', <String, Object?>{
+      'name': 'discover_mcp_tools',
+      'arguments': const <String, Object?>{},
+    });
+    expect(calls.single.method, 'internal.mcpListTools');
+    expect(calls.single.params, isNot(contains('waitBudgetMs')));
   });
 
   test(

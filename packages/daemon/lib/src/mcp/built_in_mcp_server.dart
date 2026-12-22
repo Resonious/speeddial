@@ -14,11 +14,14 @@ import 'package:path/path.dart' as p;
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 const String kBuiltInMcpArgument = '_internal-mcp';
+const String kBuiltInMcpHttpPath = '/mcp';
+const String kMcpSessionIdHeader = 'X-SpeedDial-Session-Id';
 const String kMcpDaemonUrlEnv = 'SPEEDDIAL_MCP_DAEMON_URL';
 const String kMcpSecretEnv = 'SPEEDDIAL_MCP_SECRET';
 const String kMcpSessionIdEnv = 'SPEEDDIAL_MCP_SESSION_ID';
 const String kMcpSessionCwdEnv = 'SPEEDDIAL_MCP_SESSION_CWD';
 const String kMcpServerName = 'speeddial';
+const Duration kMcpStartupListWait = Duration(milliseconds: 3500);
 const String kSessionSummaryInstruction =
     'Call speeddial set_session_summary with a brief session title when the task is clear or changes.';
 const String _kLatestMcpVersion = '2025-11-25';
@@ -51,6 +54,59 @@ typedef McpDaemonCall = Future<Object?> Function(
   return (command: executable, args: const <String>[kBuiltInMcpArgument]);
 }
 
+/// Compiles a temporary Dart kernel snapshot (`.dill`) when the daemon is
+/// running from uncompiled `bin/speeddial.dart` source so stdio-only harnesses
+/// launch `_internal-mcp` in ~100ms instead of JIT-compiling the daemon package
+/// (~2.3s) on every session start.
+///
+/// Returns null when running a compiled executable, when running outside
+/// `bin/speeddial.dart` (such as tests), or if compilation fails. Callers own
+/// deleting [snapshotDir] on shutdown.
+Future<({String command, List<String> args, Directory snapshotDir})?>
+compileBuiltInMcpKernelSnapshot() async {
+  final String executable = Platform.resolvedExecutable;
+  final String executableName = p
+      .basenameWithoutExtension(executable)
+      .toLowerCase();
+  if (executableName != 'dart') return null;
+  if (Platform.script.scheme != 'file') return null;
+  final String scriptPath = Platform.script.toFilePath();
+  if (p.extension(scriptPath) != '.dart' ||
+      p.basename(scriptPath) != 'speeddial.dart') {
+    return null;
+  }
+  final String packageRoot = p.dirname(p.dirname(scriptPath));
+  if (!File(p.join(packageRoot, 'pubspec.yaml')).existsSync()) return null;
+  Directory? dir;
+  try {
+    dir = await Directory.systemTemp.createTemp('speeddial_mcp_kernel_');
+    final String dillPath = p.join(dir.path, 'speeddial_mcp.dill');
+    final ProcessResult result = await Process.run(
+      executable,
+      <String>['compile', 'kernel', '-o', dillPath, scriptPath],
+      workingDirectory: packageRoot,
+    ).timeout(const Duration(seconds: 30));
+    if (result.exitCode != 0 || !File(dillPath).existsSync()) {
+      await dir.delete(recursive: true);
+      return null;
+    }
+    return (
+      command: executable,
+      args: <String>[dillPath, kBuiltInMcpArgument],
+      snapshotDir: dir,
+    );
+  } on Object {
+    if (dir != null) {
+      try {
+        await dir.delete(recursive: true);
+      } on Object {
+        // Best-effort temp cleanup.
+      }
+    }
+    return null;
+  }
+}
+
 /// MCP request dispatcher. Transport is deliberately separate so tests can
 /// exercise every tool without starting a subprocess or socket.
 class BuiltInMcpServer {
@@ -58,6 +114,7 @@ class BuiltInMcpServer {
     required String sessionId,
     required String cwd,
     required McpDaemonCall daemonCall,
+    this.initialListWait = kMcpStartupListWait,
     this.onWarning,
   }) : _sessionId = sessionId, // ignore: prefer_initializing_formals
        _cwd = cwd, // ignore: prefer_initializing_formals
@@ -66,6 +123,12 @@ class BuiltInMcpServer {
   final String _sessionId;
   String _cwd;
   final McpDaemonCall _daemonCall;
+
+  /// Maximum time `tools/list` waits on slow managed upstreams before returning
+  /// the built-in tools plus whatever upstreams finished in time. Slow
+  /// upstreams keep connecting in the background and can be fetched via
+  /// `discover_mcp_tools` (which waits the full discovery timeout).
+  final Duration? initialListWait;
   final void Function(String message)? onWarning;
 
   /// Handles one decoded MCP JSON-RPC message. Notifications return null;
@@ -160,11 +223,14 @@ class BuiltInMcpServer {
     };
   }
 
-  Future<Map<String, Object?>> _listTools() async {
+  Future<Map<String, Object?>> _listTools({bool waitFull = false}) async {
     try {
+      final Duration? waitBudget = waitFull ? null : initialListWait;
       final Object? raw = await _daemonCall(
         'internal.mcpListTools',
-        const <String, Object?>{},
+        <String, Object?>{
+          if (waitBudget != null) 'waitBudgetMs': waitBudget.inMilliseconds,
+        },
       );
       if (raw is! Map) {
         throw const FormatException('managed MCP tool list must be an object');
@@ -311,7 +377,7 @@ class BuiltInMcpServer {
   ) async {
     final String query = (_optionalString(arguments, 'query') ?? '')
         .toLowerCase();
-    final Map<String, Object?> listed = await _listTools();
+    final Map<String, Object?> listed = await _listTools(waitFull: true);
     final Set<Object?> builtInNames = <Object?>{
       ..._tools.map((tool) => tool['name']),
       ..._buddyOnlyTools.map((tool) => tool['name']),

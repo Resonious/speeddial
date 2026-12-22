@@ -72,9 +72,20 @@ class _PrefetchGit extends GitService {
 }
 
 class TestMcpConnection implements McpUpstreamConnection {
-  TestMcpConnection(this.serverName);
+  TestMcpConnection(
+    this.serverName, {
+    this.tools,
+    this.onCall,
+    this.onClose,
+  });
 
   final String serverName;
+  final List<Map<String, Object?>>? tools;
+  final Future<Map<String, Object?>> Function(
+    String name,
+    Map<String, Object?> arguments,
+  )? onCall;
+  final Future<void> Function()? onClose;
   Object? callError;
   final List<({String name, Map<String, Object?> arguments})> calls =
       <({String name, Map<String, Object?> arguments})>[];
@@ -82,6 +93,7 @@ class TestMcpConnection implements McpUpstreamConnection {
 
   @override
   Future<List<Map<String, Object?>>> listTools() async =>
+      tools ??
       <Map<String, Object?>>[
         <String, Object?>{
           'name': 'echo',
@@ -100,6 +112,8 @@ class TestMcpConnection implements McpUpstreamConnection {
   ) async {
     calls.add((name: name, arguments: arguments));
     if (callError case final Object error) throw error;
+    final callback = onCall;
+    if (callback != null) return callback(name, arguments);
     return <String, Object?>{
       'content': <Object?>[
         <String, Object?>{'type': 'text', 'text': serverName},
@@ -112,6 +126,7 @@ class TestMcpConnection implements McpUpstreamConnection {
   @override
   Future<void> close() async {
     closed = true;
+    await onClose?.call();
   }
 }
 
@@ -2428,13 +2443,18 @@ void main() {
       ) as List<Object?>;
       final Map<String, Object?> bridge = (configs.single! as Map)
           .cast<String, Object?>();
+      expect(bridge['type'], 'http');
       expect(bridge['name'], 'speeddial');
       expect(jsonEncode(bridge), isNot(contains(oauthBase.toString())));
       expect(jsonEncode(bridge), isNot(contains('oauth-refreshed-token')));
-      final Map<String, String> bridgeEnvironment = mcpEnvironment(bridge);
+      final Map<String, String> bridgeHeaders = mcpEnvironment(
+        bridge,
+        field: 'headers',
+      );
+      final String bridgeSecret = bridgeHeaders['Authorization']!.substring(7);
       final WsClient mcp = await connect(server!.port);
       await mcp.peer.call('internal.mcpAuthenticate', <String, Object?>{
-        'secret': bridgeEnvironment['SPEEDDIAL_MCP_SECRET'],
+        'secret': bridgeSecret,
         'sessionId': owner.id,
       });
       await mcp.peer.call('internal.mcpListTools');
@@ -3126,6 +3146,252 @@ void main() {
           reason: await stderrOutput,
         );
         await output.cancel();
+        await client.close();
+      },
+    );
+
+    test(
+      'built-in loopback HTTP /mcp serves built-in and managed tools with session auth',
+      () async {
+        bool upstreamClosed = false;
+        await startServer(
+          mcpConnector: (StoredMcpServer stored, String cwd) async =>
+              TestMcpConnection(
+                stored.profile.name,
+                tools: <Map<String, Object?>>[
+                  <String, Object?>{
+                    'name': 'get_postgres_slow_query_pattern_details',
+                    'description': 'Inspect slow queries.',
+                    'inputSchema': <String, Object?>{'type': 'object'},
+                  },
+                ],
+                onCall: (String name, Map<String, Object?> arguments) async =>
+                    <String, Object?>{
+                      'content': <Object?>[
+                        <String, Object?>{
+                          'type': 'text',
+                          'text': 'called:$name:${arguments['id']}',
+                        },
+                      ],
+                      'isError': false,
+                    },
+                onClose: () async => upstreamClosed = true,
+              ),
+        );
+        final WsClient client = await connect(server!.port);
+        final Directory dir = Directory(p.join(tempDir.path, 'mcp-http'))
+          ..createSync();
+        File(p.join(dir.path, 'agent.capture_mcp')).writeAsStringSync('');
+        File(p.join(dir.path, 'agent.http_mcp')).writeAsStringSync('');
+        final Project project = Project.fromJson(
+          (j(
+                    await client.peer.call('projects.add', <String, Object?>{
+                      'path': dir.path,
+                      'name': 'Http Mcp Project',
+                    }),
+                  )['project']!
+                  as Map)
+              .cast<String, Object?>(),
+        );
+        await client.peer.call('mcp.create', <String, Object?>{
+          'name': 'Clickhouse',
+          'transport': 'http',
+          'url': 'https://clickhouse.example.test/mcp',
+          'enabled': true,
+        });
+        await client.createReady(<String, Object?>{
+          'projectId': project.id,
+          'providerId': 'fake',
+        });
+
+        final List<Object?> configs = jsonDecode(
+          File(p.join(dir.path, 'agent.mcp_servers')).readAsStringSync(),
+        ) as List<Object?>;
+        final Map<String, Object?> config = (configs.single! as Map)
+            .cast<String, Object?>();
+        expect(config['type'], 'http');
+        expect(config['name'], 'speeddial');
+        final Uri mcpUrl = Uri.parse(config['url']! as String);
+        expect(mcpUrl.path, kBuiltInMcpHttpPath);
+        final Map<String, String> authHeaders = <String, String>{};
+        for (final Object? raw in config['headers']! as List<Object?>) {
+          final Map<String, Object?> entry = (raw! as Map)
+              .cast<String, Object?>();
+          authHeaders[entry['name']! as String] = entry['value']! as String;
+        }
+
+        final HttpClient http = HttpClient();
+        addTearDown(() => http.close(force: true));
+
+        Future<({int status, String body, String? mcpSessionId})> sendHttp(
+          String method, {
+          Map<String, String> headers = const <String, String>{},
+          Object? jsonBody,
+        }) async {
+          final HttpClientRequest req = await http.openUrl(method, mcpUrl);
+          headers.forEach(req.headers.set);
+          if (jsonBody != null) {
+            req.headers.contentType = ContentType.json;
+            req.write(jsonEncode(jsonBody));
+          }
+          final HttpClientResponse res = await req.close();
+          final String body = await utf8.decoder.bind(res).join();
+          return (
+            status: res.statusCode,
+            body: body,
+            mcpSessionId: res.headers.value('mcp-session-id'),
+          );
+        }
+
+        // Reject missing/bad credentials and non-loopback Origin.
+        expect(
+          (await sendHttp('POST', jsonBody: <String, Object?>{})).status,
+          HttpStatus.unauthorized,
+        );
+        expect(
+          (await sendHttp(
+            'POST',
+            headers: <String, String>{
+              ...authHeaders,
+              'Origin': 'https://evil.example',
+            },
+            jsonBody: <String, Object?>{},
+          )).status,
+          HttpStatus.forbidden,
+        );
+        expect(
+          (await sendHttp('GET', headers: authHeaders)).status,
+          HttpStatus.methodNotAllowed,
+        );
+
+        // Pre-init discovery probe (as sent by Antigravity) returns -32601 cleanly.
+        final probe = await sendHttp(
+          'POST',
+          headers: authHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'server/discover',
+            'params': const <String, Object?>{},
+          },
+        );
+        expect(probe.status, HttpStatus.ok);
+        expect(
+          ((jsonDecode(probe.body) as Map)['error']! as Map)['code'],
+          -32601,
+        );
+
+        // Initialize creates an HTTP MCP session with Mcp-Session-Id.
+        final init = await sendHttp(
+          'POST',
+          headers: authHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'id': 2,
+            'method': 'initialize',
+            'params': <String, Object?>{'protocolVersion': '2025-11-25'},
+          },
+        );
+        expect(init.status, HttpStatus.ok);
+        expect(init.mcpSessionId, isNotEmpty);
+        final Map<String, String> sessionHeaders = <String, String>{
+          ...authHeaders,
+          'Mcp-Session-Id': init.mcpSessionId!,
+        };
+
+        // Notification returns 202 Accepted.
+        final notif = await sendHttp(
+          'POST',
+          headers: sessionHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'method': 'notifications/initialized',
+            'params': const <String, Object?>{},
+          },
+        );
+        expect(notif.status, HttpStatus.accepted);
+
+        // tools/list returns built-in + capped managed tool names.
+        final listed = await sendHttp(
+          'POST',
+          headers: sessionHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'id': 3,
+            'method': 'tools/list',
+            'params': const <String, Object?>{},
+          },
+        );
+        expect(listed.status, HttpStatus.ok);
+        final List<Map<String, Object?>> tools =
+            (((jsonDecode(listed.body) as Map)['result']! as Map)['tools']!
+                    as List)
+                .cast<Map<String, Object?>>();
+        final List<String> names = tools
+            .map((tool) => tool['name']! as String)
+            .toList();
+        expect(names, contains('search_sessions'));
+        final String managedToolName = names.singleWhere(
+          (String name) => name.startsWith('Clickhouse__'),
+        );
+        expect(
+          managedToolName.length,
+          lessThanOrEqualTo(kMaxManagedToolNameLength),
+        );
+
+        // Calling both built-in and managed tools works over HTTP.
+        final builtInCall = await sendHttp(
+          'POST',
+          headers: sessionHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'id': 4,
+            'method': 'tools/call',
+            'params': <String, Object?>{
+              'name': 'search_projects',
+              'arguments': <String, Object?>{'query': 'http mcp'},
+            },
+          },
+        );
+        expect(builtInCall.status, HttpStatus.ok);
+        expect(builtInCall.body, contains('Http Mcp Project'));
+
+        final managedCall = await sendHttp(
+          'POST',
+          headers: sessionHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'id': 5,
+            'method': 'tools/call',
+            'params': <String, Object?>{
+              'name': managedToolName,
+              'arguments': <String, Object?>{'id': 42},
+            },
+          },
+        );
+        expect(managedCall.status, HttpStatus.ok);
+        expect(
+          managedCall.body,
+          contains('called:get_postgres_slow_query_pattern_details:42'),
+        );
+
+        // DELETE closes the HTTP MCP session and its upstream connections.
+        final deleted = await sendHttp('DELETE', headers: sessionHeaders);
+        expect(deleted.status, HttpStatus.noContent);
+        expect(upstreamClosed, isTrue);
+
+        // Subsequent calls with the deleted Mcp-Session-Id return 404.
+        final afterDelete = await sendHttp(
+          'POST',
+          headers: sessionHeaders,
+          jsonBody: <String, Object?>{
+            'jsonrpc': '2.0',
+            'id': 6,
+            'method': 'tools/list',
+            'params': const <String, Object?>{},
+          },
+        );
+        expect(afterDelete.status, HttpStatus.notFound);
         await client.close();
       },
     );

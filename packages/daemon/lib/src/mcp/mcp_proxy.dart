@@ -6,12 +6,24 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 
 import '../store/daemon_store.dart';
 import 'mcp_upstream.dart';
 
 export 'mcp_upstream.dart';
+
+/// Maximum length for a managed tool's name inside the `speeddial` server.
+///
+/// Harnesses prefix MCP tool names with their server slug (for example
+/// `mcp_speeddial_` = 14 chars on Antigravity, `mcp__speeddial__` = 16 chars
+/// on Claude Code) and model APIs enforce a 64-character identifier limit
+/// (`^[a-zA-Z0-9_-]{1,64}$`). Capping managed names at 48 characters guarantees
+/// every exposed tool stays valid across harnesses.
+const int kMaxManagedToolNameLength = 48;
 
 /// Result of a best-effort list across every configured upstream server.
 class McpProxyListResult {
@@ -46,24 +58,35 @@ class McpProxySession {
   /// Open upstreams by server id. This session closes only what is still here;
   /// see [releaseConnection].
   final Map<String, McpUpstreamConnection> _connections;
+
+  /// Active per-server discovery attempts so a short [listTools] `waitBudget`
+  /// lets slow upstreams finish in the background and later listings reuse the
+  /// same attempt instead of spawning duplicates.
+  final Map<String, Future<_ServerTools>> _inFlight =
+      <String, Future<_ServerTools>>{};
   final Map<String, _ToolRoute> _routes = <String, _ToolRoute>{};
-  Future<McpProxyListResult>? _listing;
   bool _closed = false;
 
-  Future<McpProxyListResult> listTools() {
+  /// Lists tools from every configured upstream.
+  ///
+  /// When [waitBudget] is shorter than [discoveryTimeout], upstreams that are
+  /// still connecting after [waitBudget] report a pending warning while their
+  /// discovery continues in the background up to [discoveryTimeout]. A later
+  /// listing (such as `discover_mcp_tools`) reuses the in-flight attempt or
+  /// the resulting open connection.
+  Future<McpProxyListResult> listTools({Duration? waitBudget}) async {
     if (_closed) throw StateError('MCP proxy session is closed');
-    final Future<McpProxyListResult>? active = _listing;
-    if (active != null) return active;
-    final Future<McpProxyListResult> listing = _listTools();
-    _listing = listing;
-    return listing.whenComplete(() {
-      if (identical(_listing, listing)) _listing = null;
-    });
-  }
-
-  Future<McpProxyListResult> _listTools() async {
+    final Duration? effectiveWait =
+        waitBudget != null && waitBudget < discoveryTimeout ? waitBudget : null;
     final List<_ServerTools> listed = await Future.wait(
-      _servers.map(_listServerTools),
+      _servers.map((StoredMcpServer stored) {
+        final Future<_ServerTools> discovery = _discoverServer(stored);
+        if (effectiveWait == null) return discovery;
+        return discovery.timeout(
+          effectiveWait,
+          onTimeout: () => _ServerTools(stored: stored, pending: true),
+        );
+      }),
     );
     if (_closed) throw StateError('MCP proxy session is closed');
     final List<Map<String, Object?>> tools = <Map<String, Object?>>[];
@@ -71,6 +94,14 @@ class McpProxySession {
     final Map<String, _ToolRoute> routes = <String, _ToolRoute>{};
 
     for (final _ServerTools server in listed) {
+      if (server.pending) {
+        warnings.add(
+          '${server.stored.profile.name}: still connecting after '
+          '${effectiveWait!.inMilliseconds}ms; call discover_mcp_tools to '
+          'load its tools once ready',
+        );
+        continue;
+      }
       final Object? error = server.error;
       if (error != null) {
         warnings.add(
@@ -89,12 +120,11 @@ class McpProxySession {
           );
           continue;
         }
-        final String baseName =
-            '${_toolComponent(server.stored.profile.name)}__${_toolComponent(rawName)}';
-        String publicName = baseName;
-        for (int suffix = 2; allocated.contains(publicName); suffix++) {
-          publicName = '${baseName}__$suffix';
-        }
+        final String publicName = _qualifyToolName(
+          server.stored.profile.name,
+          rawName,
+          allocated,
+        );
         allocated.add(publicName);
 
         final Map<String, Object?> proxyTool = Map<String, Object?>.from(
@@ -142,13 +172,30 @@ class McpProxySession {
       }
     }
 
-    _routes
-      ..clear()
-      ..addAll(routes);
+    // Preserve routes for servers that were still connecting during a bounded
+    // listing, while replacing routes for every server that finished.
+    if (effectiveWait == null) {
+      _routes
+        ..clear()
+        ..addAll(routes);
+    } else {
+      _routes.addAll(routes);
+    }
     return McpProxyListResult(
       tools: List<Map<String, Object?>>.unmodifiable(tools),
       warnings: List<String>.unmodifiable(warnings),
     );
+  }
+
+  Future<_ServerTools> _discoverServer(StoredMcpServer stored) {
+    final String id = stored.profile.id;
+    final Future<_ServerTools>? existing = _inFlight[id];
+    if (existing != null) return existing;
+    final Future<_ServerTools> attempt = _listServerTools(stored);
+    _inFlight[id] = attempt;
+    return attempt.whenComplete(() {
+      if (identical(_inFlight[id], attempt)) _inFlight.remove(id);
+    });
   }
 
   Future<_ServerTools> _listServerTools(StoredMcpServer stored) async {
@@ -202,7 +249,7 @@ class McpProxySession {
     Map<String, Object?> arguments,
   ) async {
     if (_closed) throw StateError('MCP proxy session is closed');
-    if (_routes.isEmpty) await listTools();
+    if (!_routes.containsKey(name)) await listTools();
     final _ToolRoute? route = _routes[name];
     if (route == null) throw ArgumentError('Unknown managed MCP tool: $name');
     try {
@@ -236,6 +283,7 @@ class McpProxySession {
       growable: false,
     );
     _connections.clear();
+    _inFlight.clear();
     _routes.clear();
     await Future.wait(connections.map(_closeUpstream));
   }
@@ -247,6 +295,38 @@ Future<void> _closeUpstream(McpUpstreamConnection connection) async {
   } on Object {
     // A broken upstream must not turn bridge or daemon cleanup into an error.
   }
+}
+
+String _qualifyToolName(
+  String serverName,
+  String rawToolName,
+  Set<String> allocated,
+) {
+  final String baseName =
+      '${_toolComponent(serverName)}__${_toolComponent(rawToolName)}';
+  final String fitted;
+  if (baseName.length <= kMaxManagedToolNameLength) {
+    fitted = baseName;
+  } else {
+    final String hash = sha256
+        .convert(utf8.encode('$serverName\u0000$rawToolName'))
+        .toString()
+        .substring(0, 8);
+    final String prefix = baseName
+        .substring(0, kMaxManagedToolNameLength - 9)
+        .replaceFirst(RegExp(r'_+$'), '');
+    fitted = prefix.isEmpty ? hash : '${prefix}_$hash';
+  }
+  String publicName = fitted;
+  for (int suffix = 2; allocated.contains(publicName); suffix++) {
+    final String tag = '__$suffix';
+    final int maxPrefix = kMaxManagedToolNameLength - tag.length;
+    final String prefix = fitted.length <= maxPrefix
+        ? fitted
+        : fitted.substring(0, maxPrefix).replaceFirst(RegExp(r'_+$'), '');
+    publicName = '$prefix$tag';
+  }
+  return publicName;
 }
 
 String _toolComponent(String value) {
@@ -371,10 +451,12 @@ class _ServerTools {
     this.connection,
     this.tools = const <Map<String, Object?>>[],
     this.error,
+    this.pending = false,
   });
 
   final StoredMcpServer stored;
   final McpUpstreamConnection? connection;
   final List<Map<String, Object?>> tools;
   final Object? error;
+  final bool pending;
 }

@@ -208,6 +208,7 @@ typedef _ForkContext = ({
 });
 typedef _BuiltInMcpConfig = ({
   String daemonUrl,
+  String? httpUrl,
   String Function(Session session) secretForSession,
   String command,
   List<String> args,
@@ -388,16 +389,20 @@ class SessionEngine {
   _BuiltInMcpConfig? _builtInMcp;
   Future<void> Function()? _prepareMcpServers;
 
-  /// Configures the daemon-owned MCP stdio server that is included in every
-  /// subsequent provider session creation or resume.
+  /// Configures the daemon-owned MCP server that is included in every
+  /// subsequent provider session creation or resume. Agents advertising
+  /// `mcpCapabilities.http: true` connect directly to [httpUrl]; stdio-only
+  /// agents spawn [command] with [args].
   void configureBuiltInMcp({
     required String daemonUrl,
+    String? httpUrl,
     required String Function(Session session) secretForSession,
     required String command,
     required List<String> args,
   }) {
     _builtInMcp = (
       daemonUrl: daemonUrl,
+      httpUrl: httpUrl,
       secretForSession: secretForSession,
       command: command,
       args: List<String>.unmodifiable(args),
@@ -410,6 +415,13 @@ class SessionEngine {
     _prepareMcpServers = prepare;
   }
 
+  static bool _supportsHttpMcp(InitializeResult info) {
+    final Object? raw =
+        info.agentCapabilities['mcpCapabilities'] ??
+        info.agentCapabilities['mcp_capabilities'];
+    return raw is Map && raw['http'] == true;
+  }
+
   List<Map<String, Object?>> _mcpServersFor(
     Session session,
     InitializeResult info,
@@ -419,6 +431,27 @@ class SessionEngine {
     }
     final _BuiltInMcpConfig? builtIn = _builtInMcp;
     if (builtIn == null) return const <Map<String, Object?>>[];
+    final String secret = builtIn.secretForSession(session);
+    final String? httpUrl = builtIn.httpUrl;
+    if (httpUrl != null && _supportsHttpMcp(info)) {
+      return <Map<String, Object?>>[
+        <String, Object?>{
+          'type': 'http',
+          'name': kMcpServerName,
+          'url': httpUrl,
+          'headers': <Object?>[
+            <String, Object?>{
+              'name': 'Authorization',
+              'value': 'Bearer $secret',
+            },
+            <String, Object?>{
+              'name': kMcpSessionIdHeader,
+              'value': session.id,
+            },
+          ],
+        },
+      ];
+    }
     return <Map<String, Object?>>[
       <String, Object?>{
         'name': kMcpServerName,
@@ -429,10 +462,7 @@ class SessionEngine {
             'name': kMcpDaemonUrlEnv,
             'value': builtIn.daemonUrl,
           },
-          <String, Object?>{
-            'name': kMcpSecretEnv,
-            'value': builtIn.secretForSession(session),
-          },
+          <String, Object?>{'name': kMcpSecretEnv, 'value': secret},
           <String, Object?>{'name': kMcpSessionIdEnv, 'value': session.id},
           <String, Object?>{'name': kMcpSessionCwdEnv, 'value': session.cwd},
         ],

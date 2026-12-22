@@ -11,6 +11,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:speeddial_protocol/speeddial_protocol.dart';
@@ -159,6 +160,24 @@ const List<String> _kInternalMcpMethods = <String>[
 
 typedef _McpCredential = ({String secret, String projectId, String cwd});
 
+const int _kMaxMcpHttpBodyBytes = 16 * 1024 * 1024;
+
+/// One active loopback Streamable HTTP MCP session served directly by the
+/// daemon for HTTP-capable agents (skipping the stdio subprocess hop).
+class _HttpMcpSession {
+  _HttpMcpSession({
+    required this.mcpSessionId,
+    required this.speedDialSessionId,
+    required this.proxy,
+    required this.server,
+  });
+
+  final String mcpSessionId;
+  final String speedDialSessionId;
+  final LiveMcpProxy proxy;
+  final BuiltInMcpServer server;
+}
+
 /// One connected client: its peer, close callback, and authentication state.
 class _Client {
   _Client({
@@ -261,6 +280,11 @@ class SpeedDialServer {
   final Uuid _uuid = const Uuid();
   final Map<String, _McpCredential> _mcpCredentialsBySession =
       <String, _McpCredential>{};
+  final Map<String, _HttpMcpSession> _httpMcpSessions =
+      <String, _HttpMcpSession>{};
+  ({String command, List<String> args}) _mcpStdioLaunch =
+      builtInMcpLaunchCommand();
+  Directory? _mcpKernelSnapshotDir;
   McpOAuthService? _oauth;
 
   String _mcpSecretForSession(Session session) {
@@ -320,6 +344,20 @@ class SpeedDialServer {
       unawaited(client.closeTransport().catchError((Object _) {}));
     }
     _clients.clear();
+    final List<_HttpMcpSession> httpSessions = _httpMcpSessions.values.toList(
+      growable: false,
+    );
+    _httpMcpSessions.clear();
+    await Future.wait(httpSessions.map((session) => session.proxy.close()));
+    final Directory? snapshotDir = _mcpKernelSnapshotDir;
+    _mcpKernelSnapshotDir = null;
+    if (snapshotDir != null) {
+      try {
+        await snapshotDir.delete(recursive: true);
+      } on Object {
+        // Best-effort temp cleanup.
+      }
+    }
     _oauth?.close();
     if (_ownsBuddies) {
       await _buddies.dispose();
@@ -381,6 +419,7 @@ class SpeedDialServer {
     _removalsSub = _engine.sessionRemovals.listen((sessionId) {
       _createdBroadcast.remove(sessionId);
       _mcpCredentialsBySession.remove(sessionId);
+      unawaited(_closeHttpMcpSessionsFor(sessionId));
       _broadcast('session.removed', <String, Object?>{'sessionId': sessionId});
     });
 
@@ -393,7 +432,9 @@ class SpeedDialServer {
         _broadcast('buddy.updated', <String, Object?>{'buddy': buddy.toJson()});
       }
       ..onBuddyRemoved = (String buddyId) {
-        _mcpCredentialsBySession.remove('$kBuddyMcpSessionPrefix$buddyId');
+        final String key = '$kBuddyMcpSessionPrefix$buddyId';
+        _mcpCredentialsBySession.remove(key);
+        unawaited(_closeHttpMcpSessionsFor(key));
         _broadcast('buddy.removed', <String, Object?>{'buddyId': buddyId});
       }
       ..onBuddyEvent =
@@ -475,22 +516,68 @@ class SpeedDialServer {
       port: _httpServer!.port,
       path: '/ws',
     ).toString();
-    final launch = builtInMcpLaunchCommand();
-    _engine.configureBuiltInMcp(
-      daemonUrl: daemonUrl,
-      secretForSession: _mcpSecretForSession,
-      command: launch.command,
-      args: launch.args,
+    final String mcpHttpUrl = Uri(
+      scheme: 'http',
+      host: loopbackHost,
+      port: _httpServer!.port,
+      path: kBuiltInMcpHttpPath,
+    ).toString();
+    _mcpStdioLaunch = builtInMcpLaunchCommand();
+    void configureMcpLaunch() {
+      _engine.configureBuiltInMcp(
+        daemonUrl: daemonUrl,
+        httpUrl: mcpHttpUrl,
+        secretForSession: _mcpSecretForSession,
+        command: _mcpStdioLaunch.command,
+        args: _mcpStdioLaunch.args,
+      );
+    }
+
+    configureMcpLaunch();
+    unawaited(
+      compileBuiltInMcpKernelSnapshot().then((snapshot) async {
+        if (snapshot == null) return;
+        if (_closed) {
+          try {
+            await snapshot.snapshotDir.delete(recursive: true);
+          } on Object {
+            // Best-effort temp cleanup.
+          }
+          return;
+        }
+        _mcpKernelSnapshotDir = snapshot.snapshotDir;
+        _mcpStdioLaunch = (command: snapshot.command, args: snapshot.args);
+        configureMcpLaunch();
+      }),
     );
-    _buddies.mcpServersForBuddy = (Buddy buddy) {
+    _buddies.mcpServersForBuddy = (Buddy buddy, {bool supportsHttp = false}) {
       final String sessionId = '$kBuddyMcpSessionPrefix${buddy.id}';
       final String secret = _mcpSecretForBuddy(buddy);
+      if (supportsHttp) {
+        return <Map<String, Object?>>[
+          <String, Object?>{
+            'type': 'http',
+            'name': kMcpServerName,
+            'url': mcpHttpUrl,
+            'headers': <Map<String, String>>[
+              <String, String>{
+                'name': 'Authorization',
+                'value': 'Bearer $secret',
+              },
+              <String, String>{
+                'name': kMcpSessionIdHeader,
+                'value': sessionId,
+              },
+            ],
+          },
+        ];
+      }
       final String cwd = p.dirname(buddy.dbPath);
       return <Map<String, Object?>>[
         <String, Object?>{
           'name': kMcpServerName,
-          'command': launch.command,
-          'args': launch.args,
+          'command': _mcpStdioLaunch.command,
+          'args': _mcpStdioLaunch.args,
           'env': <Map<String, String>>[
             <String, String>{'name': kMcpDaemonUrlEnv, 'value': daemonUrl},
             <String, String>{'name': kMcpSecretEnv, 'value': secret},
@@ -523,6 +610,10 @@ class SpeedDialServer {
   // -------------------------------------------------------------------------
 
   Future<void> _handleRequest(HttpRequest request) async {
+    if (request.uri.path == kBuiltInMcpHttpPath) {
+      await _handleMcpHttpRequest(request);
+      return;
+    }
     if (request.method == 'GET' && request.uri.path == '/oauth/callback') {
       await _oauth!.handleCallback(request);
       return;
@@ -697,34 +788,12 @@ class SpeedDialServer {
       return _mcpAuthenticate(client, params);
     }
     if (client.mcpSessionId != null) {
-      return switch (method) {
-        'internal.mcpListTools' => _mcpListTools(client),
-        'internal.mcpCallTool' => _mcpCallTool(client, params),
-        'internal.mcpSearchProjects' => _mcpSearchProjects(client, params),
-        'internal.mcpSearchSessions' => _mcpSearchSessions(client, params),
-        'internal.mcpReadSessionTranscript' => _mcpReadSessionTranscript(
-          client,
-          params,
-        ),
-        'internal.mcpArchiveSession' => _mcpArchiveSession(client, params),
-        'internal.mcpSetSessionSummary' => _mcpSetSessionSummary(
-          client,
-          params,
-        ),
-        'internal.mcpNewWorktree' => _mcpNewWorktree(client, params),
-        'internal.mcpStartSession' => _mcpStartSession(client, params),
-        'internal.mcpSendSessionMessage' => _mcpSendSessionMessage(
-          client,
-          params,
-        ),
-        'internal.mcpSessionContext' => _mcpSessionContext(client),
-        'internal.mcpDisplayImage' => _mcpDisplayImage(client, params),
-        'internal.mcpShowExplainer' => _mcpShowExplainer(client, params),
-        _ => throw DaemonError(
-          kErrUnauthenticated,
-          'MCP bridge connections may only call internal MCP methods',
-        ),
-      };
+      return _dispatchInternalMcp(
+        client.mcpSessionId!,
+        client.mcpProxy!,
+        method,
+        params,
+      );
     }
     if (method.startsWith('internal.')) {
       throw DaemonError(kErrUnauthenticated, 'MCP authentication required');
@@ -840,6 +909,293 @@ class SpeedDialServer {
     };
   }
 
+  Future<void> _closeHttpMcpSessionsFor(String speedDialSessionId) async {
+    final List<String> ids = <String>[
+      for (final MapEntry<String, _HttpMcpSession> entry
+          in _httpMcpSessions.entries)
+        if (entry.value.speedDialSessionId == speedDialSessionId) entry.key,
+    ];
+    for (final String id in ids) {
+      final _HttpMcpSession? session = _httpMcpSessions.remove(id);
+      if (session != null) await session.proxy.close();
+    }
+  }
+
+  LiveMcpProxy _newMcpProxy(String sessionId, _McpCredential credential) {
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    return LiveMcpProxy(
+      servers: () => buddyId != null
+          ? _store.listEnabledMcpServersForBuddy(buddyId)
+          : _store.listEnabledMcpServersFor(credential.projectId),
+      cwd: credential.cwd,
+      currentCwd: () => buddyId != null
+          ? credential.cwd
+          : (_store.getSession(sessionId)?.cwd ?? credential.cwd),
+      connector: _mcpConnector,
+    );
+  }
+
+  Future<void> _handleMcpHttpRequest(HttpRequest request) async {
+    final InternetAddress? remote = request.connectionInfo?.remoteAddress;
+    if (remote == null || !remote.isLoopback) {
+      request.response
+        ..statusCode = HttpStatus.forbidden
+        ..write('forbidden');
+      await request.response.close();
+      return;
+    }
+    final String? origin = request.headers.value('origin');
+    if (origin != null && !_isLoopbackOrigin(origin)) {
+      request.response
+        ..statusCode = HttpStatus.forbidden
+        ..write('forbidden');
+      await request.response.close();
+      return;
+    }
+    final String? sessionId = request.headers.value(kMcpSessionIdHeader);
+    final String? auth = request.headers.value(HttpHeaders.authorizationHeader);
+    final String? token = auth != null && auth.startsWith('Bearer ')
+        ? auth.substring(7)
+        : null;
+    final _McpCredential? credential = sessionId == null
+        ? null
+        : _mcpCredentialsBySession[sessionId];
+    if (credential == null || token == null || credential.secret != token) {
+      request.response
+        ..statusCode = HttpStatus.unauthorized
+        ..write('unauthorized');
+      await request.response.close();
+      return;
+    }
+
+    switch (request.method) {
+      case 'DELETE':
+        final String? mcpSessionId = request.headers.value('mcp-session-id');
+        final _HttpMcpSession? existing = mcpSessionId == null
+            ? null
+            : _httpMcpSessions[mcpSessionId];
+        if (existing == null || existing.speedDialSessionId != sessionId) {
+          request.response.statusCode = HttpStatus.notFound;
+          await request.response.close();
+          return;
+        }
+        _httpMcpSessions.remove(mcpSessionId);
+        await existing.proxy.close();
+        request.response.statusCode = HttpStatus.noContent;
+        await request.response.close();
+        return;
+
+      case 'POST':
+        await _handleMcpHttpPost(request, sessionId!, credential);
+        return;
+
+      default:
+        request.response
+          ..statusCode = HttpStatus.methodNotAllowed
+          ..headers.set(HttpHeaders.allowHeader, 'POST, DELETE');
+        await request.response.close();
+        return;
+    }
+  }
+
+  Future<void> _handleMcpHttpPost(
+    HttpRequest request,
+    String sessionId,
+    _McpCredential credential,
+  ) async {
+    final BytesBuilder builder = BytesBuilder(copy: false);
+    int totalBytes = 0;
+    await for (final List<int> chunk in request) {
+      totalBytes += chunk.length;
+      if (totalBytes > _kMaxMcpHttpBodyBytes) {
+        request.response
+          ..statusCode = HttpStatus.requestEntityTooLarge
+          ..write('request body too large');
+        await request.response.close();
+        return;
+      }
+      builder.add(chunk);
+    }
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(builder.takeBytes()));
+    } on FormatException {
+      await _writeJsonResponse(
+        request.response,
+        HttpStatus.badRequest,
+        <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': null,
+          'error': <String, Object?>{'code': -32700, 'message': 'Parse error'},
+        },
+      );
+      return;
+    }
+    if (decoded is! Map) {
+      await _writeJsonResponse(
+        request.response,
+        HttpStatus.badRequest,
+        <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': null,
+          'error': <String, Object?>{
+            'code': -32600,
+            'message': 'Invalid Request',
+          },
+        },
+      );
+      return;
+    }
+
+    final Map<String, Object?> message = decoded.cast<String, Object?>();
+    final Object? rawMethod = message['method'];
+    final String? mcpSessionHeader = request.headers.value('mcp-session-id');
+
+    if (rawMethod == 'initialize') {
+      final String mcpSessionId = _uuid.v4();
+      final LiveMcpProxy proxy = _newMcpProxy(sessionId, credential);
+      final BuiltInMcpServer server = BuiltInMcpServer(
+        sessionId: sessionId,
+        cwd: credential.cwd,
+        daemonCall: (String method, Map<String, Object?> params) =>
+            Future<Object?>.value(
+              _dispatchInternalMcp(sessionId, proxy, method, params),
+            ),
+      );
+      _httpMcpSessions[mcpSessionId] = _HttpMcpSession(
+        mcpSessionId: mcpSessionId,
+        speedDialSessionId: sessionId,
+        proxy: proxy,
+        server: server,
+      );
+      final Map<String, Object?>? response = await server.handle(message);
+      if (response == null) {
+        request.response
+          ..statusCode = HttpStatus.accepted
+          ..headers.set('Mcp-Session-Id', mcpSessionId);
+        await request.response.close();
+        return;
+      }
+      request.response.headers.set('Mcp-Session-Id', mcpSessionId);
+      await _writeJsonResponse(request.response, HttpStatus.ok, response);
+      return;
+    }
+
+    if (mcpSessionHeader != null) {
+      final _HttpMcpSession? httpSession = _httpMcpSessions[mcpSessionHeader];
+      if (httpSession == null || httpSession.speedDialSessionId != sessionId) {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+      final Map<String, Object?>? response = await httpSession.server.handle(
+        message,
+      );
+      if (response == null) {
+        request.response.statusCode = HttpStatus.accepted;
+        await request.response.close();
+        return;
+      }
+      await _writeJsonResponse(request.response, HttpStatus.ok, response);
+      return;
+    }
+
+    // Pre-initialization probe without Mcp-Session-Id (for example `ping` or
+    // Antigravity's `server/discover` probe before falling back to initialize).
+    if (!message.containsKey('id')) {
+      request.response.statusCode = HttpStatus.accepted;
+      await request.response.close();
+      return;
+    }
+    if (rawMethod == 'ping') {
+      await _writeJsonResponse(
+        request.response,
+        HttpStatus.ok,
+        <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': message['id'],
+          'result': const <String, Object?>{},
+        },
+      );
+      return;
+    }
+    if (rawMethod == 'tools/list' || rawMethod == 'tools/call') {
+      await _writeJsonResponse(
+        request.response,
+        HttpStatus.badRequest,
+        <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': message['id'],
+          'error': <String, Object?>{
+            'code': -32600,
+            'message': 'Missing Mcp-Session-Id header',
+          },
+        },
+      );
+      return;
+    }
+    await _writeJsonResponse(
+      request.response,
+      HttpStatus.ok,
+      <String, Object?>{
+        'jsonrpc': '2.0',
+        'id': message['id'],
+        'error': <String, Object?>{
+          'code': -32601,
+          'message': 'Method not found',
+        },
+      },
+    );
+  }
+
+  Future<void> _writeJsonResponse(
+    HttpResponse response,
+    int statusCode,
+    Map<String, Object?> body,
+  ) async {
+    final List<int> bytes = utf8.encode(jsonEncode(body));
+    response
+      ..statusCode = statusCode
+      ..headers.contentType = ContentType.json
+      ..headers.contentLength = bytes.length
+      ..add(bytes);
+    await response.close();
+  }
+
+  FutureOr<Object?> _dispatchInternalMcp(
+    String sessionId,
+    LiveMcpProxy proxy,
+    String method,
+    Map<String, Object?> params,
+  ) {
+    return switch (method) {
+      'internal.mcpListTools' => _mcpListTools(sessionId, proxy, params),
+      'internal.mcpCallTool' => _mcpCallTool(sessionId, proxy, params),
+      'internal.mcpSearchProjects' => _mcpSearchProjects(params),
+      'internal.mcpSearchSessions' => _mcpSearchSessions(sessionId, params),
+      'internal.mcpReadSessionTranscript' => _mcpReadSessionTranscript(params),
+      'internal.mcpArchiveSession' => _mcpArchiveSession(sessionId, params),
+      'internal.mcpSetSessionSummary' => _mcpSetSessionSummary(
+        sessionId,
+        params,
+      ),
+      'internal.mcpNewWorktree' => _mcpNewWorktree(sessionId, params),
+      'internal.mcpStartSession' => _mcpStartSession(sessionId, params),
+      'internal.mcpSendSessionMessage' => _mcpSendSessionMessage(
+        sessionId,
+        params,
+      ),
+      'internal.mcpSessionContext' => _mcpSessionContext(sessionId),
+      'internal.mcpDisplayImage' => _mcpDisplayImage(sessionId, params),
+      'internal.mcpShowExplainer' => _mcpShowExplainer(sessionId, params),
+      _ => throw DaemonError(
+        kErrUnauthenticated,
+        'MCP bridge connections may only call internal MCP methods',
+      ),
+    };
+  }
+
   Object? _mcpAuthenticate(_Client client, Map<String, Object?> params) {
     final String secret = _requiredString(params, 'secret');
     final String sessionId = _requiredString(params, 'sessionId');
@@ -851,17 +1207,7 @@ class SpeedDialServer {
     if (previous != null) unawaited(previous.close());
     client.authenticated = false;
     client.mcpSessionId = sessionId;
-    final String? buddyId = _buddyIdFromMcpSession(sessionId);
-    client.mcpProxy = LiveMcpProxy(
-      servers: () => buddyId != null
-          ? _store.listEnabledMcpServersForBuddy(buddyId)
-          : _store.listEnabledMcpServersFor(credential.projectId),
-      cwd: credential.cwd,
-      currentCwd: () => buddyId != null
-          ? credential.cwd
-          : (_store.getSession(sessionId)?.cwd ?? credential.cwd),
-      connector: _mcpConnector,
-    );
+    client.mcpProxy = _newMcpProxy(sessionId, credential);
     return <String, Object?>{'ok': true};
   }
 
@@ -878,9 +1224,24 @@ class SpeedDialServer {
     return _engine.sessionWorkingDirectory(sessionId);
   }
 
-  Future<Object?> _mcpListTools(_Client client) async {
-    await _mcpWorkingDirectory(client.mcpSessionId!);
-    final McpProxyListResult result = await client.mcpProxy!.listTools();
+  Future<Object?> _mcpListTools(
+    String sessionId,
+    LiveMcpProxy proxy,
+    Map<String, Object?> params,
+  ) async {
+    await _mcpWorkingDirectory(sessionId);
+    final Object? rawWaitBudgetMs = params['waitBudgetMs'];
+    final Duration? waitBudget = switch (rawWaitBudgetMs) {
+      final int ms when ms > 0 => Duration(milliseconds: ms),
+      null => null,
+      _ => throw DaemonError(
+        _kErrInvalidParams,
+        'waitBudgetMs must be a positive integer',
+      ),
+    };
+    final McpProxyListResult result = await proxy.listTools(
+      waitBudget: waitBudget,
+    );
     return <String, Object?>{
       'tools': result.tools,
       'warnings': result.warnings,
@@ -888,7 +1249,8 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpCallTool(
-    _Client client,
+    String sessionId,
+    LiveMcpProxy proxy,
     Map<String, Object?> params,
   ) async {
     final String name = _requiredString(params, 'name');
@@ -897,11 +1259,11 @@ class SpeedDialServer {
       final Map value => value.cast<String, Object?>(),
       _ => throw DaemonError(_kErrInvalidParams, 'arguments must be an object'),
     };
-    await _mcpWorkingDirectory(client.mcpSessionId!);
-    return client.mcpProxy!.callTool(name, arguments);
+    await _mcpWorkingDirectory(sessionId);
+    return proxy.callTool(name, arguments);
   }
 
-  Object? _mcpSearchProjects(_Client client, Map<String, Object?> params) {
+  Object? _mcpSearchProjects(Map<String, Object?> params) {
     final String query = (params['query'] as String? ?? '').toLowerCase();
     final List<Project> projects = _store
         .listProjects()
@@ -918,8 +1280,7 @@ class SpeedDialServer {
     };
   }
 
-  Object? _mcpSearchSessions(_Client client, Map<String, Object?> params) {
-    final String sessionId = client.mcpSessionId!;
+  Object? _mcpSearchSessions(String sessionId, Map<String, Object?> params) {
     final Object? rawLimit = params['limit'];
     final int limit = rawLimit is int ? rawLimit : 20;
     if (limit < 1 || limit > 100) {
@@ -951,10 +1312,7 @@ class SpeedDialServer {
     };
   }
 
-  Object? _mcpReadSessionTranscript(
-    _Client client,
-    Map<String, Object?> params,
-  ) {
+  Object? _mcpReadSessionTranscript(Map<String, Object?> params) {
     final String sessionId = _requiredString(params, 'sessionId');
     final Session? session = _store.getSession(sessionId);
     if (session == null) {
@@ -998,7 +1356,7 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpArchiveSession(
-    _Client client,
+    String callerSessionId,
     Map<String, Object?> params,
   ) async {
     final String sessionId = _requiredString(params, 'sessionId');
@@ -1006,7 +1364,7 @@ class SpeedDialServer {
     if (rawArchived is! bool) {
       throw DaemonError(_kErrInvalidParams, 'archived must be a boolean');
     }
-    if (sessionId == client.mcpSessionId) {
+    if (sessionId == callerSessionId) {
       throw DaemonError(
         _kErrInvalidParams,
         'The current session cannot change its own archive state',
@@ -1023,27 +1381,26 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpSetSessionSummary(
-    _Client client,
+    String sessionId,
     Map<String, Object?> params,
   ) async {
     final String summary = _requiredString(params, 'summary').trim();
     if (summary.isEmpty) {
       throw DaemonError(_kErrInvalidParams, 'summary must be non-empty');
     }
-    final Session session = await _engine.rename(client.mcpSessionId!, summary);
+    final Session session = await _engine.rename(sessionId, summary);
     return <String, Object?>{'session': session.toJson()};
   }
 
-  Future<Object?> _mcpSessionContext(_Client client) async => <String, Object?>{
-    'cwd': await _mcpWorkingDirectory(client.mcpSessionId!),
-  };
+  Future<Object?> _mcpSessionContext(String sessionId) async =>
+      <String, Object?>{'cwd': await _mcpWorkingDirectory(sessionId)};
 
   Future<Object?> _mcpNewWorktree(
-    _Client client,
+    String sessionId,
     Map<String, Object?> params,
   ) async {
     final Session session = await _engine.newWorktree(
-      client.mcpSessionId!,
+      sessionId,
       _requiredString(params, 'name'),
     );
     return <String, Object?>{
@@ -1057,10 +1414,10 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpStartSession(
-    _Client client,
+    String callerSessionId,
     Map<String, Object?> params,
   ) async {
-    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    final String? buddyId = _buddyIdFromMcpSession(callerSessionId);
     if (buddyId == null) {
       throw DaemonError(
         kErrUnauthenticated,
@@ -1113,10 +1470,10 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpSendSessionMessage(
-    _Client client,
+    String callerSessionId,
     Map<String, Object?> params,
   ) async {
-    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    final String? buddyId = _buddyIdFromMcpSession(callerSessionId);
     if (buddyId == null) {
       throw DaemonError(
         kErrUnauthenticated,
@@ -1133,7 +1490,7 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpDisplayImage(
-    _Client client,
+    String sessionId,
     Map<String, Object?> params,
   ) async {
     final String name = _requiredString(params, 'name');
@@ -1154,7 +1511,7 @@ class SpeedDialServer {
         'image exceeds $kMaxAttachmentBytes decoded bytes',
       );
     }
-    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
     if (buddyId != null) {
       await _buddies.displayImage(
         buddyId,
@@ -1164,7 +1521,7 @@ class SpeedDialServer {
       );
     } else {
       await _engine.displayImage(
-        client.mcpSessionId!,
+        sessionId,
         name: name,
         mimeType: mimeType,
         data: data,
@@ -1174,7 +1531,7 @@ class SpeedDialServer {
   }
 
   Future<Object?> _mcpShowExplainer(
-    _Client client,
+    String sessionId,
     Map<String, Object?> params,
   ) async {
     final Object? raw = params['explainer'];
@@ -1191,11 +1548,11 @@ class SpeedDialServer {
     } on ExplainerException catch (error) {
       throw DaemonError(_kErrInvalidParams, error.toString());
     }
-    final String? buddyId = _buddyIdFromMcpSession(client.mcpSessionId!);
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
     if (buddyId != null) {
       await _buddies.showExplainer(buddyId, document.spec);
     } else {
-      await _engine.showExplainer(client.mcpSessionId!, document.spec);
+      await _engine.showExplainer(sessionId, document.spec);
     }
     return <String, Object?>{'ok': true};
   }

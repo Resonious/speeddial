@@ -245,6 +245,124 @@ void main() {
     },
   );
 
+  test(
+    'caps long managed tool names to 48 characters and routes back to upstream',
+    () async {
+      final _FakeConnection clickhouse = _FakeConnection(
+        'clickhouse',
+        <Map<String, Object?>>[
+          _tool(
+            'get_postgres_slow_query_pattern_details',
+            'Inspect slow query pattern details.',
+          ),
+          _tool(
+            'get_postgres_slow_query_pattern_details_extra',
+            'Inspect extended slow query pattern details.',
+          ),
+          _tool('list_tables', 'List tables.'),
+        ],
+      );
+      final McpProxySession proxy = McpProxySession(
+        servers: <StoredMcpServer>[
+          _stored(
+            id: 'ch',
+            name: 'Clickhouse',
+            transport: McpTransport.http,
+          ),
+        ],
+        cwd: Directory.current.path,
+        connector: (_, _) async => clickhouse,
+      );
+      addTearDown(proxy.close);
+
+      final McpProxyListResult listed = await proxy.listTools();
+      final List<String> names = listed.tools
+          .map((Map<String, Object?> tool) => tool['name']! as String)
+          .toList();
+      expect(names, hasLength(3));
+      expect(names.toSet(), hasLength(3));
+      for (final String name in names) {
+        expect(name.length, lessThanOrEqualTo(kMaxManagedToolNameLength));
+        expect(name, matches(RegExp(r'^[a-zA-Z0-9_-]{1,48}$')));
+      }
+      // Short names stay untouched.
+      expect(names[2], 'Clickhouse__list_tables');
+      // Long names stay deterministic across listings and route to upstream.
+      final McpProxyListResult listedAgain = await proxy.listTools();
+      expect(
+        listedAgain.tools.map((tool) => tool['name']),
+        names,
+      );
+      await proxy.callTool(names[0], <String, Object?>{'id': 1});
+      await proxy.callTool(names[1], <String, Object?>{'id': 2});
+      expect(clickhouse.calls.map((c) => c.name), <String>[
+        'get_postgres_slow_query_pattern_details',
+        'get_postgres_slow_query_pattern_details_extra',
+      ]);
+    },
+  );
+
+  test(
+    'waitBudget returns fast tools immediately while slow upstreams finish in background',
+    () async {
+      final Completer<McpUpstreamConnection> slowConnect =
+          Completer<McpUpstreamConnection>();
+      final _FakeConnection fast = _FakeConnection(
+        'fast',
+        <Map<String, Object?>>[_tool('ping', 'Fast ping.')],
+      );
+      final _FakeConnection slow = _FakeConnection(
+        'slow',
+        <Map<String, Object?>>[_tool('query', 'Slow query.')],
+      );
+      int slowConnects = 0;
+      final McpProxySession proxy = McpProxySession(
+        servers: <StoredMcpServer>[
+          _stored(id: 'fast', name: 'Fast', transport: McpTransport.http),
+          _stored(id: 'slow', name: 'Slow', transport: McpTransport.http),
+        ],
+        cwd: Directory.current.path,
+        discoveryTimeout: const Duration(seconds: 5),
+        connector: (StoredMcpServer server, String cwd) async {
+          if (server.profile.id == 'fast') return fast;
+          slowConnects++;
+          return slowConnect.future;
+        },
+      );
+      addTearDown(proxy.close);
+
+      // Bounded startup listing returns fast tools + a pending warning without
+      // cancelling or closing the slow upstream's background connection.
+      final McpProxyListResult initial = await proxy.listTools(
+        waitBudget: const Duration(milliseconds: 30),
+      );
+      expect(initial.tools.map((t) => t['name']), <String>['Fast__ping']);
+      expect(initial.warnings, <Matcher>[
+        allOf(
+          contains('Slow: still connecting'),
+          contains('discover_mcp_tools'),
+        ),
+      ]);
+      expect(slowConnects, 1);
+
+      // A full listing reuses the in-flight connection instead of reconnecting.
+      final Future<McpProxyListResult> fullFuture = proxy.listTools();
+      slowConnect.complete(slow);
+      final McpProxyListResult full = await fullFuture;
+      expect(slowConnects, 1);
+      expect(full.warnings, isEmpty);
+      expect(full.tools.map((t) => t['name']), <String>[
+        'Fast__ping',
+        'Slow__query',
+      ]);
+      expect(slow.closed, isFalse);
+      expect(
+        await proxy.callTool('Slow__query', <String, Object?>{}),
+        containsPair('server', 'slow'),
+      );
+    },
+  );
+
   test('strips lookaround pattern constraints and warns, leaving clean schemas', () async {
     final _FakeConnection
     upstream = _FakeConnection('upstream', <Map<String, Object?>>[
