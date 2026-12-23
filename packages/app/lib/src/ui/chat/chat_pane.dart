@@ -609,9 +609,11 @@ class _SessionSurfaceState extends State<_SessionSurface> {
               ),
             Padding(
               // Keep the composer above the system navigation area on
-              // edge-to-edge Android; the chat surface extends behind it.
+              // edge-to-edge Android without adding a dead nav-bar gap above
+              // the keyboard (`padding.bottom` collapses to zero while the
+              // keyboard covers the nav bar).
               padding: EdgeInsets.only(
-                bottom: MediaQuery.viewPaddingOf(context).bottom,
+                bottom: MediaQuery.paddingOf(context).bottom,
               ),
               child: Composer(
                 focusNode: widget.composerFocusNode,

@@ -12,9 +12,12 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
@@ -43,12 +46,15 @@ class MainActivity : FlutterActivity() {
     }
 
     private var shareChannel: MethodChannel? = null
+    private var insetsChannel: MethodChannel? = null
+    private var imeInsetsSync: ImeInsetsSynchronizer? = null
     private var shareReady = false
     private var pendingShare: Map<String, Any>? = null
     private val sharedStreams by lazy { SharedStreams.get(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installImeInsetsSync()
         readShareIntent(intent)
         pushBridge.readNotificationIntent(intent)
     }
@@ -58,16 +64,32 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         readShareIntent(intent)
         pushBridge.readNotificationIntent(intent)
+        syncImeInsets()
     }
 
     override fun onResume() {
         super.onResume()
         pushBridge.onForegroundChanged(true)
+        syncImeInsets()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            syncImeInsets()
+        }
     }
 
     override fun onPause() {
         pushBridge.onForegroundChanged(false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            imeInsetsSync?.onBackgrounded()
+        }
+        super.onStop()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -106,6 +128,16 @@ class MainActivity : FlutterActivity() {
             HtmlWebViewFactory.VIEW_TYPE,
             HtmlWebViewFactory(this, flutterEngine.dartExecutor.binaryMessenger),
         )
+        insetsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, INSETS_CHANNEL)
+        insetsChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "clearStaleIme" -> {
+                    clearStaleIme()
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         shareChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SHARE_CHANNEL)
         shareChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -184,11 +216,61 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            imeInsetsSync?.uninstall()
+            imeInsetsSync = null
+        }
         pushBridge.detach()
+        insetsChannel?.setMethodCallHandler(null)
+        insetsChannel = null
         shareChannel?.setMethodCallHandler(null)
         shareChannel = null
         shareReady = false
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun installImeInsetsSync() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val flutterView = ImeInsetsSynchronizer.findFlutterView(window.decorView) ?: return
+        imeInsetsSync?.uninstall()
+        imeInsetsSync = ImeInsetsSynchronizer(flutterView).also { it.install() }
+    }
+
+    private fun syncImeInsets() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val sync = imeInsetsSync
+            if (sync != null) {
+                sync.syncOnForeground()
+                return
+            }
+        }
+        window.decorView.requestApplyInsets()
+    }
+
+    private fun clearStaleIme() {
+        val focused = window.currentFocus
+        if (focused != null && focused !is FlutterView) {
+            // A native platform view (such as HtmlWebViewPlatformView) owns focus.
+            return
+        }
+        syncImeInsets()
+        val decorView = window.decorView
+        val stillReportsIme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val rootInsets = decorView.rootWindowInsets
+            rootInsets != null && (
+                rootInsets.isVisible(WindowInsets.Type.ime()) ||
+                    rootInsets.getInsets(WindowInsets.Type.ime()).bottom > 0
+            )
+        } else {
+            true
+        }
+        if (!stillReportsIme) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            decorView.windowInsetsController?.hide(WindowInsets.Type.ime())
+        }
+        val imm = getSystemService(InputMethodManager::class.java)
+        imm?.hideSoftInputFromWindow(decorView.windowToken, 0)
+        decorView.requestApplyInsets()
     }
 
     private fun readShareIntent(shareIntent: Intent?) {
@@ -335,6 +417,7 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
+        private const val INSETS_CHANNEL = "sh.speeddial/insets"
         private const val SHARE_CHANNEL = "sh.speeddial/share"
         private const val PROJECT_CATEGORY = "sh.speeddial.share.PROJECT"
         /** Inline limit; larger shares stream (PROTOCOL.md `uploads.*`). */

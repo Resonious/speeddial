@@ -97,6 +97,38 @@ void main() {
         greaterThanOrEqualTo(kPhoneInsets.top));
   });
 
+  testWidgets('narrow chat composer sits flush above the keyboard without extra nav-bar gap',
+      (WidgetTester tester) async {
+    const Size size = Size(390, 844);
+    const double keyboard = 300;
+    await pumpShell(tester, size);
+
+    // Keyboard opens: Android reports viewInsets and consumes bottom padding
+    // while viewPadding still reflects the underlying nav bar.
+    tester.view.viewInsets = const FakeViewPadding(bottom: keyboard);
+    tester.view.padding = FakeViewPadding(top: kPhoneInsets.top);
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.getBottomLeft(find.byType(Composer)).dy,
+      closeTo(size.height - keyboard, 1.0),
+    );
+    expect(find.byKey(const Key('mobile-home-chip')), findsNothing);
+
+    // Keyboard closes: composer returns above the nav bar and Home chip returns.
+    tester.view.viewInsets = FakeViewPadding.zero;
+    tester.view.padding = FakeViewPadding(
+      top: kPhoneInsets.top,
+      bottom: kPhoneInsets.bottom,
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.getBottomLeft(find.byType(Composer)).dy,
+      closeTo(size.height - kPhoneInsets.bottom, 1.0),
+    );
+    expect(find.byKey(const Key('mobile-home-chip')), findsOneWidget);
+  });
+
   testWidgets('narrow notes sheet lifts the note field above the keyboard',
       (WidgetTester tester) async {
     const Size size = Size(390, 844);
