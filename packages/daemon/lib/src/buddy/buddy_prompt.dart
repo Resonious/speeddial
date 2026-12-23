@@ -141,25 +141,71 @@ String buildBuddySystemPrompt({
   );
 }
 
+/// Maximum length (in UTF-16 code units) before the latest Buddy message is
+/// truncated (head + tail) in a fresh-session context prefix.
+const int kFreshSessionLatestMessageMaxChars = 3200;
+const int kFreshSessionLatestMessageHeadChars = 1800;
+const int kFreshSessionLatestMessageTailChars = 1200;
+
+/// Number of recent messages (prior to `lastBuddyMessage`) included in the
+/// compact chronological index on a rotated session.
+const int kFreshSessionIndexLimitUser = 8;
+const int kFreshSessionIndexLimitProactive = 4;
+
+/// Maximum length (in UTF-16 code units) before an index snippet is trimmed
+/// to head + tail.
+const int kFreshSessionIndexSnippetMaxChars = 180;
+const int kFreshSessionIndexSnippetHeadChars = 90;
+const int kFreshSessionIndexSnippetTailChars = 70;
+
+final RegExp _whitespacePattern = RegExp(r'\s+');
+
 /// Builds the compact fresh-session context block included only on the first
-/// prompt of a newly rotated underlying session: the latest visible Buddy
-/// message plus any unseen user messages accumulated before the incoming turn.
+/// prompt of a newly rotated underlying session: a compact chronological index
+/// of recent messages before the latest Buddy reply, the (size-capped) latest
+/// visible Buddy message, and any unseen user messages accumulated before the
+/// incoming turn.
 String buildFreshSessionContextPrefix({
   required BuddyMessageRecord? lastBuddyMessage,
+  List<BuddyMessageRecord> recentMessages = const <BuddyMessageRecord>[],
   required List<BuddyMessageRecord> priorUnseenUserMessages,
   required DateTime now,
 }) {
   final StringBuffer out = StringBuffer()
     ..writeln('[Session Context · UTC ${_shortIso(now)}]');
   if (lastBuddyMessage != null) {
+    if (recentMessages.isNotEmpty) {
+      out.writeln(
+        'Recent messages before #${lastBuddyMessage.id} '
+        '(oldest to newest; truncated entries show total length):',
+      );
+      for (final BuddyMessageRecord msg in recentMessages) {
+        out.writeln(
+          '- [#${msg.id}, ${_formatIndexRole(msg)}, ${_shortIso(msg.createdAt)}] '
+          '${_formatIndexSnippet(msg)}',
+        );
+      }
+      out
+        ..writeln(
+          '(For full text of any entry, query `SELECT id, role, source, content, created_at FROM messages WHERE id IN (...)`; '
+          'for earlier history, `WHERE id < ${recentMessages.first.id} ORDER BY id DESC LIMIT 10`.)',
+        )
+        ..writeln();
+    }
+    final String sourceTag =
+        lastBuddyMessage.source == 'user' || lastBuddyMessage.source.isEmpty
+        ? ''
+        : ', ${lastBuddyMessage.source}';
     out
       ..writeln(
-        'Latest message from you (#${lastBuddyMessage.id}, ${_shortIso(lastBuddyMessage.createdAt)}):',
+        'Latest message from you (#${lastBuddyMessage.id}$sourceTag, ${_shortIso(lastBuddyMessage.createdAt)}):',
       )
-      ..writeln(lastBuddyMessage.content.trim())
-      ..writeln(
+      ..writeln(_formatLatestBuddyContent(lastBuddyMessage));
+    if (recentMessages.isEmpty) {
+      out.writeln(
         '(If you need earlier messages, query `SELECT id, role, content, created_at FROM messages WHERE id < ${lastBuddyMessage.id} ORDER BY id DESC LIMIT 10`.)',
       );
+    }
   } else {
     out.writeln('(No prior messages yet.)');
   }
@@ -177,6 +223,79 @@ String buildFreshSessionContextPrefix({
   }
   out.writeln('---');
   return out.toString();
+}
+
+String _formatIndexRole(BuddyMessageRecord msg) {
+  if (msg.role == 'buddy' && msg.source != 'user' && msg.source.isNotEmpty) {
+    return 'buddy/${msg.source}';
+  }
+  return msg.role;
+}
+
+String _formatIndexSnippet(BuddyMessageRecord msg) {
+  final String collapsed = msg.content.trim().replaceAll(
+    _whitespacePattern,
+    ' ',
+  );
+  final String attNote = msg.attachments.isEmpty
+      ? ''
+      : ' [${msg.attachments.length == 1 ? 'Attachment: ${msg.attachments.first.name}' : '${msg.attachments.length} attachments'}]';
+  if (collapsed.isEmpty) {
+    return attNote.isEmpty ? '(empty)' : attNote.trimLeft();
+  }
+  if (collapsed.length <= kFreshSessionIndexSnippetMaxChars) {
+    return '$collapsed$attNote';
+  }
+  final String head = _safePrefix(
+    collapsed,
+    kFreshSessionIndexSnippetHeadChars,
+  ).trimRight();
+  final String tail = _safeSuffix(
+    collapsed,
+    kFreshSessionIndexSnippetTailChars,
+  ).trimLeft();
+  return '$head … $tail [${collapsed.length} chars]$attNote';
+}
+
+String _formatLatestBuddyContent(BuddyMessageRecord message) {
+  final String trimmed = message.content.trim();
+  if (trimmed.length <= kFreshSessionLatestMessageMaxChars) {
+    return trimmed;
+  }
+  final String head = _safePrefix(
+    trimmed,
+    kFreshSessionLatestMessageHeadChars,
+  ).trimRight();
+  final String tail = _safeSuffix(
+    trimmed,
+    kFreshSessionLatestMessageTailChars,
+  ).trimLeft();
+  final int omitted = trimmed.length - head.length - tail.length;
+  return '$head\n'
+      '…[truncated $omitted chars of ${trimmed.length}; query '
+      '`SELECT content FROM messages WHERE id = ${message.id}` for full text]\n'
+      '$tail';
+}
+
+bool _isHighSurrogate(int codeUnit) => codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
+bool _isLowSurrogate(int codeUnit) => codeUnit >= 0xDC00 && codeUnit <= 0xDFFF;
+
+String _safePrefix(String s, int maxCodeUnits) {
+  if (s.length <= maxCodeUnits) return s;
+  int end = maxCodeUnits;
+  if (end > 0 && _isHighSurrogate(s.codeUnitAt(end - 1))) {
+    end -= 1;
+  }
+  return s.substring(0, end);
+}
+
+String _safeSuffix(String s, int maxCodeUnits) {
+  if (s.length <= maxCodeUnits) return s;
+  int start = s.length - maxCodeUnits;
+  if (start < s.length && _isLowSurrogate(s.codeUnitAt(start))) {
+    start += 1;
+  }
+  return s.substring(start);
 }
 
 /// Builds the prompt text for a heartbeat activation.

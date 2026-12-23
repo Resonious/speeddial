@@ -575,6 +575,30 @@ class BuddyStore {
     return _messageFromRow(rows.first);
   }
 
+  /// Returns up to [limit] messages with `id < beforeId`, ordered oldest-first.
+  /// Used to build a compact chronological index on fresh-session rotation.
+  List<BuddyMessageRecord> recentMessagesBefore(
+    int beforeId, {
+    required int limit,
+  }) {
+    if (limit <= 0) return const <BuddyMessageRecord>[];
+    final ResultSet rows = _db.select(
+      '''
+      SELECT * FROM (
+        SELECT * FROM messages
+        WHERE id < ?
+        ORDER BY id DESC
+        LIMIT ?
+      )
+      ORDER BY id ASC
+      ''',
+      <Object?>[beforeId, limit],
+    );
+    return <BuddyMessageRecord>[
+      for (final Row row in rows) _messageFromRow(row),
+    ];
+  }
+
   /// Returns user messages added after [afterBuddyMessageId] (or all user
   /// messages if null), ordered oldest-first. Used on fresh sessions to ensure
   /// Buddy sees every unseen user message since its last reply.

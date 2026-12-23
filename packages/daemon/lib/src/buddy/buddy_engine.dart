@@ -1304,6 +1304,15 @@ class BuddyEngine {
       if (rotated) {
         final BuddyMessageRecord? lastBuddy = runtime.store
             .latestBuddyMessage();
+        final int indexLimit = source == BuddyTurnSource.user
+            ? kFreshSessionIndexLimitUser
+            : kFreshSessionIndexLimitProactive;
+        final List<BuddyMessageRecord> recentMessages = lastBuddy == null
+            ? const <BuddyMessageRecord>[]
+            : runtime.store.recentMessagesBefore(
+                lastBuddy.id,
+                limit: indexLimit,
+              );
         final List<BuddyMessageRecord> priorUnseen = runtime.store
             .unseenUserMessagesSince(
               lastBuddy?.id,
@@ -1311,6 +1320,7 @@ class BuddyEngine {
             );
         final String contextPrefix = buildFreshSessionContextPrefix(
           lastBuddyMessage: lastBuddy,
+          recentMessages: recentMessages,
           priorUnseenUserMessages: priorUnseen,
           now: startedAt,
         );

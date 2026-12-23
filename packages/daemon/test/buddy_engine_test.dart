@@ -339,38 +339,108 @@ void main() {
       expect(prompts[2], equals('Second'));
     });
 
-    test('rotates after 30 min idle and includes only latest Buddy message + unseen user messages', () async {
+    test('rotates after 30 min idle and includes bounded recent index + latest Buddy message + unseen user messages', () async {
       final Buddy buddy = await engine.createBuddy(
         name: 'Memory Buddy',
         providerId: 'omp',
         sessionIdleMinutes: 30,
       );
 
-      turns.addAll(<_ScriptedTurn>[
-        _ScriptedTurn(reply: 'Reply #1'),
-        _ScriptedTurn(reply: 'Reply #2'),
-        _ScriptedTurn(reply: 'Reply #3 after rotation'),
-      ]);
+      // Build 6 exchanges (12 messages) before rotation so the oldest messages
+      // fall outside the 8-row user index window while recent ones remain indexed.
+      for (int i = 1; i <= 6; i++) {
+        turns.add(_ScriptedTurn(reply: 'Reply #$i'));
+      }
+      turns.add(_ScriptedTurn(reply: 'Reply #7 after rotation'));
 
-      await engine.sendMessage(buddy.id, text: 'Msg 1');
-      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
-
-      clock = clock.add(const Duration(minutes: 5));
-      await engine.sendMessage(buddy.id, text: 'Msg 2');
-      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+      for (int i = 1; i <= 6; i++) {
+        if (i > 1) {
+          clock = clock.add(const Duration(minutes: 2));
+        }
+        await engine.sendMessage(buddy.id, text: 'Msg $i');
+        await _waitUntil(() => !engine.isBusy && prompts.length == i);
+      }
       expect(spawnCount, equals(1));
 
       // Advance past 30 min idle threshold -> rotates to fresh session!
       clock = clock.add(const Duration(minutes: 31));
-      await engine.sendMessage(buddy.id, text: 'Msg 3');
-      await _waitUntil(() => !engine.isBusy && prompts.length == 3);
+      await engine.sendMessage(buddy.id, text: 'Msg 7');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 7);
 
       expect(spawnCount, equals(2));
-      // Fresh session sees Reply #2 (latest Buddy message) + Msg 3, NOT Reply #1 or Msg 1.
-      expect(prompts[2], contains('Reply #2'));
-      expect(prompts[2], contains('Msg 3'));
-      expect(prompts[2], isNot(contains('Reply #1')));
-      expect(prompts[2], isNot(contains('Msg 1')));
+      // Fresh session sees Reply #6 (#12, latest Buddy message), Msg 7 (#13,
+      // current), and the 8 messages before #12 (#4..#11: Reply #2..Msg 6),
+      // but NOT messages older than the 8-row window (#1..#3: Msg 1..Msg 2).
+      expect(prompts[6], contains('Latest message from you'));
+      expect(prompts[6], contains('Reply #6'));
+      expect(prompts[6], contains('Msg 7'));
+      expect(prompts[6], contains('Recent messages before'));
+      expect(prompts[6], contains('Reply #5'));
+      expect(prompts[6], contains('Reply #2'));
+      expect(prompts[6], isNot(contains('Msg 2')));
+      expect(prompts[6], isNot(contains('Reply #1')));
+      expect(prompts[6], isNot(contains('Msg 1')));
+    });
+
+    test('fresh session preserves recent user chat index even after proactive heartbeat replies', () async {
+      final Buddy buddy = await engine.createBuddy(
+        name: 'SOC Buddy',
+        providerId: 'omp',
+        sessionIdleMinutes: 30,
+      );
+
+      turns.addAll(<_ScriptedTurn>[
+        _ScriptedTurn(reply: 'PR is up for review: PR #1716 on staging.'),
+        _ScriptedTurn(
+          reply:
+              'Heartbeat report #1: ${'audit details ' * 300}End of heartbeat #1.',
+        ),
+        _ScriptedTurn(
+          reply:
+              'Heartbeat report #2: ${'more audit details ' * 300}End of heartbeat #2.',
+        ),
+        _ScriptedTurn(reply: 'Yes, PR #1716 is already open!'),
+        _ScriptedTurn(reply: 'NO_REPLY'),
+      ]);
+
+      await engine.sendMessage(buddy.id, text: 'Ahh I need a PR to review');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 1);
+
+      // Two heartbeats fire on fresh sessions and speak (displacing latestBuddyMessage).
+      clock = clock.add(const Duration(hours: 2));
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 2);
+
+      clock = clock.add(const Duration(hours: 2));
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 3);
+
+      // Next user message rotates onto a fresh session: even though the latest
+      // Buddy message is Heartbeat #2 (and is truncated), the recent index
+      // shows the user's PR request and Buddy's PR #1716 reply.
+      clock = clock.add(const Duration(hours: 2));
+      await engine.sendMessage(buddy.id, text: 'Did you open the PR?');
+      await _waitUntil(() => !engine.isBusy && prompts.length == 4);
+
+      final String userBootPrompt = prompts[3];
+      expect(userBootPrompt, contains('Ahh I need a PR to review'));
+      expect(userBootPrompt, contains('PR is up for review: PR #1716'));
+      expect(userBootPrompt, contains('buddy/heartbeat'));
+      expect(userBootPrompt, contains('Latest message from you (#4, heartbeat,'));
+      expect(userBootPrompt, contains('…[truncated'));
+      expect(userBootPrompt, contains('End of heartbeat #2.'));
+
+      // Proactive rotation uses the smaller 4-row index limit.
+      clock = clock.add(const Duration(hours: 2));
+      await engine.nudge(buddy.id);
+      await _waitUntil(() => !engine.isBusy && prompts.length == 5);
+
+      final String heartbeatBootPrompt = prompts[4];
+      // Latest buddy message is #6 ("Yes, PR #1716 is already open!"), so the
+      // 4-row proactive index covers #2, #3, #4, #5 — excluding #1 ("Ahh I need a PR").
+      expect(heartbeatBootPrompt, contains('Did you open the PR?'));
+      expect(heartbeatBootPrompt, contains('PR is up for review: PR #1716'));
+      expect(heartbeatBootPrompt, isNot(contains('Ahh I need a PR to review')));
     });
 
     test('rotates when maxContextTokens or maxSessionTurns cap is reached', () async {
