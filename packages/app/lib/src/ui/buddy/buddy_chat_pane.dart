@@ -69,7 +69,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
   bool _uploading = false;
   bool _choosingFile = false;
   bool _markingRead = false;
+  bool _endingRemoteCall = false;
   int _lastMarkReadAttemptedUnread = 0;
+  int _seenVoiceErrorSeq = 0;
   String? _loadedKey;
   AppData? _data;
   ConnectionStatus? _lastConnStatus;
@@ -90,10 +92,13 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     if (!identical(_data, data)) {
       _data?.connections.removeListener(_onConnectionsChanged);
       _data?.buddies.removeListener(_onBuddiesChanged);
+      _data?.buddyVoice.removeListener(_onVoiceChanged);
       _data = data;
       _lastConnStatus = data.connections.statusOf(widget.daemonId);
+      _seenVoiceErrorSeq = data.buddyVoice.errorSequence;
       data.connections.addListener(_onConnectionsChanged);
       data.buddies.addListener(_onBuddiesChanged);
+      data.buddyVoice.addListener(_onVoiceChanged);
     }
     _ensureLoaded();
   }
@@ -144,6 +149,19 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
 
   void _onBuddiesChanged() {
     _maybeMarkRead();
+  }
+
+  void _onVoiceChanged() {
+    final AppData? data = _data;
+    if (data == null || !mounted) return;
+    final int seq = data.buddyVoice.errorSequence;
+    if (seq != _seenVoiceErrorSeq) {
+      _seenVoiceErrorSeq = seq;
+      final String? msg = data.buddyVoice.lastErrorMessage;
+      if (msg != null && msg.isNotEmpty) {
+        showToast(context, msg, tone: ToastTone.error);
+      }
+    }
   }
 
   bool get _isAppForeground {
@@ -240,6 +258,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     WidgetsBinding.instance.removeObserver(this);
     _data?.connections.removeListener(_onConnectionsChanged);
     _data?.buddies.removeListener(_onBuddiesChanged);
+    _data?.buddyVoice.removeListener(_onVoiceChanged);
     _uploadProgress.dispose();
     _composerController.dispose();
     _composerFocus.dispose();
@@ -469,6 +488,25 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     );
   }
 
+  Future<void> _endRemoteCall(Buddy buddy) async {
+    if (_endingRemoteCall) return;
+    setState(() => _endingRemoteCall = true);
+    try {
+      await AppScope.of(context).buddyVoice.endRemoteCall(
+        daemonId: widget.daemonId,
+        buddyId: buddy.id,
+        reason: 'ended by user',
+      );
+      if (!mounted) return;
+      showToast(context, 'Ended voice call with ${buddy.name}', tone: ToastTone.info);
+    } on Object catch (error) {
+      if (!mounted) return;
+      showToast(context, 'Could not end call: $error', tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _endingRemoteCall = false);
+    }
+  }
+
   Future<void> _toggleCall(Buddy buddy) async {
     final AppData data = AppScope.of(context);
     final ActiveBuddyVoiceCall? current = data.buddyVoice.activeCall;
@@ -476,6 +514,10 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
         current.daemonId == widget.daemonId &&
         current.buddyId == buddy.id) {
       await data.buddyVoice.endCall(reason: 'ended by user');
+      return;
+    }
+    if (buddy.status == BuddyStatus.onCall) {
+      await _endRemoteCall(buddy);
       return;
     }
     if (current != null) {
@@ -547,8 +589,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
             activeVoiceCall != null &&
             activeVoiceCall.daemonId == widget.daemonId &&
             activeVoiceCall.buddyId == buddy.id;
-        final bool onCall =
-            onCallWithThisBuddy || buddy.status == BuddyStatus.onCall;
+        final bool remoteCallActive =
+            !onCallWithThisBuddy && buddy.status == BuddyStatus.onCall;
+        final bool onCall = onCallWithThisBuddy || remoteCallActive;
         final bool active =
             !dormant &&
             (buddy.status == BuddyStatus.running ||
@@ -634,22 +677,25 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                         ),
                       ),
                     ),
-                  if (data.buddyVoice.isSupported)
+                  if (data.buddyVoice.isSupported || remoteCallActive)
                     IconButton(
                       key: const Key('buddy-call-button'),
                       tooltip: onCallWithThisBuddy
                           ? 'End voice call'
-                          : 'Call ${buddy.name}',
+                          : (remoteCallActive
+                                ? 'End active voice call'
+                                : 'Call ${buddy.name}'),
                       visualDensity: VisualDensity.compact,
                       icon: Icon(
-                        onCallWithThisBuddy ? Icons.call_end : Icons.call,
+                        onCall ? Icons.call_end : Icons.call,
                         size: 18,
-                        color: onCallWithThisBuddy
+                        color: onCall
                             ? colors.error
                             : (!dormant && !active ? scheme.primary : null),
                       ),
-                      onPressed:
-                          dormant || (!onCallWithThisBuddy && (active || onCall))
+                      onPressed: dormant ||
+                              _endingRemoteCall ||
+                              (!onCall && active)
                           ? null
                           : () => unawaited(_toggleCall(buddy)),
                     ),
@@ -738,6 +784,49 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                     unawaited(data.buddyVoice.toggleSpeakerphone()),
                 onEndCall: () => unawaited(
                   data.buddyVoice.endCall(reason: 'ended by user'),
+                ),
+              )
+            else if (remoteCallActive)
+              Container(
+                key: const Key('buddy-remote-call-banner'),
+                margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.running.withValues(alpha: 0.12),
+                  border: Border.all(
+                    color: colors.running.withValues(alpha: 0.55),
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.phone_in_talk_outlined,
+                      size: 16,
+                      color: colors.running,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '${buddy.name} has an active voice call on another '
+                        'device (or left open after a restart).',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton(
+                      key: const Key('buddy-remote-call-end-button'),
+                      onPressed: dormant || _endingRemoteCall
+                          ? null
+                          : () => unawaited(_endRemoteCall(buddy)),
+                      child: Text(
+                        _endingRemoteCall ? 'Ending…' : 'End call',
+                        style: TextStyle(color: colors.error),
+                      ),
+                    ),
+                  ],
                 ),
               ),
 

@@ -3729,11 +3729,18 @@ class SpeedDialServer {
   }
 
   Future<Object?> _buddiesCallEnd(Map<String, Object?> params) async {
+    final Object? rawCallId = params['callId'];
+    if (rawCallId != null && (rawCallId is! String || rawCallId.isEmpty)) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'callId must be a non-empty string when provided',
+      );
+    }
     final List<BuddyVoiceTranscriptSegment> segments =
         _parseVoiceTranscriptSegments(params['segments'], required: false);
     final BuddyTurn turn = await _buddies.endVoiceCall(
       _requiredString(params, 'buddyId'),
-      callId: _requiredString(params, 'callId'),
+      callId: rawCallId as String?,
       reason: params['reason'] as String?,
       segments: segments,
     );

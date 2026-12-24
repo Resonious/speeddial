@@ -912,6 +912,22 @@ void main() {
       );
       expect(turn.source, equals(BuddyTurnSource.voiceCall));
       expect(turn.status, equals('completed'));
+
+      // Start a second call and close it without supplying callId (remote/orphan recovery).
+      await rpc.call('buddies.call.start', <String, Object?>{
+        'buddyId': buddy.id,
+      });
+      final Map<String, Object?> recoveredRaw =
+          ((await rpc.call('buddies.call.end', <String, Object?>{
+                'buddyId': buddy.id,
+                'reason': 'recovered after client restart',
+              }))!
+              as Map).cast<String, Object?>();
+      final BuddyTurn recoveredTurn = BuddyTurn.fromJson(
+        (recoveredRaw['turn']! as Map).cast<String, Object?>(),
+      );
+      expect(recoveredTurn.source, equals(BuddyTurnSource.voiceCall));
+      expect(recoveredTurn.status, equals('completed'));
     });
   });
 }

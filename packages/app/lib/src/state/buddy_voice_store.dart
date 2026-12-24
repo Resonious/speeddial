@@ -99,6 +99,7 @@ class BuddyVoiceStore extends ChangeNotifier {
 
   final Map<String, bool> _voiceAvailableByDaemon = <String, bool>{};
   final Map<String, StringBuffer> _captionBuffers = <String, StringBuffer>{};
+  final Map<String, String> _interimCaptions = <String, String>{};
   final Map<String, String> _captionSpeakers = <String, String>{};
   final List<BuddyVoiceTranscriptSegment> _unsyncedSegments =
       <BuddyVoiceTranscriptSegment>[];
@@ -108,6 +109,8 @@ class BuddyVoiceStore extends ChangeNotifier {
   Timer? _autoEndTimer;
   ActiveBuddyVoiceCall? _activeCall;
   Object? _lastError;
+  String? _lastErrorMessage;
+  int _errorSequence = 0;
   DateTime? _disconnectedAt;
   bool _reconnecting = false;
   bool _ending = false;
@@ -120,6 +123,13 @@ class BuddyVoiceStore extends ChangeNotifier {
   bool get hasActiveCall => _activeCall != null;
 
   Object? get lastError => _lastError;
+
+  /// Human-readable message for the most recent async voice call error.
+  String? get lastErrorMessage => _lastErrorMessage;
+
+  /// Increments each time an async transport or stream error is reported so UI
+  /// listeners can surface a toast even if the call immediately tears down.
+  int get errorSequence => _errorSequence;
 
   bool isVoiceAvailableFor(String daemonId) =>
       _voiceAvailableByDaemon[daemonId] ?? false;
@@ -167,6 +177,7 @@ class BuddyVoiceStore extends ChangeNotifier {
       if (_disposed) return;
 
       _captionBuffers.clear();
+      _interimCaptions.clear();
       _captionSpeakers.clear();
       _unsyncedSegments.clear();
       _disconnectedAt = null;
@@ -290,9 +301,42 @@ class BuddyVoiceStore extends ChangeNotifier {
       _reconnecting = false;
       _disconnectedAt = null;
       _captionBuffers.clear();
+      _interimCaptions.clear();
       _captionSpeakers.clear();
       if (!_disposed) notifyListeners();
     }
+  }
+
+  /// Ends a voice call owned by another device or orphaned after an app crash
+  /// when this client does not hold a local [activeCall].
+  Future<void> endRemoteCall({
+    required String daemonId,
+    required String buddyId,
+    String? reason,
+  }) async {
+    final ActiveBuddyVoiceCall? current = _activeCall;
+    if (current != null &&
+        current.daemonId == daemonId &&
+        current.buddyId == buddyId) {
+      await endCall(reason: reason);
+      return;
+    }
+    try {
+      await _clientFor(daemonId).endBuddyVoiceCall(
+        buddyId,
+        reason: reason ?? 'ended remotely',
+      );
+    } on Object catch (error) {
+      _recordError(error);
+      rethrow;
+    }
+  }
+
+  void _recordError(Object error) {
+    _lastError = error;
+    _lastErrorMessage = error.toString();
+    _errorSequence += 1;
+    if (!_disposed) notifyListeners();
   }
 
   // -------------------------------------------------------------------------
@@ -376,6 +420,8 @@ class BuddyVoiceStore extends ChangeNotifier {
       case 'error':
         final String msg = event['message'] as String? ?? 'Voice call error';
         _lastError = msg;
+        _lastErrorMessage = msg;
+        _errorSequence += 1;
         _activeCall = call.copyWith(notice: () => msg);
         notifyListeners();
       case 'dataChannelMessage':
@@ -425,19 +471,18 @@ class BuddyVoiceStore extends ChangeNotifier {
         );
         final String transcriptionType =
             payload['transcription_type'] as String? ?? '';
-        if (transcriptionType == 'interim' &&
-            eventType == 'output.transcript') {
-          buf
-            ..clear()
-            ..write(text);
+        if (transcriptionType == 'interim') {
+          _interimCaptions[id] = text;
         } else {
+          _interimCaptions.remove(id);
           buf.write(text);
         }
         _captionSpeakers[id] = speaker;
+        final String combined = _combineCaption(buf, _interimCaptions[id]);
         final ActiveBuddyVoiceCall? current = _activeCall;
-        if (current != null) {
+        if (current != null && combined.isNotEmpty) {
           _activeCall = current.copyWith(
-            liveCaption: () => buf.toString().trim(),
+            liveCaption: () => combined,
             captionSpeaker: () => speaker,
           );
           notifyListeners();
@@ -474,6 +519,8 @@ class BuddyVoiceStore extends ChangeNotifier {
                 : null) ??
             'Gemini Live stream error';
         _lastError = msg;
+        _lastErrorMessage = msg;
+        _errorSequence += 1;
         final ActiveBuddyVoiceCall? current = _activeCall;
         if (current != null) {
           _activeCall = current.copyWith(notice: () => msg);
@@ -484,8 +531,9 @@ class BuddyVoiceStore extends ChangeNotifier {
 
   void _finalizeTranscriptSegment(String transcriptId) {
     final StringBuffer? buf = _captionBuffers.remove(transcriptId);
+    final String? interim = _interimCaptions.remove(transcriptId);
     final String speaker = _captionSpeakers.remove(transcriptId) ?? 'buddy';
-    final String text = buf?.toString().trim() ?? '';
+    final String text = _combineCaption(buf, interim);
     final ActiveBuddyVoiceCall? call = _activeCall;
     if (text.isEmpty || call == null) return;
 
@@ -670,6 +718,16 @@ class BuddyVoiceStore extends ChangeNotifier {
     } finally {
       _reconnecting = false;
     }
+  }
+
+  static String _combineCaption(StringBuffer? finalized, String? interim) {
+    final String head = finalized?.toString() ?? '';
+    final String tail = interim ?? '';
+    if (head.isEmpty) return tail.trim();
+    if (tail.isEmpty) return head.trim();
+    final bool needsSpace =
+        !head.endsWith(' ') && !tail.startsWith(' ');
+    return '${head.trimRight()}${needsSpace ? ' ' : ''}${tail.trimLeft()}'.trim();
   }
 
   static String _normalizeSpeaker(String? raw) =>

@@ -23,7 +23,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
@@ -203,7 +202,9 @@ class BuddyCallService : Service() {
             emitConnectionState("reconnecting")
             playCueInternal("reconnecting")
             closePeerOnly(sendComplete = false)
-            connectPeerInternal(webrtcUrl, authToken)
+            if (!connectPeerInternal(webrtcUrl, authToken)) {
+                emitConnectionState("failed")
+            }
         }
     }
 
@@ -340,45 +341,49 @@ class BuddyCallService : Service() {
 
     private fun refreshAudioRouting() {
         val am = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val devices = am.availableCommunicationDevices
-            val preferred = if (speakerphone) {
-                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-            } else {
-                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-            }
-            if (preferred != null) {
-                am.setCommunicationDevice(preferred)
-                currentRoute = when (preferred.type) {
-                    AudioDeviceInfo.TYPE_BLE_HEADSET,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth"
-                    AudioDeviceInfo.TYPE_USB_HEADSET,
-                    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired"
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
-                    else -> "earpiece"
-                }
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            if (speakerphone) {
-                am.stopBluetoothSco()
-                am.isBluetoothScoOn = false
-                am.isSpeakerphoneOn = true
-                currentRoute = "speaker"
-            } else {
-                am.isSpeakerphoneOn = false
-                if (am.isBluetoothScoAvailableOffCall) {
-                    am.startBluetoothSco()
-                    am.isBluetoothScoOn = true
-                    currentRoute = "bluetooth"
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = am.availableCommunicationDevices
+                val preferred = if (speakerphone) {
+                    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 } else {
-                    currentRoute = "earpiece"
+                    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+                }
+                if (preferred != null) {
+                    am.setCommunicationDevice(preferred)
+                    currentRoute = when (preferred.type) {
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth"
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired"
+                        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+                        else -> "earpiece"
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                if (speakerphone) {
+                    am.stopBluetoothSco()
+                    am.isBluetoothScoOn = false
+                    am.isSpeakerphoneOn = true
+                    currentRoute = "speaker"
+                } else {
+                    am.isSpeakerphoneOn = false
+                    if (am.isBluetoothScoAvailableOffCall) {
+                        am.startBluetoothSco()
+                        am.isBluetoothScoOn = true
+                        currentRoute = "bluetooth"
+                    } else {
+                        currentRoute = "earpiece"
+                    }
                 }
             }
+        } catch (error: Throwable) {
+            Log.w(LOG_TAG, "Failed to update communication audio route", error)
         }
         emitEvent(
             mapOf(
@@ -451,7 +456,9 @@ class BuddyCallService : Service() {
             acquireWakeLock()
             configureAudioSession()
             ensureWebRtcInitialized()
-            connectPeerInternal(webrtcUrl, authToken)
+            if (!connectPeerInternal(webrtcUrl, authToken)) {
+                teardownAndStop(sendComplete = false)
+            }
         } catch (error: Throwable) {
             Log.e(LOG_TAG, "Buddy voice call startup failed", error)
             emitError(error.message ?: error.javaClass.simpleName)
@@ -496,12 +503,12 @@ class BuddyCallService : Service() {
         }
     }
 
-    private fun connectPeerInternal(webrtcUrl: String, authToken: String) {
+    private fun connectPeerInternal(webrtcUrl: String, authToken: String): Boolean {
         val factory = peerConnectionFactory
         val micTrack = localAudioTrack
         if (factory == null || micTrack == null) {
             emitError("WebRTC audio stack not initialized")
-            return
+            return false
         }
 
         val iceServers = listOf(
@@ -518,71 +525,96 @@ class BuddyCallService : Service() {
         val pc = factory.createPeerConnection(
             rtcConfig,
             object : PeerConnection.Observer {
-                override fun onSignalingChange(state: PeerConnection.SignalingState) {}
+                override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
 
-                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                    Log.d(LOG_TAG, "ICE connection state: $state")
-                    when (state) {
-                        PeerConnection.IceConnectionState.CONNECTED,
-                        PeerConnection.IceConnectionState.COMPLETED -> {
-                            connectionStatusText = "On call"
-                            updateNotification()
-                            emitConnectionState("connected")
-                            playCueInternal("connected")
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    try {
+                        Log.d(LOG_TAG, "ICE connection state: $state")
+                        when (state) {
+                            PeerConnection.IceConnectionState.CONNECTED,
+                            PeerConnection.IceConnectionState.COMPLETED -> {
+                                connectionStatusText = "On call"
+                                emitConnectionState("connected")
+                                executor.execute {
+                                    updateNotification()
+                                    playCueInternal("connected")
+                                }
+                            }
+                            PeerConnection.IceConnectionState.DISCONNECTED -> {
+                                connectionStatusText = "Reconnecting…"
+                                emitConnectionState("disconnected")
+                                executor.execute {
+                                    updateNotification()
+                                    playCueInternal("reconnecting")
+                                }
+                            }
+                            PeerConnection.IceConnectionState.FAILED -> {
+                                connectionStatusText = "Connection lost"
+                                emitConnectionState("failed")
+                                executor.execute {
+                                    updateNotification()
+                                    playCueInternal("error")
+                                }
+                            }
+                            else -> {}
                         }
-                        PeerConnection.IceConnectionState.DISCONNECTED -> {
-                            connectionStatusText = "Reconnecting…"
-                            updateNotification()
-                            emitConnectionState("disconnected")
-                            playCueInternal("reconnecting")
-                        }
-                        PeerConnection.IceConnectionState.FAILED -> {
-                            connectionStatusText = "Connection lost"
-                            updateNotification()
-                            emitConnectionState("failed")
-                            playCueInternal("error")
-                        }
-                        else -> {}
+                    } catch (error: Throwable) {
+                        Log.e(LOG_TAG, "Error in onIceConnectionChange", error)
                     }
                 }
 
                 override fun onIceConnectionReceivingChange(receiving: Boolean) {}
 
-                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
-                    if (state == PeerConnection.IceGatheringState.COMPLETE) {
-                        iceCompleteLatch.countDown()
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    try {
+                        if (state == PeerConnection.IceGatheringState.COMPLETE) {
+                            iceCompleteLatch.countDown()
+                        }
+                    } catch (error: Throwable) {
+                        Log.e(LOG_TAG, "Error in onIceGatheringChange", error)
                     }
                 }
 
-                override fun onIceCandidate(candidate: IceCandidate) {
+                override fun onIceCandidate(candidate: IceCandidate?) {
                     hasCandidate.set(true)
                 }
 
-                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
 
-                override fun onAddStream(stream: MediaStream) {}
+                override fun onAddStream(stream: MediaStream?) {}
 
-                override fun onRemoveStream(stream: MediaStream) {}
+                override fun onRemoveStream(stream: MediaStream?) {}
 
-                override fun onDataChannel(channel: DataChannel) {
-                    if (channel.label() == "events") {
-                        attachDataChannel(channel)
+                override fun onDataChannel(channel: DataChannel?) {
+                    try {
+                        if (channel != null && channel.label() == "events") {
+                            attachDataChannel(channel)
+                        }
+                    } catch (error: Throwable) {
+                        Log.e(LOG_TAG, "Error in onDataChannel", error)
                     }
                 }
 
                 override fun onRenegotiationNeeded() {}
 
-                override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {
-                    val track = receiver.track()
-                    if (track is AudioTrack) {
-                        track.setEnabled(true)
+                override fun onAddTrack(
+                    receiver: RtpReceiver?,
+                    streams: Array<out MediaStream>?,
+                ) {
+                    try {
+                        val track = receiver?.track()
+                        if (track is AudioTrack) {
+                            track.setEnabled(true)
+                        }
+                    } catch (error: Throwable) {
+                        Log.e(LOG_TAG, "Error in onAddTrack", error)
                     }
                 }
             },
         )
         if (pc == null) {
             emitError("Could not create WebRTC PeerConnection")
-            return
+            return false
         }
         peerConnection = pc
 
@@ -599,24 +631,25 @@ class BuddyCallService : Service() {
         }
         val offerSdp = awaitSdpOffer(pc, offerConstraints) ?: run {
             emitError("Failed to create WebRTC SDP offer")
-            return
+            return false
         }
         if (!awaitSetLocalDescription(pc, offerSdp)) {
             emitError("Failed to set local WebRTC SDP description")
-            return
+            return false
         }
 
         // Wait briefly for ICE candidates so the single-POST SDP offer carries
         // host + server-reflexive candidates.
-        iceCompleteLatch.await(2500, TimeUnit.MILLISECONDS)
+        iceCompleteLatch.await(1500, TimeUnit.MILLISECONDS)
         val gatheredSdp = pc.localDescription?.description ?: offerSdp.description
 
-        val answerSdpText = exchangeSdpOffer(webrtcUrl, authToken, gatheredSdp) ?: return
+        val answerSdpText = exchangeSdpOffer(webrtcUrl, authToken, gatheredSdp) ?: return false
         val answerDesc = SessionDescription(SessionDescription.Type.ANSWER, answerSdpText)
         if (!awaitSetRemoteDescription(pc, answerDesc)) {
             emitError("Failed to apply remote WebRTC SDP answer")
-            return
+            return false
         }
+        return true
     }
 
     private fun attachDataChannel(channel: DataChannel) {
@@ -626,26 +659,35 @@ class BuddyCallService : Service() {
                 override fun onBufferedAmountChange(previousAmount: Long) {}
 
                 override fun onStateChange() {
-                    val state = channel.state()
-                    Log.d(LOG_TAG, "DataChannel events state: $state")
-                    if (state == DataChannel.State.OPEN) {
-                        emitEvent(mapOf("type" to "dataChannelOpen"))
-                    } else if (state == DataChannel.State.CLOSED) {
-                        emitEvent(mapOf("type" to "dataChannelClosed"))
+                    try {
+                        val state = channel.state()
+                        Log.d(LOG_TAG, "DataChannel events state: $state")
+                        if (state == DataChannel.State.OPEN) {
+                            emitEvent(mapOf("type" to "dataChannelOpen"))
+                        } else if (state == DataChannel.State.CLOSED) {
+                            emitEvent(mapOf("type" to "dataChannelClosed"))
+                        }
+                    } catch (error: Throwable) {
+                        Log.e(LOG_TAG, "Error in DataChannel.onStateChange", error)
                     }
                 }
 
-                override fun onMessage(buffer: DataChannel.Buffer) {
-                    val data = buffer.data
-                    val bytes = ByteArray(data.remaining())
-                    data.get(bytes)
-                    val payload = String(bytes, StandardCharsets.UTF_8)
-                    emitEvent(
-                        mapOf(
-                            "type" to "dataChannelMessage",
-                            "payload" to payload,
-                        ),
-                    )
+                override fun onMessage(buffer: DataChannel.Buffer?) {
+                    try {
+                        if (buffer == null) return
+                        val data = buffer.data
+                        val bytes = ByteArray(data.remaining())
+                        data.get(bytes)
+                        val payload = String(bytes, StandardCharsets.UTF_8)
+                        emitEvent(
+                            mapOf(
+                                "type" to "dataChannelMessage",
+                                "payload" to payload,
+                            ),
+                        )
+                    } catch (error: Throwable) {
+                        Log.e(LOG_TAG, "Error in DataChannel.onMessage", error)
+                    }
                 }
             },
         )
@@ -656,28 +698,54 @@ class BuddyCallService : Service() {
         authToken: String,
         sdpOffer: String,
     ): String? {
-        val separator = if (webrtcUrl.contains("?")) "&" else "?"
-        val encodedToken = URLEncoder.encode(authToken, "UTF-8")
-        val targetUrl = "$webrtcUrl${separator}auth_token=$encodedToken"
+        // Matches googleapis/js-genai InteractionWebRTCTransport:
+        // POST /v1beta/interactions/{id}:webrtc
+        // x-goog-api-key: <auth_token>
+        // Content-Type: application/json
+        // {"offer_sdp": "..."} -> {"answer_sdp": "..."}
+        val payload = JSONObject().put("offer_sdp", sdpOffer).toString()
         val request = Request.Builder()
-            .url(targetUrl)
-            .header("Content-Type", "application/sdp")
-            .post(sdpOffer.toRequestBody("application/sdp".toMediaType()))
+            .url(webrtcUrl)
+            .header("Content-Type", "application/json")
+            .header("x-goog-api-key", authToken)
+            .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
         return try {
             httpClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val snippet = rawBody.trim().take(280)
+                    val snippet = extractErrorSnippet(rawBody)
+                    Log.e(LOG_TAG, "Gemini WebRTC handshake HTTP ${response.code}: $snippet")
                     emitError("Gemini WebRTC handshake failed (HTTP ${response.code}): $snippet")
                     return null
                 }
-                parseAnswerSdp(rawBody)
+                val answer = parseAnswerSdp(rawBody)
+                if (answer.isBlank()) {
+                    emitError("Gemini WebRTC handshake returned an empty SDP answer")
+                    return null
+                }
+                answer
             }
         } catch (error: Exception) {
+            Log.e(LOG_TAG, "Gemini WebRTC handshake exception", error)
             emitError("Gemini WebRTC handshake error: ${error.message}")
             null
         }
+    }
+
+    private fun extractErrorSnippet(rawBody: String): String {
+        val trimmed = rawBody.trim()
+        if (trimmed.startsWith("{")) {
+            try {
+                val json = JSONObject(trimmed)
+                val nested = json.optJSONObject("error")?.optString("message").orEmpty()
+                if (nested.isNotEmpty()) return nested.take(280)
+                val msg = json.optString("message").orEmpty()
+                if (msg.isNotEmpty()) return msg.take(280)
+            } catch (_: Exception) {
+            }
+        }
+        return trimmed.take(280)
     }
 
     private fun parseAnswerSdp(rawBody: String): String {
@@ -703,7 +771,7 @@ class BuddyCallService : Service() {
         val out = AtomicReference<SessionDescription?>(null)
         pc.createOffer(
             object : SdpObserver {
-                override fun onCreateSuccess(desc: SessionDescription) {
+                override fun onCreateSuccess(desc: SessionDescription?) {
                     out.set(desc)
                     latch.countDown()
                 }
@@ -916,7 +984,8 @@ class BuddyCallService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_speeddial)
+            .setColor(0xFFE85D2A.toInt())
             .setContentTitle("Calling $activeBuddyName")
             .setContentText(subtitle)
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -936,8 +1005,12 @@ class BuddyCallService : Service() {
 
     private fun updateNotification() {
         if (tearingDown.get()) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (error: RuntimeException) {
+            Log.w(LOG_TAG, "Failed to update Buddy call notification", error)
+        }
     }
 
     private fun emitConnectionState(state: String) {

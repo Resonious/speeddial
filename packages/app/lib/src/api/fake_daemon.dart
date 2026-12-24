@@ -3717,16 +3717,23 @@ class FakeDaemonClient implements DaemonClient {
   @override
   Future<BuddyTurn> endBuddyVoiceCall(
     String buddyId, {
-    required String callId,
+    String? callId,
     String? reason,
     List<BuddyVoiceTranscriptSegment> segments =
         const <BuddyVoiceTranscriptSegment>[],
   }) async {
     _ensureSeeded();
-    final active = _activeVoiceCalls.remove(buddyId);
-    if (active == null || active.session.callId != callId) {
-      throw DaemonError(kErrNotFound, 'Unknown voice call: $callId');
+    final active = _activeVoiceCalls[buddyId];
+    if (active == null || (callId != null && active.session.callId != callId)) {
+      throw DaemonError(
+        kErrNotFound,
+        callId == null
+            ? 'No active voice call for buddy: $buddyId'
+            : 'Unknown voice call: $callId',
+      );
     }
+    _activeVoiceCalls.remove(buddyId);
+    final String resolvedCallId = active.session.callId;
     active.segments.addAll(segments);
     final DateTime now = DateTime.now().toUtc();
     final Buddy? buddy = _buddies[buddyId];
@@ -3738,7 +3745,7 @@ class FakeDaemonClient implements DaemonClient {
       buddyId,
       AgentActivityEvent(
         activity: AgentActivity(
-          id: 'buddy-voice-$callId',
+          id: 'buddy-voice-$resolvedCallId',
           kind: 'buddy_voice_call',
           title: 'Voice call · ${now.difference(active.session.startedAt).inSeconds}s',
           status: AgentActivityStatus.completed,
@@ -3748,7 +3755,7 @@ class FakeDaemonClient implements DaemonClient {
     );
     _emitBuddyEvent(buddyId, const TurnCompleteEvent(stopReason: 'end_turn'));
     final BuddyTurn turn = BuddyTurn(
-      id: callId,
+      id: resolvedCallId,
       providerSessionId: active.session.interactionId,
       providerId: 'gemini_live',
       model: active.session.model,

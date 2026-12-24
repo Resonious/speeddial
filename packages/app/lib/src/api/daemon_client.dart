@@ -549,7 +549,7 @@ abstract class DaemonClient {
 
   Future<BuddyTurn> endBuddyVoiceCall(
     String buddyId, {
-    required String callId,
+    String? callId,
     String? reason,
     List<BuddyVoiceTranscriptSegment> segments =
         const <BuddyVoiceTranscriptSegment>[],

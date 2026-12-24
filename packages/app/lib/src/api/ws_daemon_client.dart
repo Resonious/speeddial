@@ -2479,7 +2479,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   @override
   Future<BuddyTurn> endBuddyVoiceCall(
     String buddyId, {
-    required String callId,
+    String? callId,
     String? reason,
     List<BuddyVoiceTranscriptSegment> segments =
         const <BuddyVoiceTranscriptSegment>[],
@@ -2488,7 +2488,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       'buddies.call.end',
       <String, Object?>{
         'buddyId': buddyId,
-        'callId': callId,
+        'callId': ?callId,
         'reason': ?reason,
         if (segments.isNotEmpty)
           'segments': <Map<String, Object?>>[

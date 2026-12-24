@@ -1465,16 +1465,21 @@ class BuddyEngine {
   /// Ends an active voice call, persists the coalesced transcript into
   /// `buddy.db`, rotates any warm Buddy harness client so the next text turn
   /// ingests the call, and resumes queued proactive work.
+  ///
+  /// When [callId] is omitted, closes whichever voice call is currently active
+  /// on [buddyId] so a restarted or remote client can recover an orphaned call.
   Future<BuddyTurn> endVoiceCall(
     String buddyId, {
-    required String callId,
+    String? callId,
     String? reason,
     List<BuddyVoiceTranscriptSegment> segments =
         const <BuddyVoiceTranscriptSegment>[],
   }) async {
     final StoredBuddyConfig config = _requireConfig(buddyId);
     final _BuddyRuntime runtime = _requireRuntime(buddyId);
-    final _ActiveVoiceCall call = _requireActiveCall(runtime, callId);
+    final _ActiveVoiceCall call = callId == null
+        ? _requireAnyActiveCall(runtime)
+        : _requireActiveCall(runtime, callId);
     if (call.ending) {
       throw const DaemonError(kErrConflict, 'Voice call is already ending');
     }
@@ -1627,6 +1632,17 @@ class BuddyEngine {
     final _ActiveVoiceCall? active = runtime.activeCall;
     if (active == null || active.callId != callId) {
       throw DaemonError(kErrNotFound, 'Unknown or ended voice call: $callId');
+    }
+    return active;
+  }
+
+  _ActiveVoiceCall _requireAnyActiveCall(_BuddyRuntime runtime) {
+    final _ActiveVoiceCall? active = runtime.activeCall;
+    if (active == null) {
+      throw DaemonError(
+        kErrNotFound,
+        'No active voice call for buddy: ${runtime.id}',
+      );
     }
     return active;
   }

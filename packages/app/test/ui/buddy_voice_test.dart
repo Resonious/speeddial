@@ -389,5 +389,184 @@ void main() {
       final Buddy updated = data.buddies.buddyById('d1', buddy.id)!;
       expect(updated.voiceName, equals('Puck'));
     });
+
+    testWidgets(
+      'orphaned onCall buddy shows recovery banner and allows ending call',
+      (WidgetTester tester) async {
+        final FakeDaemonClient fake = FakeDaemonClient(
+          sendLatency: Duration.zero,
+          toolDuration: Duration.zero,
+        );
+        final _FakeBuddyVoiceTransport transport = _FakeBuddyVoiceTransport();
+        final AppData data = AppData(voiceTransport: transport);
+        data.registerClient('d1', fake);
+        await data.connections.addEndpoint(
+          id: 'd1',
+          name: 'Local',
+          url: 'fake://local',
+          token: '',
+          persist: false,
+        );
+        data.connections.setStatus('d1', ConnectionStatus.connected);
+        await data.buddies.refresh('d1');
+        final Buddy buddy = data.buddies.buddiesFor('d1').first;
+
+        addTearDown(() {
+          data.dispose();
+          fake.dispose();
+        });
+
+        // Simulate a voice call left open on the daemon (e.g. another device
+        // or previous app crash) while this client holds no local activeCall.
+        await fake.startBuddyVoiceCall(buddy.id);
+        await tester.pump();
+        expect(data.buddyVoice.activeCall, isNull);
+        expect(
+          data.buddies.buddyById('d1', buddy.id)!.status,
+          equals(BuddyStatus.onCall),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: MediaQuery(
+              data: const MediaQueryData(disableAnimations: true),
+              child: AppScope(
+                data: data,
+                child: Scaffold(
+                  body: BuddyChatPane(daemonId: 'd1', buddyId: buddy.id),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          find.byKey(const Key('buddy-remote-call-banner')),
+          findsOneWidget,
+        );
+        final IconButton callBtn = tester.widget<IconButton>(
+          find.byKey(const Key('buddy-call-button')),
+        );
+        expect(callBtn.onPressed, isNotNull);
+
+        await tester.tap(find.byKey(const Key('buddy-remote-call-end-button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.byKey(const Key('buddy-remote-call-banner')), findsNothing);
+        expect(
+          data.buddies.buddyById('d1', buddy.id)!.status,
+          equals(BuddyStatus.idle),
+        );
+      },
+    );
+
+    test('replaces interim output.transcript.delta instead of duplicating words', () async {
+      final FakeDaemonClient fake = FakeDaemonClient(
+        sendLatency: Duration.zero,
+        toolDuration: Duration.zero,
+      );
+      final _FakeBuddyVoiceTransport transport = _FakeBuddyVoiceTransport();
+      final BuddyVoiceStore store = BuddyVoiceStore(
+        clientFor: (_) => fake,
+        transport: transport,
+      );
+      addTearDown(() {
+        store.dispose();
+        fake.dispose();
+      });
+
+      final List<Buddy> buddies = await fake.listBuddies();
+      await store.startCall(daemonId: 'd1', buddy: buddies.first);
+
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.start',
+          'transcript_id': 'tr_interim',
+          'source': 'user',
+        }),
+      });
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.delta',
+          'transcript_id': 'tr_interim',
+          'transcription_type': 'interim',
+          'text': 'check the',
+        }),
+      });
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.delta',
+          'transcript_id': 'tr_interim',
+          'transcription_type': 'interim',
+          'text': 'check the build',
+        }),
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(store.activeCall!.liveCaption, equals('check the build'));
+
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.delta',
+          'transcript_id': 'tr_interim',
+          'transcription_type': 'final',
+          'text': 'Check the build status.',
+        }),
+      });
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.stop',
+          'transcript_id': 'tr_interim',
+        }),
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(store.activeCall!.transcript.single.text, equals('Check the build status.'));
+      await store.endCall();
+    });
+
+    test('increments errorSequence on native error events before teardown', () async {
+      final FakeDaemonClient fake = FakeDaemonClient(
+        sendLatency: Duration.zero,
+        toolDuration: Duration.zero,
+      );
+      final _FakeBuddyVoiceTransport transport = _FakeBuddyVoiceTransport();
+      final BuddyVoiceStore store = BuddyVoiceStore(
+        clientFor: (_) => fake,
+        transport: transport,
+      );
+      addTearDown(() {
+        store.dispose();
+        fake.dispose();
+      });
+
+      final List<Buddy> buddies = await fake.listBuddies();
+      await store.startCall(daemonId: 'd1', buddy: buddies.first);
+      expect(store.errorSequence, equals(0));
+
+      transport.emit(<String, Object?>{
+        'type': 'error',
+        'message': 'Gemini WebRTC handshake failed (HTTP 400)',
+      });
+      transport.emit(<String, Object?>{
+        'type': 'connectionState',
+        'state': 'ended',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(store.errorSequence, equals(1));
+      expect(
+        store.lastErrorMessage,
+        equals('Gemini WebRTC handshake failed (HTTP 400)'),
+      );
+      expect(store.activeCall, isNull);
+    });
   });
 }
