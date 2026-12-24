@@ -34,6 +34,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
   late final TextEditingController _customModelController;
   late final TextEditingController _subModelController;
   late final TextEditingController _subThinkingController;
+  late final TextEditingController _voiceNameController;
   late final TextEditingController _heartbeatController;
   late final TextEditingController _idleController;
   late final TextEditingController _maxTokensController;
@@ -56,6 +57,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
   List<String> _advertisedThinkingLevels = const <String>[];
   String? _subSessionProviderId;
   String? _subSessionModel;
+  String? _voiceModel;
   bool _heartbeatEnabled = true;
   bool _quietHoursEnabled = false;
   bool _autoApproveWatchers = false;
@@ -82,6 +84,8 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     _subThinkingController = TextEditingController(
       text: b?.subSessionThinkingLevel ?? '',
     );
+    _voiceModel = b?.voiceModel;
+    _voiceNameController = TextEditingController(text: b?.voiceName ?? '');
     final int hb = b?.heartbeatMinutes ?? kDefaultBuddyHeartbeatMinutes;
     _heartbeatEnabled = hb > 0;
     _heartbeatController = TextEditingController(
@@ -124,6 +128,7 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     _customModelController.dispose();
     _subModelController.dispose();
     _subThinkingController.dispose();
+    _voiceNameController.dispose();
     _heartbeatController.dispose();
     _idleController.dispose();
     _maxTokensController.dispose();
@@ -243,6 +248,10 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
         _subThinkingController.text.trim().isEmpty
         ? null
         : _subThinkingController.text.trim();
+    final String? effectiveVoiceName =
+        _voiceNameController.text.trim().isEmpty
+        ? null
+        : _voiceNameController.text.trim();
     final String? quietStart = _quietHoursEnabled
         ? _quietStartController.text.trim()
         : null;
@@ -266,6 +275,8 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
           subSessionProviderId: _subSessionProviderId,
           subSessionModel: effectiveSubModel,
           subSessionThinkingLevel: effectiveSubThinking,
+          voiceModel: _voiceModel,
+          voiceName: effectiveVoiceName,
           heartbeatMinutes: heartbeatMinutes,
           sessionIdleMinutes: idleMinutes,
           maxContextTokens: maxTokens,
@@ -293,6 +304,10 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
           subSessionModel: effectiveSubModel,
           clearSubSessionThinkingLevel: effectiveSubThinking == null,
           subSessionThinkingLevel: effectiveSubThinking,
+          clearVoiceModel: _voiceModel == null,
+          voiceModel: _voiceModel,
+          clearVoiceName: effectiveVoiceName == null,
+          voiceName: effectiveVoiceName,
           heartbeatMinutes: heartbeatMinutes,
           sessionIdleMinutes: idleMinutes,
           maxContextTokens: maxTokens,
@@ -776,6 +791,61 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
               ),
               value: _autoApproveWatchers,
               onChanged: (bool v) => setState(() => _autoApproveWatchers = v),
+            ),
+            const SizedBox(height: 20),
+            Text('Voice Calls', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              'Hands-free Android voice calls via Gemini Live Interactions. '
+              'Requires GEMINI_API_KEY in Daemon Environment.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String?>(
+              key: const Key('buddy-config-voice-model'),
+              initialValue:
+                  _voiceModel != null &&
+                      kBuddyVoiceModels.contains(_voiceModel)
+                  ? _voiceModel
+                  : null,
+              decoration: const InputDecoration(
+                labelText: 'Voice model',
+                border: OutlineInputBorder(),
+              ),
+              items: const <DropdownMenuItem<String?>>[
+                DropdownMenuItem<String?>(
+                  value: null,
+                  child: Text('Default ($kDefaultBuddyVoiceModel)'),
+                ),
+                DropdownMenuItem<String?>(
+                  value: 'gemini-live-duplex-1',
+                  child: Text('gemini-live-duplex-1 (Full-duplex)'),
+                ),
+                DropdownMenuItem<String?>(
+                  value: 'gemini-live-1',
+                  child: Text('gemini-live-1 (Turn-based, 70+ languages)'),
+                ),
+              ],
+              onChanged: (String? value) => setState(() => _voiceModel = value),
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              key: const Key('buddy-config-voice-name'),
+              controller: _voiceNameController,
+              decoration: const InputDecoration(
+                labelText: 'Voice preset (optional)',
+                hintText: 'Default: $kDefaultBuddyVoiceName',
+                border: OutlineInputBorder(),
+              ),
+              validator: (String? value) {
+                final String trimmed = (value ?? '').trim();
+                if (trimmed.length > kMaxBuddyVoiceNameLength) {
+                  return 'At most $kMaxBuddyVoiceNameLength characters';
+                }
+                return null;
+              },
             ),
             if (isEdit) ...<Widget>[
               SwitchListTile(

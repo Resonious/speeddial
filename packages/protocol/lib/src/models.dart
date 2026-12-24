@@ -1881,6 +1881,7 @@ class DaemonInfo {
     required this.protocolVersion,
     required this.authRequired,
     required this.providers,
+    this.voiceAvailable = false,
   });
 
   /// Daemon semver.
@@ -1894,6 +1895,9 @@ class DaemonInfo {
 
   final List<ProviderInfo> providers;
 
+  /// Whether a Gemini API key is configured on the daemon for Buddy voice calls.
+  final bool voiceAvailable;
+
   factory DaemonInfo.fromJson(Map<String, Object?> json) => DaemonInfo(
     version: json['version']! as String,
     protocolVersion: json['protocolVersion']! as int,
@@ -1901,6 +1905,7 @@ class DaemonInfo {
     providers: (json['providers']! as List<Object?>)
         .map((e) => ProviderInfo.fromJson(e! as Map<String, Object?>))
         .toList(growable: false),
+    voiceAvailable: json['voiceAvailable'] as bool? ?? false,
   );
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -1908,6 +1913,7 @@ class DaemonInfo {
     'protocolVersion': protocolVersion,
     'authRequired': authRequired,
     'providers': providers.map((e) => e.toJson()).toList(growable: false),
+    'voiceAvailable': voiceAvailable,
   };
 }
 

@@ -28,6 +28,7 @@ import '../store/upload_store.dart';
 import 'buddy_prompt.dart';
 import 'buddy_reflection.dart';
 import 'buddy_store.dart';
+import 'buddy_voice.dart';
 import 'watcher_runner.dart';
 
 const int _kErrInvalidParams = -32602;
@@ -84,6 +85,36 @@ class _PendingUserTurn {
   final List<_PreparedBuddyAttachment> preparedAttachments;
 }
 
+class _ActiveVoiceCall {
+  _ActiveVoiceCall({
+    required this.callId,
+    required this.buddyId,
+    required this.interactionId,
+    required this.model,
+    required this.voice,
+    required this.startedAt,
+    required this.lastActivityAt,
+    required this.systemInstruction,
+    required this.tools,
+    this.mcpHandle,
+  });
+
+  final String callId;
+  final String buddyId;
+  String interactionId;
+  final String model;
+  final String voice;
+  final DateTime startedAt;
+  DateTime lastActivityAt;
+  final String systemInstruction;
+  final List<Map<String, Object?>> tools;
+  final BuddyVoiceMcpHandle? mcpHandle;
+  final List<BuddyVoiceTranscriptSegment> segments =
+      <BuddyVoiceTranscriptSegment>[];
+  int toolCallCount = 0;
+  bool ending = false;
+}
+
 class _BuddyRuntime {
   _BuddyRuntime({required this.id, required this.store});
 
@@ -109,6 +140,8 @@ class _BuddyRuntime {
   Timer? idleDisposeTimer;
 
   bool running = false;
+  bool activeCallStarting = false;
+  _ActiveVoiceCall? activeCall;
   bool cancelling = false;
   bool mcpReloadPending = false;
   String? activeTurnId;
@@ -139,8 +172,12 @@ class BuddyEngine {
     Duration reflectionCooldown = kDefaultReflectionCooldown,
     Duration reflectionNoopCooldown = kDefaultReflectionNoopCooldown,
     int reflectionHeavyToolThreshold = kDefaultReflectionHeavyToolThreshold,
+    GeminiLiveInteractionsClient? voiceClient,
+    Map<String, String>? voiceProcessEnvironment,
+    Duration voiceOrphanTimeout = kDefaultVoiceOrphanTimeout,
     this.uploads,
     this.mcpServersForBuddy,
+    this.voiceMcpFactory,
     this.onBuddyCreated,
     this.onBuddyUpdated,
     this.onBuddyRemoved,
@@ -159,7 +196,12 @@ class BuddyEngine {
        _watcherPollInterval = watcherPollInterval, // ignore: prefer_initializing_formals — public API name
        _reflectionCooldown = reflectionCooldown, // ignore: prefer_initializing_formals — public API name
        _reflectionNoopCooldown = reflectionNoopCooldown, // ignore: prefer_initializing_formals — public API name
-       _reflectionHeavyToolThreshold = reflectionHeavyToolThreshold; // ignore: prefer_initializing_formals — public API name
+       _reflectionHeavyToolThreshold = reflectionHeavyToolThreshold, // ignore: prefer_initializing_formals — public API name
+       _voiceClient = voiceClient ?? GeminiLiveInteractionsClient(),
+       // ignore: prefer_initializing_formals
+       _voiceProcessEnvironment = voiceProcessEnvironment,
+       // ignore: prefer_initializing_formals
+       _voiceOrphanTimeout = voiceOrphanTimeout;
 
   final DaemonStore _store;
   final ProviderRegistry _providers;
@@ -170,9 +212,13 @@ class BuddyEngine {
   final Duration _reflectionCooldown;
   final Duration _reflectionNoopCooldown;
   final int _reflectionHeavyToolThreshold;
+  final GeminiLiveInteractionsClient _voiceClient;
+  final Map<String, String>? _voiceProcessEnvironment;
+  final Duration _voiceOrphanTimeout;
 
   UploadStore? uploads;
   BuddyMcpServersProvider? mcpServersForBuddy;
+  BuddyVoiceMcpFactory? voiceMcpFactory;
   Future<void> Function()? prepareMcpAuth;
   void Function(Buddy buddy)? onBuddyCreated;
   void Function(Buddy buddy)? onBuddyUpdated;
@@ -191,10 +237,22 @@ class BuddyEngine {
   final Map<String, _BuddyRuntime> _runtimes = <String, _BuddyRuntime>{};
   final Set<String> _pollingWatchers = <String>{};
   Timer? _watcherTimer;
+  Timer? _voiceSweepTimer;
   bool _disposed = false;
 
-  /// True when any Buddy is actively running a turn.
-  bool get isBusy => _runtimes.values.any((_BuddyRuntime r) => r.running);
+  /// True when any Buddy is actively running a turn or on a voice call.
+  bool get isBusy => _runtimes.values.any(
+    (_BuddyRuntime r) =>
+        r.running || r.activeCallStarting || r.activeCall != null,
+  );
+
+  /// True when a Gemini API key is available for Buddy voice calls.
+  bool get isVoiceAvailable =>
+      resolveGeminiApiKey(
+        daemonEnvironment: _store.daemonEnvironment(),
+        processEnvironment: _voiceProcessEnvironment,
+      ) !=
+      null;
 
   /// Restores persisted Buddies on daemon startup and arms heartbeat & watcher
   /// timers without firing backlogged missed heartbeats.
@@ -243,6 +301,8 @@ class BuddyEngine {
     String? subSessionProviderId,
     String? subSessionModel,
     String? subSessionThinkingLevel,
+    String? voiceModel,
+    String? voiceName,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -286,6 +346,8 @@ class BuddyEngine {
       subSessionProviderId: normalizedSubProvider,
       subSessionModel: _normalizeNullable(subSessionModel),
       subSessionThinkingLevel: _normalizeNullable(subSessionThinkingLevel),
+      voiceModel: _validateVoiceModel(voiceModel),
+      voiceName: _validateVoiceName(voiceName),
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
       maxContextTokens: maxContextTokens,
@@ -326,6 +388,10 @@ class BuddyEngine {
     String? subSessionModel,
     bool clearSubSessionThinkingLevel = false,
     String? subSessionThinkingLevel,
+    bool clearVoiceModel = false,
+    String? voiceModel,
+    bool clearVoiceName = false,
+    String? voiceName,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -417,6 +483,16 @@ class BuddyEngine {
                 : (subProviderChanged
                       ? null
                       : existing.subSessionThinkingLevel)),
+      voiceModel: clearVoiceModel
+          ? null
+          : (voiceModel != null
+                ? _validateVoiceModel(voiceModel)
+                : existing.voiceModel),
+      voiceName: clearVoiceName
+          ? null
+          : (voiceName != null
+                ? _validateVoiceName(voiceName)
+                : existing.voiceName),
       heartbeatMinutes: nextHeartbeat,
       sessionIdleMinutes: nextIdle,
       maxContextTokens: nextMaxTokens,
@@ -433,7 +509,7 @@ class BuddyEngine {
 
     final _BuddyRuntime runtime = _requireRuntime(buddyId);
     _syncSnapshot(runtime, updated);
-    if (!runtime.running) {
+    if (!runtime.running && runtime.activeCall == null) {
       runtime.status = updated.paused ? BuddyStatus.paused : BuddyStatus.idle;
     }
     if (runtime.sessionConfigFingerprint != null &&
@@ -457,6 +533,15 @@ class BuddyEngine {
     if (runtime != null) {
       runtime.heartbeatTimer?.cancel();
       runtime.idleDisposeTimer?.cancel();
+      final _ActiveVoiceCall? call = runtime.activeCall;
+      runtime.activeCall = null;
+      if (call != null) {
+        try {
+          await call.mcpHandle?.close();
+        } on Object {
+          // Best-effort MCP proxy cleanup.
+        }
+      }
       await _disposeLiveClient(runtime);
       final String workspace = runtime.store.workspaceDir;
       runtime.store.dispose();
@@ -539,6 +624,12 @@ class BuddyEngine {
   }) async {
     final StoredBuddyConfig config = _requireConfig(buddyId);
     final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    if (runtime.activeCall != null || runtime.activeCallStarting) {
+      throw const DaemonError(
+        kErrConflict,
+        'Buddy is currently on a voice call',
+      );
+    }
     final String trimmed = text.trim();
     if (trimmed.isEmpty && attachments.isEmpty) {
       throw DaemonError(_kErrInvalidParams, 'Message text cannot be empty');
@@ -999,13 +1090,757 @@ class BuddyEngine {
     _disposed = true;
     _watcherTimer?.cancel();
     _watcherTimer = null;
+    _voiceSweepTimer?.cancel();
+    _voiceSweepTimer = null;
     for (final _BuddyRuntime runtime in _runtimes.values.toList()) {
       runtime.heartbeatTimer?.cancel();
       runtime.idleDisposeTimer?.cancel();
+      final _ActiveVoiceCall? call = runtime.activeCall;
+      runtime.activeCall = null;
+      if (call != null) {
+        try {
+          await call.mcpHandle?.close();
+        } on Object {
+          // Best-effort cleanup.
+        }
+      }
       await _disposeLiveClient(runtime);
       runtime.store.dispose();
     }
     _runtimes.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // Voice calls (Gemini Live Interactions API)
+  // -------------------------------------------------------------------------
+
+  /// Starts a full-duplex Gemini Live voice call for [buddyId].
+  Future<BuddyVoiceCallSession> startVoiceCall(
+    String buddyId, {
+    String? model,
+    String? voice,
+  }) async {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    if (runtime.running ||
+        runtime.activeCallStarting ||
+        runtime.activeCall != null) {
+      throw const DaemonError(
+        kErrConflict,
+        'Buddy is busy or already on a voice call',
+      );
+    }
+    final String? apiKey = resolveGeminiApiKey(
+      daemonEnvironment: _store.daemonEnvironment(),
+      processEnvironment: _voiceProcessEnvironment,
+    );
+    if (apiKey == null) {
+      throw const DaemonError(
+        kErrProviderUnavailable,
+        'Gemini API key not configured (set GEMINI_API_KEY in daemon Environment)',
+      );
+    }
+
+    final String effectiveModel =
+        _validateVoiceModel(model) ??
+        config.voiceModel ??
+        kDefaultBuddyVoiceModel;
+    final String effectiveVoice =
+        _validateVoiceName(voice) ??
+        config.voiceName ??
+        kDefaultBuddyVoiceName;
+
+    runtime.activeCallStarting = true;
+    onIdleChanged?.call();
+    BuddyVoiceMcpHandle? mcpHandle;
+    try {
+      await prepareMcpAuth?.call();
+      final DateTime nowUtc = _now().toUtc();
+      final Buddy decorated = _decorate(config);
+      mcpHandle = voiceMcpFactory?.call(decorated);
+
+      List<Map<String, Object?>> mcpTools = const <Map<String, Object?>>[];
+      List<String> mcpWarnings = const <String>[];
+      if (mcpHandle != null) {
+        try {
+          final Map<String, Object?> listed = await mcpHandle.listTools(
+            waitFull: false,
+          );
+          final Object? rawTools = listed['tools'];
+          if (rawTools is List) {
+            mcpTools = <Map<String, Object?>>[
+              for (final Object? entry in rawTools)
+                if (entry is Map) entry.cast<String, Object?>(),
+            ];
+          }
+          final Object? meta = listed['_meta'];
+          if (meta is Map && meta['speeddial/warnings'] is List) {
+            mcpWarnings = (meta['speeddial/warnings']! as List)
+                .whereType<String>()
+                .toList(growable: false);
+          }
+        } on Object catch (error) {
+          mcpWarnings = <String>['MCP discovery warning: $error'];
+        }
+      }
+
+      final ({
+        List<Map<String, Object?>> declarations,
+        List<String> deferredNames,
+        Set<String> declaredNames,
+      })
+      toolBundle = buildGeminiVoiceToolDeclarations(
+        localTools: kBuddyVoiceLocalTools,
+        mcpTools: mcpTools,
+      );
+
+      final List<BuddyMemo> memos = runtime.store.listActiveMemos(now: nowUtc);
+      final List<BuddyMessageRecord> recentMessages = runtime.store
+          .recentMessages(limit: 25);
+      final List<BuddyWatcher> watchers = listWatchers(buddyId);
+
+      final String systemInstruction = buildBuddyVoiceSystemInstruction(
+        buddy: decorated,
+        memos: memos,
+        deferredMcpTools: toolBundle.deferredNames,
+        mcpWarnings: mcpWarnings,
+        now: nowUtc,
+      );
+      final String silentSeed = buildBuddyVoiceSilentSeed(
+        buddy: decorated,
+        recentMessages: recentMessages,
+        watchers: watchers,
+      );
+
+      final String interactionId = await _voiceClient.createInteraction(
+        apiKey: apiKey,
+        model: effectiveModel,
+        systemInstruction: systemInstruction,
+        silentSeed: silentSeed,
+        tools: toolBundle.declarations,
+        voice: effectiveVoice,
+      );
+      final String authToken = await _voiceClient.mintAuthToken(
+        apiKey: apiKey,
+        interactionId: interactionId,
+      );
+      final String webrtcUrl = _voiceClient.webrtcUrlFor(interactionId);
+
+      final String callId = 'call-${_uuid.v4().replaceAll('-', '').substring(0, 12)}';
+      runtime.store.insertTurn(
+        BuddyTurn(
+          id: callId,
+          providerSessionId: interactionId,
+          providerId: 'gemini_live',
+          model: effectiveModel,
+          source: BuddyTurnSource.voiceCall,
+          spoke: false,
+          status: 'running',
+          startedAt: nowUtc,
+        ),
+      );
+      final ({int seq, DateTime timestamp, SessionEvent event}) originEvt =
+          runtime.store.appendEvent(
+            callId,
+            AgentActivityEvent(
+              activity: AgentActivity(
+                id: 'buddy-voice-$callId',
+                kind: 'buddy_voice_call',
+                title: 'Voice call · live',
+                status: AgentActivityStatus.running,
+                details: <String>['$effectiveModel · $effectiveVoice'],
+              ),
+            ),
+            visible: true,
+            timestamp: nowUtc,
+          );
+      onBuddyEvent?.call(buddyId, originEvt.seq, true, originEvt.event);
+
+      runtime.activeCall = _ActiveVoiceCall(
+        callId: callId,
+        buddyId: buddyId,
+        interactionId: interactionId,
+        model: effectiveModel,
+        voice: effectiveVoice,
+        startedAt: nowUtc,
+        lastActivityAt: nowUtc,
+        systemInstruction: systemInstruction,
+        tools: toolBundle.declarations,
+        mcpHandle: mcpHandle,
+      );
+      runtime.status = BuddyStatus.onCall;
+      runtime.lastError = null;
+      if (config.unreadCount > 0) {
+        _store.clearBuddyUnread(buddyId);
+      }
+      _ensureVoiceSweepTimer();
+      onBuddyUpdated?.call(_decorate(_requireConfig(buddyId)));
+      return BuddyVoiceCallSession(
+        callId: callId,
+        buddyId: buddyId,
+        interactionId: interactionId,
+        authToken: authToken,
+        webrtcUrl: webrtcUrl,
+        model: effectiveModel,
+        voice: effectiveVoice,
+        startedAt: nowUtc,
+      );
+    } on Object {
+      try {
+        await mcpHandle?.close();
+      } on Object {
+        // Best-effort cleanup.
+      }
+      rethrow;
+    } finally {
+      runtime.activeCallStarting = false;
+      onIdleChanged?.call();
+    }
+  }
+
+  /// Executes one Gemini `function_call` on the daemon for an active Buddy call.
+  Future<BuddyVoiceToolResult> executeVoiceToolCall(
+    String buddyId, {
+    required String callId,
+    required String toolCallId,
+    required String name,
+    Map<String, Object?> arguments = const <String, Object?>{},
+  }) async {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final _ActiveVoiceCall call = _requireActiveCall(runtime, callId);
+    call.lastActivityAt = _now().toUtc();
+    call.toolCallCount += 1;
+
+    final String eventToolId = 'voice-$toolCallId';
+    final ({int seq, DateTime timestamp, SessionEvent event}) startEvt =
+        runtime.store.appendEvent(
+          call.callId,
+          ToolCallEvent(
+            toolCall: ToolCall(
+              id: eventToolId,
+              title: name,
+              kind: _voiceToolKind(name),
+              status: ToolCallStatus.running,
+              content: const <ToolCallContent>[],
+              locations: const <String>[],
+              rawInput: arguments.isEmpty ? null : arguments,
+            ),
+          ),
+          visible: true,
+          timestamp: _now(),
+        );
+    onBuddyEvent?.call(buddyId, startEvt.seq, true, startEvt.event);
+
+    String output;
+    bool isError = false;
+    bool endCall = false;
+    try {
+      final ({String output, bool isError, bool endCall}) res =
+          await _dispatchVoiceTool(
+            runtime,
+            call,
+            name: name,
+            arguments: arguments,
+          ).timeout(kVoiceToolTimeout);
+      output = boundVoiceToolOutput(res.output);
+      isError = res.isError;
+      endCall = res.endCall;
+    } on TimeoutException {
+      isError = true;
+      output = jsonEncode(<String, Object?>{
+        'error':
+            'Tool "$name" timed out after ${kVoiceToolTimeout.inSeconds}s',
+      });
+    } on Object catch (error) {
+      isError = true;
+      output = boundVoiceToolOutput(
+        jsonEncode(<String, Object?>{'error': error.toString()}),
+      );
+    }
+
+    final ({int seq, DateTime timestamp, SessionEvent event}) finishEvt =
+        runtime.store.appendEvent(
+          call.callId,
+          ToolCallEvent(
+            toolCall: ToolCall(
+              id: eventToolId,
+              title: name,
+              kind: _voiceToolKind(name),
+              status: isError ? ToolCallStatus.failed : ToolCallStatus.completed,
+              content: <ToolCallContent>[
+                ToolCallText(
+                  text: output.length > 2000
+                      ? '${output.substring(0, 2000)}…'
+                      : output,
+                ),
+              ],
+              locations: const <String>[],
+              rawInput: arguments.isEmpty ? null : arguments,
+            ),
+          ),
+          visible: true,
+          timestamp: _now(),
+        );
+    onBuddyEvent?.call(buddyId, finishEvt.seq, true, finishEvt.event);
+
+    return BuddyVoiceToolResult(
+      callId: toolCallId,
+      name: name,
+      output: output,
+      isError: isError,
+      endCall: endCall,
+    );
+  }
+
+  /// Appends finalized transcript segments during an active call.
+  int appendVoiceTranscript(
+    String buddyId, {
+    required String callId,
+    required List<BuddyVoiceTranscriptSegment> segments,
+  }) {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final _ActiveVoiceCall call = _requireActiveCall(runtime, callId);
+    call.lastActivityAt = _now().toUtc();
+    int accepted = 0;
+    for (final BuddyVoiceTranscriptSegment seg in segments) {
+      if (seg.text.trim().isEmpty) continue;
+      call.segments.add(seg);
+      accepted += 1;
+    }
+    return accepted;
+  }
+
+  /// Mints a fresh ephemeral token for WebRTC reconnection (or creates a
+  /// replacement interaction seeded with the in-call transcript when
+  /// [newInteraction] is true).
+  Future<BuddyVoiceTokenRefresh> refreshVoiceToken(
+    String buddyId, {
+    required String callId,
+    bool newInteraction = false,
+  }) async {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final _ActiveVoiceCall call = _requireActiveCall(runtime, callId);
+    final String? apiKey = resolveGeminiApiKey(
+      daemonEnvironment: _store.daemonEnvironment(),
+      processEnvironment: _voiceProcessEnvironment,
+    );
+    if (apiKey == null) {
+      throw const DaemonError(
+        kErrProviderUnavailable,
+        'Gemini API key not configured',
+      );
+    }
+
+    if (newInteraction) {
+      final Buddy decorated = _decorate(config);
+      final String seed = buildBuddyVoiceSilentSeed(
+        buddy: decorated,
+        recentMessages: runtime.store.recentMessages(limit: 20),
+        watchers: listWatchers(buddyId),
+        inCallTranscript: call.segments,
+      );
+      call.interactionId = await _voiceClient.createInteraction(
+        apiKey: apiKey,
+        model: call.model,
+        systemInstruction: call.systemInstruction,
+        silentSeed: seed,
+        tools: call.tools,
+        voice: call.voice,
+      );
+    }
+
+    final String authToken = await _voiceClient.mintAuthToken(
+      apiKey: apiKey,
+      interactionId: call.interactionId,
+    );
+    call.lastActivityAt = _now().toUtc();
+    return BuddyVoiceTokenRefresh(
+      interactionId: call.interactionId,
+      authToken: authToken,
+      webrtcUrl: _voiceClient.webrtcUrlFor(call.interactionId),
+    );
+  }
+
+  /// Ends an active voice call, persists the coalesced transcript into
+  /// `buddy.db`, rotates any warm Buddy harness client so the next text turn
+  /// ingests the call, and resumes queued proactive work.
+  Future<BuddyTurn> endVoiceCall(
+    String buddyId, {
+    required String callId,
+    String? reason,
+    List<BuddyVoiceTranscriptSegment> segments =
+        const <BuddyVoiceTranscriptSegment>[],
+  }) async {
+    final StoredBuddyConfig config = _requireConfig(buddyId);
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final _ActiveVoiceCall call = _requireActiveCall(runtime, callId);
+    if (call.ending) {
+      throw const DaemonError(kErrConflict, 'Voice call is already ending');
+    }
+    call.ending = true;
+    for (final BuddyVoiceTranscriptSegment seg in segments) {
+      if (seg.text.trim().isEmpty) continue;
+      call.segments.add(seg);
+    }
+
+    runtime.activeCall = null;
+    try {
+      await call.mcpHandle?.close();
+    } on Object {
+      // Best-effort cleanup.
+    }
+
+    final DateTime finishedAt = _now().toUtc();
+    final Duration duration = finishedAt.difference(call.startedAt);
+    final List<({String speaker, String text})> coalesced =
+        coalesceVoiceTranscript(call.segments);
+    final bool spoke = coalesced.isNotEmpty || call.toolCallCount > 0;
+
+    final String messageText = formatVoiceCallMessage(
+      buddyName: config.name,
+      model: call.model,
+      duration: duration,
+      turns: coalesced,
+      reason: reason,
+    );
+    if (spoke) {
+      runtime.store.insertMessage(
+        role: 'buddy',
+        content: messageText,
+        source: BuddyTurnSource.voiceCall.wire,
+        turnId: call.callId,
+        createdAt: finishedAt,
+      );
+    }
+
+    final List<String> details = formatVoiceCallActivityDetails(
+      buddyName: config.name,
+      turns: coalesced,
+      toolCallsRun: call.toolCallCount,
+    );
+    final ({int seq, DateTime timestamp, SessionEvent event}) doneEvt =
+        runtime.store.appendEvent(
+          call.callId,
+          AgentActivityEvent(
+            activity: AgentActivity(
+              id: 'buddy-voice-${call.callId}',
+              kind: 'buddy_voice_call',
+              title: 'Voice call · ${formatVoiceDuration(duration)}',
+              status: AgentActivityStatus.completed,
+              details: details,
+            ),
+          ),
+          visible: true,
+          timestamp: finishedAt,
+        );
+    onBuddyEvent?.call(buddyId, doneEvt.seq, true, doneEvt.event);
+
+    final ({int seq, DateTime timestamp, SessionEvent event}) completeEvt =
+        runtime.store.appendEvent(
+          call.callId,
+          const TurnCompleteEvent(stopReason: 'end_turn'),
+          visible: true,
+          timestamp: finishedAt,
+        );
+    onBuddyEvent?.call(buddyId, completeEvt.seq, true, completeEvt.event);
+
+    final String? estimatedCost = call.model == kDefaultBuddyVoiceModel
+        ? (duration.inSeconds.clamp(0, 86400) * 0.09 / 60.0).toStringAsFixed(4)
+        : null;
+    runtime.store.finishTurn(
+      id: call.callId,
+      providerSessionId: call.interactionId,
+      model: call.model,
+      spoke: spoke,
+      status: 'completed',
+      cost: estimatedCost,
+      finishedAt: finishedAt,
+    );
+
+    // Rotate any warm regular harness client so its next turn starts fresh
+    // with buildFreshSessionContextPrefix() containing the voice transcript.
+    await _disposeLiveClient(runtime);
+
+    runtime.lastTurnAt = finishedAt;
+    if (!_disposed && _runtimes.containsKey(buddyId)) {
+      final StoredBuddyConfig current = _requireConfig(buddyId);
+      runtime.status = current.paused ? BuddyStatus.paused : BuddyStatus.idle;
+      onBuddyUpdated?.call(_decorate(current));
+      onIdleChanged?.call();
+      unawaited(_drainQueue(buddyId));
+    }
+
+    final BuddyTurn finalized = BuddyTurn(
+      id: call.callId,
+      providerSessionId: call.interactionId,
+      providerId: 'gemini_live',
+      model: call.model,
+      source: BuddyTurnSource.voiceCall,
+      spoke: spoke,
+      status: 'completed',
+      cost: estimatedCost,
+      startedAt: call.startedAt,
+      finishedAt: finishedAt,
+    );
+    _maybeCancelVoiceSweepTimer();
+    return finalized;
+  }
+
+  /// Sweeps abandoned voice calls that have exceeded [_voiceOrphanTimeout].
+  /// Exposed so tests can drive orphan cleanup deterministically.
+  Future<void> sweepOrphanVoiceCallsOnce() async {
+    if (_disposed) return;
+    final DateTime nowUtc = _now().toUtc();
+    for (final _BuddyRuntime runtime in _runtimes.values.toList()) {
+      final _ActiveVoiceCall? call = runtime.activeCall;
+      if (call == null || call.ending) continue;
+      if (nowUtc.difference(call.lastActivityAt) >= _voiceOrphanTimeout) {
+        try {
+          await endVoiceCall(
+            runtime.id,
+            callId: call.callId,
+            reason: 'timed out',
+          );
+        } on Object {
+          // Best-effort sweep.
+        }
+      }
+    }
+  }
+
+  void _ensureVoiceSweepTimer() {
+    _voiceSweepTimer ??= Timer.periodic(
+      const Duration(seconds: 60),
+      (_) => unawaited(sweepOrphanVoiceCallsOnce()),
+    );
+  }
+
+  void _maybeCancelVoiceSweepTimer() {
+    if (_runtimes.values.every((_BuddyRuntime r) => r.activeCall == null)) {
+      _voiceSweepTimer?.cancel();
+      _voiceSweepTimer = null;
+    }
+  }
+
+  _ActiveVoiceCall _requireActiveCall(_BuddyRuntime runtime, String callId) {
+    final _ActiveVoiceCall? active = runtime.activeCall;
+    if (active == null || active.callId != callId) {
+      throw DaemonError(kErrNotFound, 'Unknown or ended voice call: $callId');
+    }
+    return active;
+  }
+
+  Future<({String output, bool isError, bool endCall})> _dispatchVoiceTool(
+    _BuddyRuntime runtime,
+    _ActiveVoiceCall call, {
+    required String name,
+    required Map<String, Object?> arguments,
+  }) async {
+    switch (name) {
+      case 'search_buddy_messages':
+        final String query = (arguments['query'] as String? ?? '').trim();
+        if (query.isEmpty) {
+          return (
+            output: jsonEncode(<String, Object?>{'error': 'query is required'}),
+            isError: true,
+            endCall: false,
+          );
+        }
+        final int limit = _intArg(arguments['limit'], fallback: 10, min: 1, max: 30);
+        final List<BuddyMessageRecord> hits = runtime.store.searchMessages(
+          query,
+          limit: limit,
+        );
+        return (
+          output: jsonEncode(<String, Object?>{
+            'messages': <Map<String, Object?>>[
+              for (final BuddyMessageRecord m in hits)
+                <String, Object?>{
+                  'id': m.id,
+                  'role': m.role,
+                  'source': m.source,
+                  'content': m.content,
+                  'createdAt': m.createdAt.toUtc().toIso8601String(),
+                },
+            ],
+          }),
+          isError: false,
+          endCall: false,
+        );
+      case 'get_buddy_messages':
+        final int? beforeId = _optionalIntArg(arguments['before_id']);
+        final int limit = _intArg(arguments['limit'], fallback: 15, min: 1, max: 50);
+        final List<BuddyMessageRecord> rows = runtime.store.recentMessages(
+          limit: limit,
+          beforeId: beforeId,
+        );
+        return (
+          output: jsonEncode(<String, Object?>{
+            'messages': <Map<String, Object?>>[
+              for (final BuddyMessageRecord m in rows)
+                <String, Object?>{
+                  'id': m.id,
+                  'role': m.role,
+                  'source': m.source,
+                  'content': m.content,
+                  'createdAt': m.createdAt.toUtc().toIso8601String(),
+                },
+            ],
+          }),
+          isError: false,
+          endCall: false,
+        );
+      case 'list_buddy_tables':
+        return (
+          output: jsonEncode(<String, Object?>{
+            'tables': runtime.store.listTables(),
+          }),
+          isError: false,
+          endCall: false,
+        );
+      case 'query_buddy_db':
+        final String sql = (arguments['sql'] as String? ?? '').trim();
+        if (sql.isEmpty) {
+          return (
+            output: jsonEncode(<String, Object?>{'error': 'sql is required'}),
+            isError: true,
+            endCall: false,
+          );
+        }
+        final int maxRows = _intArg(
+          arguments['max_rows'],
+          fallback: 30,
+          min: 1,
+          max: 100,
+        );
+        final Map<String, Object?> result = runtime.store.runReadOnlyQuery(
+          sql,
+          maxRows: maxRows,
+        );
+        return (output: jsonEncode(result), isError: false, endCall: false);
+      case 'upsert_memo':
+        final String content = (arguments['content'] as String? ?? '').trim();
+        final String? key = arguments['key'] as String?;
+        final int? id = _optionalIntArg(arguments['id']);
+        final String? rawExpires = arguments['expires_at'] as String?;
+        DateTime? expiresAt;
+        if (rawExpires != null && rawExpires.trim().isNotEmpty) {
+          expiresAt = DateTime.parse(rawExpires.trim()).toUtc();
+        }
+        final BuddyMemo memo = upsertMemo(
+          runtime.id,
+          id: id,
+          key: key,
+          content: content,
+          expiresAt: expiresAt,
+        );
+        return (
+          output: jsonEncode(<String, Object?>{'memo': memo.toJson()}),
+          isError: false,
+          endCall: false,
+        );
+      case 'delete_memo':
+        final int? memoId = _optionalIntArg(arguments['memo_id']);
+        if (memoId == null) {
+          return (
+            output: jsonEncode(<String, Object?>{'error': 'memo_id is required'}),
+            isError: true,
+            endCall: false,
+          );
+        }
+        deleteMemo(runtime.id, memoId);
+        return (
+          output: jsonEncode(<String, Object?>{'deleted': memoId}),
+          isError: false,
+          endCall: false,
+        );
+      case 'list_watchers':
+        final List<BuddyWatcher> watchers = listWatchers(runtime.id);
+        return (
+          output: jsonEncode(<String, Object?>{
+            'watchers': <Map<String, Object?>>[
+              for (final BuddyWatcher w in watchers)
+                <String, Object?>{
+                  'id': w.id,
+                  'name': w.name,
+                  'enabled': w.enabled,
+                  'approved': w.approved,
+                  'lastMatched': w.lastMatched,
+                  'lastCheckedAt': w.lastCheckedAt?.toUtc().toIso8601String(),
+                  'lastTriggeredAt':
+                      w.lastTriggeredAt?.toUtc().toIso8601String(),
+                  'lastOutput': w.lastOutput,
+                },
+            ],
+          }),
+          isError: false,
+          endCall: false,
+        );
+      case 'end_call':
+        final String? reason = arguments['reason'] as String?;
+        return (
+          output: jsonEncode(<String, Object?>{
+            'ok': true,
+            'ending': true,
+            if (reason != null && reason.trim().isNotEmpty)
+              'reason': reason.trim(),
+          }),
+          isError: false,
+          endCall: true,
+        );
+      default:
+        final BuddyVoiceMcpHandle? mcp = call.mcpHandle;
+        if (mcp == null) {
+          return (
+            output: jsonEncode(<String, Object?>{
+              'error': 'Unknown voice tool: $name',
+            }),
+            isError: true,
+            endCall: false,
+          );
+        }
+        final Map<String, Object?> raw = await mcp.callTool(name, arguments);
+        final ({String output, bool isError}) formatted =
+            formatMcpToolResultForVoice(raw);
+        return (
+          output: formatted.output,
+          isError: formatted.isError,
+          endCall: false,
+        );
+    }
+  }
+
+  static String _voiceToolKind(String name) => switch (name) {
+    'search_buddy_messages' ||
+    'search_projects' ||
+    'search_sessions' ||
+    'discover_mcp_tools' => 'search',
+    'get_buddy_messages' ||
+    'list_buddy_tables' ||
+    'query_buddy_db' ||
+    'list_watchers' ||
+    'read_session_transcript' => 'read',
+    'upsert_memo' || 'delete_memo' => 'edit',
+    'start_session' || 'send_session_message' => 'execute',
+    _ => 'other',
+  };
+
+  static int _intArg(
+    Object? raw, {
+    required int fallback,
+    required int min,
+    required int max,
+  }) {
+    if (raw is int) return raw.clamp(min, max);
+    if (raw is num) return raw.toInt().clamp(min, max);
+    return fallback;
+  }
+
+  static int? _optionalIntArg(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    return null;
   }
 
   // -------------------------------------------------------------------------
@@ -1015,7 +1850,12 @@ class BuddyEngine {
   Future<void> _drainQueue(String buddyId) async {
     if (_disposed) return;
     final _BuddyRuntime? runtime = _runtimes[buddyId];
-    if (runtime == null || runtime.running) return;
+    if (runtime == null ||
+        runtime.running ||
+        runtime.activeCallStarting ||
+        runtime.activeCall != null) {
+      return;
+    }
     final StoredBuddyConfig? config = _store.getBuddyConfig(buddyId);
     if (config == null) return;
 
@@ -1181,6 +2021,7 @@ class BuddyEngine {
         BuddyTurnSource.subSession =>
           'Sub-session · ${primaryWatcherName ?? 'finished'}',
         BuddyTurnSource.reflection => 'Efficiency reflection',
+        BuddyTurnSource.voiceCall => 'Voice call',
         BuddyTurnSource.user => 'User',
       };
       final String originKind = switch (source) {
@@ -1188,6 +2029,7 @@ class BuddyEngine {
         BuddyTurnSource.watcher => 'buddy_watcher',
         BuddyTurnSource.subSession => 'buddy_sub_session',
         BuddyTurnSource.reflection => 'buddy_reflection',
+        BuddyTurnSource.voiceCall => 'buddy_voice_call',
         BuddyTurnSource.user => 'buddy_user',
       };
       final ({int seq, DateTime timestamp, SessionEvent event}) originEvt =
@@ -1298,6 +2140,7 @@ class BuddyEngine {
           dbPath: runtime.store.dbPath,
           now: startedAt,
         ),
+        BuddyTurnSource.voiceCall => '',
       };
 
       final String promptText;
@@ -1543,6 +2386,7 @@ class BuddyEngine {
           BuddyTurnSource.subSession =>
             'Sub-session · ${primaryWatcherName ?? 'finished'}',
           BuddyTurnSource.reflection => 'Efficiency reflection',
+          BuddyTurnSource.voiceCall => 'Voice call',
           BuddyTurnSource.user => 'User',
         };
         final String doneKind = switch (source) {
@@ -1550,6 +2394,7 @@ class BuddyEngine {
           BuddyTurnSource.watcher => 'buddy_watcher',
           BuddyTurnSource.subSession => 'buddy_sub_session',
           BuddyTurnSource.reflection => 'buddy_reflection',
+          BuddyTurnSource.voiceCall => 'buddy_voice_call',
           BuddyTurnSource.user => 'buddy_user',
         };
         final ({int seq, DateTime timestamp, SessionEvent event}) doneOrigin =
@@ -2418,6 +3263,8 @@ class BuddyEngine {
       subSessionProviderId: config.subSessionProviderId,
       subSessionModel: config.subSessionModel,
       subSessionThinkingLevel: config.subSessionThinkingLevel,
+      voiceModel: config.voiceModel,
+      voiceName: config.voiceName,
       heartbeatMinutes: config.heartbeatMinutes,
       sessionIdleMinutes: config.sessionIdleMinutes,
       maxContextTokens: config.maxContextTokens,
@@ -2513,6 +3360,8 @@ class BuddyEngine {
     subSessionProviderId: existing.subSessionProviderId,
     subSessionModel: existing.subSessionModel,
     subSessionThinkingLevel: existing.subSessionThinkingLevel,
+    voiceModel: existing.voiceModel,
+    voiceName: existing.voiceName,
     heartbeatMinutes: existing.heartbeatMinutes,
     sessionIdleMinutes: existing.sessionIdleMinutes,
     maxContextTokens: existing.maxContextTokens,
@@ -2587,6 +3436,30 @@ class BuddyEngine {
       );
     }
     return trimmed.toUpperCase();
+  }
+
+  static String? _validateVoiceModel(String? model) {
+    final String? normalized = _normalizeNullable(model);
+    if (normalized == null) return null;
+    if (normalized.length > 128) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Buddy voiceModel must be at most 128 characters',
+      );
+    }
+    return normalized;
+  }
+
+  static String? _validateVoiceName(String? voice) {
+    final String? normalized = _normalizeNullable(voice);
+    if (normalized == null) return null;
+    if (normalized.length > kMaxBuddyVoiceNameLength) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Buddy voiceName must be at most $kMaxBuddyVoiceNameLength characters',
+      );
+    }
+    return normalized;
   }
 
   static void _validateTimingAndLimits({

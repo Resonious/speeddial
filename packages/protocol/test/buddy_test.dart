@@ -192,7 +192,76 @@ void main() {
       expect(decoded.createdByBuddyName, equals('Ops Buddy'));
       expect(BuddyTurnSource.parse('sub_session'), equals(BuddyTurnSource.subSession));
       expect(BuddyTurnSource.parse('reflection'), equals(BuddyTurnSource.reflection));
+      expect(BuddyTurnSource.parse('voice_call'), equals(BuddyTurnSource.voiceCall));
+      expect(BuddyStatus.parse('on_call'), equals(BuddyStatus.onCall));
       expect(kDefaultBuddyHeartbeatMinutes, equals(720));
+    });
+
+    test('Buddy voice config and call wire models round-trip', () {
+      final DateTime now = DateTime.utc(2026, 12, 24, 8, 0);
+      final Buddy buddy = Buddy(
+        id: 'b-voice',
+        name: 'Walk Buddy',
+        providerId: 'claude',
+        voiceModel: 'gemini-live-duplex-1',
+        voiceName: 'Fola',
+        status: BuddyStatus.onCall,
+        dbPath: '/tmp/buddies/b-voice/buddy.db',
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(Buddy.fromJson(buddy.toJson()), equals(buddy));
+
+      final BuddyVoiceCallSession call = BuddyVoiceCallSession(
+        callId: 'call-1',
+        buddyId: 'b-voice',
+        interactionId: 'int_abc123',
+        authToken: 'auth_tokens/xyz',
+        webrtcUrl:
+            'https://generativelanguage.googleapis.com/v1beta/interactions/int_abc123:webrtc',
+        model: 'gemini-live-duplex-1',
+        voice: 'Fola',
+        startedAt: now,
+      );
+      expect(BuddyVoiceCallSession.fromJson(call.toJson()), equals(call));
+
+      final BuddyVoiceTranscriptSegment seg = BuddyVoiceTranscriptSegment(
+        id: 'tr_1',
+        speaker: 'user',
+        text: 'Check my memos',
+        timestamp: now,
+      );
+      expect(BuddyVoiceTranscriptSegment.fromJson(seg.toJson()), equals(seg));
+      expect(
+        BuddyVoiceTranscriptSegment.fromJson(<String, Object?>{
+          ...seg.toJson(),
+          'speaker': 'model',
+        }).speaker,
+        equals('buddy'),
+      );
+
+      const BuddyVoiceToolResult toolRes = BuddyVoiceToolResult(
+        callId: 'fc_1',
+        name: 'end_call',
+        output: '{"ok":true}',
+        isError: false,
+        endCall: true,
+      );
+      expect(
+        BuddyVoiceToolResult.fromJson(toolRes.toJson()),
+        equals(toolRes),
+      );
+
+      const BuddyVoiceTokenRefresh refreshed = BuddyVoiceTokenRefresh(
+        interactionId: 'int_abc123',
+        authToken: 'auth_tokens/next',
+        webrtcUrl:
+            'https://generativelanguage.googleapis.com/v1beta/interactions/int_abc123:webrtc',
+      );
+      expect(
+        BuddyVoiceTokenRefresh.fromJson(refreshed.toJson()),
+        equals(refreshed),
+      );
     });
   });
 }

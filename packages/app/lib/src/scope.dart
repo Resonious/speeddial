@@ -12,6 +12,7 @@ import 'api/ws_daemon_client.dart';
 import 'local_daemon/local_daemon.dart';
 import 'push/push_platform.dart';
 import 'state/buddies_store.dart';
+import 'state/buddy_voice_store.dart';
 import 'state/chat_store.dart';
 import 'state/daemon_config_store.dart';
 import 'state/drafts_store.dart';
@@ -26,6 +27,7 @@ import 'state/replies_store.dart';
 import 'state/sessions_store.dart';
 import 'state/settings_store.dart';
 import 'state/share_store.dart';
+import 'voice/buddy_voice_transport.dart';
 
 /// Connection state of a daemon endpoint. Driven live from each
 /// [WsDaemonClient]'s `connState`: [connecting] is the first attempt,
@@ -471,6 +473,7 @@ class AppData {
     int chatHistoryPageSize = 500,
     int chatRetainedSessionLimit = 0,
     PushPlatformBridge? pushBridge,
+    BuddyVoiceTransport? voiceTransport,
   }) : connections = connections ?? ConnectionsStore(),
        selection = selection ?? SelectionStore(),
        settings = settings ?? SettingsStore(),
@@ -479,6 +482,10 @@ class AppData {
        _fallbackClientFor = clientFor {
     projects = ProjectsStore(clientFor: this.clientFor);
     buddies = BuddiesStore(clientFor: this.clientFor);
+    buddyVoice = BuddyVoiceStore(
+      clientFor: this.clientFor,
+      transport: voiceTransport,
+    );
     sessions = SessionsStore(
       clientFor: this.clientFor,
       selection: this.selection,
@@ -525,6 +532,7 @@ class AppData {
 
   late final ProjectsStore projects;
   late final BuddiesStore buddies;
+  late final BuddyVoiceStore buddyVoice;
   late final SessionsStore sessions;
   late final ChatStore chat;
   late final GitStore git;
@@ -937,6 +945,7 @@ class AppData {
     connections.dispose();
     selection.dispose();
     projects.dispose();
+    buddyVoice.dispose();
     buddies.dispose();
     sessions.dispose();
     chat.dispose();

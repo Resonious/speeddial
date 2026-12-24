@@ -185,7 +185,7 @@ class BuddyStore {
         role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
         content TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'buddy'
-          CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'buddy')),
+          CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'voice_call', 'buddy')),
         watcher_id TEXT,
         turn_id TEXT NOT NULL DEFAULT '',
         attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -268,7 +268,7 @@ class BuddyStore {
         provider_session_id TEXT,
         provider_id TEXT NOT NULL,
         model TEXT,
-        source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection')),
+        source TEXT NOT NULL CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'voice_call')),
         watcher_id TEXT,
         watcher_name TEXT,
         spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
@@ -335,14 +335,17 @@ class BuddyStore {
   }
 
   /// Migrates pre-existing `buddy.db` files whose `turns`/`messages` CHECK
-  /// constraints did not yet include `'sub_session'` or `'reflection'`.
+  /// constraints did not yet include `'sub_session'`, `'reflection'`, or
+  /// `'voice_call'`.
   void _migrateSourceConstraints() {
     final ResultSet turnSchema = _db.select(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turns'",
     );
     if (turnSchema.isNotEmpty) {
       final String sql = turnSchema.first['sql'] as String? ?? '';
-      if (!sql.contains('sub_session') || !sql.contains('reflection')) {
+      if (!sql.contains('sub_session') ||
+          !sql.contains('reflection') ||
+          !sql.contains('voice_call')) {
         _db.execute('BEGIN');
         try {
           _db.execute('''
@@ -352,7 +355,7 @@ class BuddyStore {
               provider_id TEXT NOT NULL,
               model TEXT,
               source TEXT NOT NULL
-                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection')),
+                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'voice_call')),
               watcher_id TEXT,
               watcher_name TEXT,
               spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
@@ -380,7 +383,9 @@ class BuddyStore {
     );
     if (msgSchema.isNotEmpty) {
       final String sql = msgSchema.first['sql'] as String? ?? '';
-      if (!sql.contains('sub_session') || !sql.contains('reflection')) {
+      if (!sql.contains('sub_session') ||
+          !sql.contains('reflection') ||
+          !sql.contains('voice_call')) {
         _db.execute('BEGIN');
         try {
           _db.execute('DROP TRIGGER IF EXISTS messages_ai;');
@@ -392,7 +397,7 @@ class BuddyStore {
               role TEXT NOT NULL CHECK (role IN ('user', 'buddy')),
               content TEXT NOT NULL,
               source TEXT NOT NULL DEFAULT 'buddy'
-                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'buddy')),
+                CHECK (source IN ('user', 'heartbeat', 'watcher', 'sub_session', 'reflection', 'voice_call', 'buddy')),
               watcher_id TEXT,
               turn_id TEXT NOT NULL DEFAULT '',
               attachments_json TEXT NOT NULL DEFAULT '[]',
@@ -597,6 +602,159 @@ class BuddyStore {
     return <BuddyMessageRecord>[
       for (final Row row in rows) _messageFromRow(row),
     ];
+  }
+
+  /// Returns up to [limit] newest messages ordered oldest-first (optionally
+  /// paging older than [beforeId]).
+  List<BuddyMessageRecord> recentMessages({int limit = 25, int? beforeId}) {
+    final int clamped = limit.clamp(1, 100);
+    final ResultSet rows = beforeId == null
+        ? _db.select(
+            '''
+            SELECT * FROM (
+              SELECT * FROM messages
+              ORDER BY id DESC
+              LIMIT ?
+            )
+            ORDER BY id ASC
+            ''',
+            <Object?>[clamped],
+          )
+        : _db.select(
+            '''
+            SELECT * FROM (
+              SELECT * FROM messages
+              WHERE id < ?
+              ORDER BY id DESC
+              LIMIT ?
+            )
+            ORDER BY id ASC
+            ''',
+            <Object?>[beforeId, clamped],
+          );
+    return <BuddyMessageRecord>[
+      for (final Row row in rows) _messageFromRow(row),
+    ];
+  }
+
+  /// Searches chat history via FTS5 (`messages_fts`), falling back to a plain
+  /// case-insensitive substring query when FTS5 syntax rejects punctuation.
+  List<BuddyMessageRecord> searchMessages(String query, {int limit = 15}) {
+    final String trimmed = query.trim();
+    if (trimmed.isEmpty) return const <BuddyMessageRecord>[];
+    final int clamped = limit.clamp(1, 50);
+    try {
+      final ResultSet rows = _db.select(
+        '''
+        SELECT m.*
+        FROM messages m
+        JOIN messages_fts f ON f.rowid = m.id
+        WHERE messages_fts MATCH ?
+        ORDER BY m.id DESC
+        LIMIT ?
+        ''',
+        <Object?>[trimmed, clamped],
+      );
+      return <BuddyMessageRecord>[
+        for (final Row row in rows) _messageFromRow(row),
+      ];
+    } on SqliteException {
+      final String escaped = trimmed
+          .replaceAll(r'\', r'\\')
+          .replaceAll('%', r'\%')
+          .replaceAll('_', r'\_');
+      final ResultSet rows = _db.select(
+        r'''
+        SELECT * FROM messages
+        WHERE content LIKE ? ESCAPE '\'
+        ORDER BY id DESC
+        LIMIT ?
+        ''',
+        <Object?>['%$escaped%', clamped],
+      );
+      return <BuddyMessageRecord>[
+        for (final Row row in rows) _messageFromRow(row),
+      ];
+    }
+  }
+
+  /// Lists tables in `buddy.db` (including agent-created custom tables) with
+  /// their DDL and approximate row counts.
+  List<Map<String, Object?>> listTables() {
+    final ResultSet rows = _db.select('''
+      SELECT name, sql FROM sqlite_master
+      WHERE type = 'table'
+        AND name NOT LIKE 'sqlite_%'
+        AND name NOT LIKE 'messages_fts_%'
+      ORDER BY name ASC
+    ''');
+    final List<Map<String, Object?>> out = <Map<String, Object?>>[];
+    for (final Row row in rows) {
+      final String name = row['name']! as String;
+      final String sql = row['sql'] as String? ?? '';
+      int? count;
+      if (name != 'messages_fts') {
+        try {
+          final String quoted = '"${name.replaceAll('"', '""')}"';
+          final ResultSet c = _db.select('SELECT COUNT(*) AS n FROM $quoted');
+          count = c.first['n'] as int?;
+        } on Object {
+          count = null;
+        }
+      }
+      out.add(<String, Object?>{
+        'name': name,
+        'rowCount': count,
+        'sql': sql,
+      });
+    }
+    return out;
+  }
+
+  /// Executes a read-only SQL query against `buddy.db` on an isolated
+  /// `OpenMode.readOnly` connection with `PRAGMA query_only = ON`.
+  Map<String, Object?> runReadOnlyQuery(
+    String sql, {
+    int maxRows = 50,
+  }) {
+    final String trimmed = sql.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('SQL query cannot be empty');
+    }
+    final int clamped = maxRows.clamp(1, 200);
+    final Database ro = sqlite3.open(dbPath, mode: OpenMode.readOnly);
+    try {
+      ro.execute('PRAGMA busy_timeout = 5000;');
+      ro.execute('PRAGMA query_only = ON;');
+      final ResultSet result = ro.select(trimmed);
+      final List<String> columns = result.columnNames;
+      final List<Map<String, Object?>> items = <Map<String, Object?>>[];
+      bool truncated = false;
+      for (final Row row in result) {
+        if (items.length >= clamped) {
+          truncated = true;
+          break;
+        }
+        final Map<String, Object?> entry = <String, Object?>{};
+        for (int i = 0; i < columns.length; i++) {
+          final Object? value = row.columnAt(i);
+          if (value is Uint8List) {
+            entry[columns[i]] = '<blob ${value.length} bytes>';
+          } else {
+            entry[columns[i]] = value;
+          }
+        }
+        items.add(entry);
+      }
+      return <String, Object?>{
+        'columns': columns,
+        'rows': items,
+        'rowCount': items.length,
+        'truncated': truncated,
+      };
+    } finally {
+      ro.close();
+    }
   }
 
   /// Returns user messages added after [afterBuddyMessageId] (or all user

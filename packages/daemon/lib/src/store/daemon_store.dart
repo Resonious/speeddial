@@ -83,6 +83,8 @@ class StoredBuddyConfig {
     this.subSessionProviderId,
     this.subSessionModel,
     this.subSessionThinkingLevel,
+    this.voiceModel,
+    this.voiceName,
     required this.heartbeatMinutes,
     required this.sessionIdleMinutes,
     required this.maxContextTokens,
@@ -108,6 +110,8 @@ class StoredBuddyConfig {
   final String? subSessionProviderId;
   final String? subSessionModel;
   final String? subSessionThinkingLevel;
+  final String? voiceModel;
+  final String? voiceName;
   final int heartbeatMinutes;
   final int sessionIdleMinutes;
   final int maxContextTokens;
@@ -526,6 +530,8 @@ class DaemonStore {
         sub_session_provider_id TEXT,
         sub_session_model TEXT,
         sub_session_thinking_level TEXT,
+        voice_model TEXT,
+        voice_name TEXT,
         heartbeat_minutes INTEGER NOT NULL DEFAULT 720,
         session_idle_minutes INTEGER NOT NULL DEFAULT 30,
         max_context_tokens INTEGER NOT NULL DEFAULT 100000,
@@ -548,6 +554,8 @@ class DaemonStore {
       'sub_session_provider_id',
       'sub_session_model',
       'sub_session_thinking_level',
+      'voice_model',
+      'voice_name',
     ]) {
       if (!buddyColumns.contains(col)) {
         _db.execute('ALTER TABLE buddies ADD COLUMN $col TEXT');
@@ -2407,11 +2415,11 @@ class DaemonStore {
       INSERT INTO buddies (
         id, name, persona, color, provider_id, model, models, thinking_level,
         thinking_levels, sub_session_provider_id, sub_session_model,
-        sub_session_thinking_level, heartbeat_minutes, session_idle_minutes,
-        max_context_tokens, max_session_turns, quiet_hours_start,
-        quiet_hours_end, auto_approve_watchers, paused, unread_count,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sub_session_thinking_level, voice_model, voice_name, heartbeat_minutes,
+        session_idle_minutes, max_context_tokens, max_session_turns,
+        quiet_hours_start, quiet_hours_end, auto_approve_watchers, paused,
+        unread_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ''',
       <Object?>[
         config.id,
@@ -2426,6 +2434,8 @@ class DaemonStore {
         config.subSessionProviderId,
         config.subSessionModel,
         config.subSessionThinkingLevel,
+        config.voiceModel,
+        config.voiceName,
         config.heartbeatMinutes,
         config.sessionIdleMinutes,
         config.maxContextTokens,
@@ -2448,7 +2458,8 @@ class DaemonStore {
         name = ?, persona = ?, color = ?, provider_id = ?, model = ?, models = ?,
         thinking_level = ?, thinking_levels = ?,
         sub_session_provider_id = ?, sub_session_model = ?,
-        sub_session_thinking_level = ?, heartbeat_minutes = ?,
+        sub_session_thinking_level = ?, voice_model = ?, voice_name = ?,
+        heartbeat_minutes = ?,
         session_idle_minutes = ?, max_context_tokens = ?, max_session_turns = ?,
         quiet_hours_start = ?, quiet_hours_end = ?, auto_approve_watchers = ?,
         paused = ?, unread_count = ?, updated_at = ?
@@ -2466,6 +2477,8 @@ class DaemonStore {
         config.subSessionProviderId,
         config.subSessionModel,
         config.subSessionThinkingLevel,
+        config.voiceModel,
+        config.voiceName,
         config.heartbeatMinutes,
         config.sessionIdleMinutes,
         config.maxContextTokens,
@@ -2571,6 +2584,8 @@ class DaemonStore {
     subSessionProviderId: row['sub_session_provider_id'] as String?,
     subSessionModel: row['sub_session_model'] as String?,
     subSessionThinkingLevel: row['sub_session_thinking_level'] as String?,
+    voiceModel: row['voice_model'] as String?,
+    voiceName: row['voice_name'] as String?,
     heartbeatMinutes:
         row['heartbeat_minutes'] as int? ?? kDefaultBuddyHeartbeatMinutes,
     sessionIdleMinutes:

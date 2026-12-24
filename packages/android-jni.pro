@@ -10,3 +10,7 @@
 -keep class kotlin.coroutines.Continuation { *; }
 -keep class kotlin.coroutines.intrinsics.CoroutineSingletons { *; }
 -keep class kotlin.coroutines.intrinsics.IntrinsicsKt { *; }
+
+# Native WebRTC JNI callbacks used by BuddyCallService.
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**

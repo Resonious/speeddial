@@ -43,6 +43,21 @@ const int kMaxBuddyWatcherTimeoutSeconds = 60;
 /// user's attention.
 const String kBuddyNoReplySentinel = 'NO_REPLY';
 
+/// Default Gemini Live voice model for Buddy calls.
+const String kDefaultBuddyVoiceModel = 'gemini-live-duplex-1';
+
+/// Built-in Gemini Live voice models supported by Buddy calls.
+const List<String> kBuddyVoiceModels = <String>[
+  'gemini-live-duplex-1',
+  'gemini-live-1',
+];
+
+/// Default preset voice name for Buddy calls.
+const String kDefaultBuddyVoiceName = 'Fola';
+
+/// Maximum length of a Buddy's configured voice name.
+const int kMaxBuddyVoiceNameLength = 64;
+
 final RegExp _kQuietTimePattern = RegExp(r'^([01]\d|2[0-3]):[0-5]\d$');
 final RegExp _kBuddyColorPattern = RegExp(r'^#[0-9A-Fa-f]{6}$');
 
@@ -67,6 +82,7 @@ enum BuddyStatus {
   running('running'),
   checking('checking'),
   waking('waking'),
+  onCall('on_call'),
   paused('paused'),
   error('error');
 
@@ -79,6 +95,7 @@ enum BuddyStatus {
     'running' => running,
     'checking' => checking,
     'waking' => waking,
+    'on_call' => onCall,
     'paused' => paused,
     'error' => error,
     _ => throw FormatException('Unknown BuddyStatus: $value'),
@@ -91,7 +108,8 @@ enum BuddyTurnSource {
   heartbeat('heartbeat'),
   watcher('watcher'),
   subSession('sub_session'),
-  reflection('reflection');
+  reflection('reflection'),
+  voiceCall('voice_call');
 
   const BuddyTurnSource(this.wire);
 
@@ -103,6 +121,7 @@ enum BuddyTurnSource {
     'watcher' => watcher,
     'sub_session' => subSession,
     'reflection' => reflection,
+    'voice_call' => voiceCall,
     _ => throw FormatException('Unknown BuddyTurnSource: $value'),
   };
 }
@@ -170,6 +189,8 @@ class Buddy {
     this.subSessionProviderId,
     this.subSessionModel,
     this.subSessionThinkingLevel,
+    this.voiceModel,
+    this.voiceName,
     this.heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     this.sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     this.maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -207,6 +228,14 @@ class Buddy {
   final String? subSessionProviderId;
   final String? subSessionModel;
   final String? subSessionThinkingLevel;
+
+  /// Optional Gemini Live model override for Buddy voice calls. Null uses
+  /// [kDefaultBuddyVoiceModel].
+  final String? voiceModel;
+
+  /// Optional Gemini Live preset voice name for Buddy voice calls. Null uses
+  /// [kDefaultBuddyVoiceName].
+  final String? voiceName;
   final int heartbeatMinutes;
   final int sessionIdleMinutes;
   final int maxContextTokens;
@@ -240,6 +269,8 @@ class Buddy {
     String? Function()? subSessionProviderId,
     String? Function()? subSessionModel,
     String? Function()? subSessionThinkingLevel,
+    String? Function()? voiceModel,
+    String? Function()? voiceName,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -278,6 +309,8 @@ class Buddy {
     subSessionThinkingLevel: subSessionThinkingLevel == null
         ? this.subSessionThinkingLevel
         : subSessionThinkingLevel(),
+    voiceModel: voiceModel == null ? this.voiceModel : voiceModel(),
+    voiceName: voiceName == null ? this.voiceName : voiceName(),
     heartbeatMinutes: heartbeatMinutes ?? this.heartbeatMinutes,
     sessionIdleMinutes: sessionIdleMinutes ?? this.sessionIdleMinutes,
     maxContextTokens: maxContextTokens ?? this.maxContextTokens,
@@ -320,6 +353,8 @@ class Buddy {
     subSessionProviderId: json['subSessionProviderId'] as String?,
     subSessionModel: json['subSessionModel'] as String?,
     subSessionThinkingLevel: json['subSessionThinkingLevel'] as String?,
+    voiceModel: json['voiceModel'] as String?,
+    voiceName: json['voiceName'] as String?,
     heartbeatMinutes:
         json['heartbeatMinutes'] as int? ?? kDefaultBuddyHeartbeatMinutes,
     sessionIdleMinutes:
@@ -363,6 +398,8 @@ class Buddy {
     'subSessionProviderId': subSessionProviderId,
     'subSessionModel': subSessionModel,
     'subSessionThinkingLevel': subSessionThinkingLevel,
+    'voiceModel': voiceModel,
+    'voiceName': voiceName,
     'heartbeatMinutes': heartbeatMinutes,
     'sessionIdleMinutes': sessionIdleMinutes,
     'maxContextTokens': maxContextTokens,
@@ -400,6 +437,8 @@ class Buddy {
       other.subSessionProviderId == subSessionProviderId &&
       other.subSessionModel == subSessionModel &&
       other.subSessionThinkingLevel == subSessionThinkingLevel &&
+      other.voiceModel == voiceModel &&
+      other.voiceName == voiceName &&
       other.heartbeatMinutes == heartbeatMinutes &&
       other.sessionIdleMinutes == sessionIdleMinutes &&
       other.maxContextTokens == maxContextTokens &&
@@ -435,6 +474,8 @@ class Buddy {
     subSessionProviderId,
     subSessionModel,
     subSessionThinkingLevel,
+    voiceModel,
+    voiceName,
     heartbeatMinutes,
     sessionIdleMinutes,
     maxContextTokens,
@@ -797,4 +838,204 @@ class BuddyHistoryPage {
     ],
     'hasMore': hasMore,
   };
+}
+
+/// Active Gemini Live Interactions voice call session returned by
+/// `buddies.call.start`.
+class BuddyVoiceCallSession {
+  const BuddyVoiceCallSession({
+    required this.callId,
+    required this.buddyId,
+    required this.interactionId,
+    required this.authToken,
+    required this.webrtcUrl,
+    required this.model,
+    required this.voice,
+    required this.startedAt,
+  });
+
+  final String callId;
+  final String buddyId;
+  final String interactionId;
+  final String authToken;
+  final String webrtcUrl;
+  final String model;
+  final String voice;
+  final DateTime startedAt;
+
+  factory BuddyVoiceCallSession.fromJson(Map<String, Object?> json) =>
+      BuddyVoiceCallSession(
+        callId: json['callId']! as String,
+        buddyId: json['buddyId']! as String,
+        interactionId: json['interactionId']! as String,
+        authToken: json['authToken']! as String,
+        webrtcUrl: json['webrtcUrl']! as String,
+        model: json['model']! as String,
+        voice: json['voice']! as String,
+        startedAt: DateTime.parse(json['startedAt']! as String).toUtc(),
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'callId': callId,
+    'buddyId': buddyId,
+    'interactionId': interactionId,
+    'authToken': authToken,
+    'webrtcUrl': webrtcUrl,
+    'model': model,
+    'voice': voice,
+    'startedAt': startedAt.toUtc().toIso8601String(),
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is BuddyVoiceCallSession &&
+      other.callId == callId &&
+      other.buddyId == buddyId &&
+      other.interactionId == interactionId &&
+      other.authToken == authToken &&
+      other.webrtcUrl == webrtcUrl &&
+      other.model == model &&
+      other.voice == voice &&
+      other.startedAt == startedAt;
+
+  @override
+  int get hashCode => Object.hash(
+    callId,
+    buddyId,
+    interactionId,
+    authToken,
+    webrtcUrl,
+    model,
+    voice,
+    startedAt,
+  );
+}
+
+/// One finalized spoken transcript segment captured during a Buddy voice call.
+class BuddyVoiceTranscriptSegment {
+  const BuddyVoiceTranscriptSegment({
+    required this.id,
+    required this.speaker,
+    required this.text,
+    required this.timestamp,
+  });
+
+  final String id;
+
+  /// `'user'` or `'buddy'`.
+  final String speaker;
+  final String text;
+  final DateTime timestamp;
+
+  factory BuddyVoiceTranscriptSegment.fromJson(Map<String, Object?> json) {
+    final String rawSpeaker = (json['speaker'] as String? ?? 'buddy').trim();
+    final String speaker = rawSpeaker == 'user' ? 'user' : 'buddy';
+    return BuddyVoiceTranscriptSegment(
+      id: json['id']! as String,
+      speaker: speaker,
+      text: json['text']! as String,
+      timestamp: DateTime.parse(json['timestamp']! as String).toUtc(),
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'speaker': speaker,
+    'text': text,
+    'timestamp': timestamp.toUtc().toIso8601String(),
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is BuddyVoiceTranscriptSegment &&
+      other.id == id &&
+      other.speaker == speaker &&
+      other.text == text &&
+      other.timestamp == timestamp;
+
+  @override
+  int get hashCode => Object.hash(id, speaker, text, timestamp);
+}
+
+/// Result returned by `buddies.call.toolCall` to forward onto the Gemini
+/// WebRTC `"events"` DataChannel as a `function_result`.
+class BuddyVoiceToolResult {
+  const BuddyVoiceToolResult({
+    required this.callId,
+    required this.name,
+    required this.output,
+    this.isError = false,
+    this.endCall = false,
+  });
+
+  final String callId;
+  final String name;
+  final String output;
+  final bool isError;
+  final bool endCall;
+
+  factory BuddyVoiceToolResult.fromJson(Map<String, Object?> json) =>
+      BuddyVoiceToolResult(
+        callId: json['callId']! as String,
+        name: json['name']! as String,
+        output: json['output']! as String,
+        isError: json['isError'] as bool? ?? false,
+        endCall: json['endCall'] as bool? ?? false,
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'callId': callId,
+    'name': name,
+    'output': output,
+    'isError': isError,
+    'endCall': endCall,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is BuddyVoiceToolResult &&
+      other.callId == callId &&
+      other.name == name &&
+      other.output == output &&
+      other.isError == isError &&
+      other.endCall == endCall;
+
+  @override
+  int get hashCode => Object.hash(callId, name, output, isError, endCall);
+}
+
+/// Refreshed ephemeral token returned by `buddies.call.refreshToken`.
+class BuddyVoiceTokenRefresh {
+  const BuddyVoiceTokenRefresh({
+    required this.interactionId,
+    required this.authToken,
+    required this.webrtcUrl,
+  });
+
+  final String interactionId;
+  final String authToken;
+  final String webrtcUrl;
+
+  factory BuddyVoiceTokenRefresh.fromJson(Map<String, Object?> json) =>
+      BuddyVoiceTokenRefresh(
+        interactionId: json['interactionId']! as String,
+        authToken: json['authToken']! as String,
+        webrtcUrl: json['webrtcUrl']! as String,
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'interactionId': interactionId,
+    'authToken': authToken,
+    'webrtcUrl': webrtcUrl,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is BuddyVoiceTokenRefresh &&
+      other.interactionId == interactionId &&
+      other.authToken == authToken &&
+      other.webrtcUrl == webrtcUrl;
+
+  @override
+  int get hashCode => Object.hash(interactionId, authToken, webrtcUrl);
 }

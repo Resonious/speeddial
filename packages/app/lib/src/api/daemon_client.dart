@@ -424,6 +424,8 @@ abstract class DaemonClient {
     String? subSessionProviderId,
     String? subSessionModel,
     String? subSessionThinkingLevel,
+    String? voiceModel,
+    String? voiceName,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -450,6 +452,10 @@ abstract class DaemonClient {
     String? subSessionModel,
     bool clearSubSessionThinkingLevel = false,
     String? subSessionThinkingLevel,
+    bool clearVoiceModel = false,
+    String? voiceModel,
+    bool clearVoiceName = false,
+    String? voiceName,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -514,6 +520,40 @@ abstract class DaemonClient {
     String buddyId,
     String watcherId,
   );
+
+  Future<BuddyVoiceCallSession> startBuddyVoiceCall(
+    String buddyId, {
+    String? model,
+    String? voice,
+  });
+
+  Future<BuddyVoiceToolResult> executeBuddyVoiceToolCall(
+    String buddyId, {
+    required String callId,
+    required String toolCallId,
+    required String name,
+    Map<String, Object?> arguments = const <String, Object?>{},
+  });
+
+  Future<int> appendBuddyVoiceTranscript(
+    String buddyId, {
+    required String callId,
+    required List<BuddyVoiceTranscriptSegment> segments,
+  });
+
+  Future<BuddyVoiceTokenRefresh> refreshBuddyVoiceToken(
+    String buddyId, {
+    required String callId,
+    bool newInteraction = false,
+  });
+
+  Future<BuddyTurn> endBuddyVoiceCall(
+    String buddyId, {
+    required String callId,
+    String? reason,
+    List<BuddyVoiceTranscriptSegment> segments =
+        const <BuddyVoiceTranscriptSegment>[],
+  });
 
   // ---------------------------------------------------------------------
   // Live streams

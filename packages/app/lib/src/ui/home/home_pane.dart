@@ -451,7 +451,10 @@ class _HomePaneState extends State<HomePane> {
       if (buddy.unreadCount > 0) return 0;
       if (buddy.pendingWatcherApprovals > 0) return 1;
       return switch (buddy.status) {
-        BuddyStatus.running || BuddyStatus.checking || BuddyStatus.waking => 2,
+        BuddyStatus.onCall ||
+        BuddyStatus.running ||
+        BuddyStatus.checking ||
+        BuddyStatus.waking => 2,
         BuddyStatus.error => 3,
         BuddyStatus.idle => 4,
         BuddyStatus.paused => 5,

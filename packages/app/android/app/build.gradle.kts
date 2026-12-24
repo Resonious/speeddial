@@ -62,4 +62,7 @@ dependencies {
     // The phone owns Wear proxy WebSockets so they use the phone's active VPN
     // route (for example Tailscale) even when the Flutter activity is asleep.
     implementation("com.squareup.okhttp3:okhttp:5.3.0")
+    // 16 KB page-size aligned WebRTC native SDK for screen-off Buddy voice calls.
+    // Declared on the phone app only so packages/wear never links libwebrtc.
+    implementation("io.github.webrtc-sdk:android:150.7871.10")
 }

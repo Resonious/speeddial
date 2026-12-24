@@ -524,6 +524,7 @@ class FakeDaemonClient implements DaemonClient {
       version: '0.0.0-fake',
       protocolVersion: 1,
       authRequired: false,
+      voiceAvailable: true,
       providers: <ProviderInfo>[
         ProviderInfo(
           id: 'omp',
@@ -2982,6 +2983,8 @@ class FakeDaemonClient implements DaemonClient {
     String? subSessionProviderId,
     String? subSessionModel,
     String? subSessionThinkingLevel,
+    String? voiceModel,
+    String? voiceName,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -3006,6 +3009,8 @@ class FakeDaemonClient implements DaemonClient {
       subSessionProviderId: subSessionProviderId,
       subSessionModel: subSessionModel,
       subSessionThinkingLevel: subSessionThinkingLevel,
+      voiceModel: voiceModel,
+      voiceName: voiceName,
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
       maxContextTokens: maxContextTokens,
@@ -3048,6 +3053,10 @@ class FakeDaemonClient implements DaemonClient {
     String? subSessionModel,
     bool clearSubSessionThinkingLevel = false,
     String? subSessionThinkingLevel,
+    bool clearVoiceModel = false,
+    String? voiceModel,
+    bool clearVoiceName = false,
+    String? voiceName,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -3088,6 +3097,12 @@ class FakeDaemonClient implements DaemonClient {
             : (subSessionThinkingLevel != null
                   ? () => subSessionThinkingLevel
                   : null),
+        voiceModel: clearVoiceModel
+            ? () => null
+            : (voiceModel != null ? () => voiceModel : null),
+        voiceName: clearVoiceName
+            ? () => null
+            : (voiceName != null ? () => voiceName : null),
         heartbeatMinutes: heartbeatMinutes,
         sessionIdleMinutes: sessionIdleMinutes,
         maxContextTokens: maxContextTokens,
@@ -3579,6 +3594,183 @@ class FakeDaemonClient implements DaemonClient {
       watchers: List<BuddyWatcher>.unmodifiable(list),
     ));
     return (watcher: checked, matched: false);
+  }
+
+  final Map<String, ({BuddyVoiceCallSession session, List<BuddyVoiceTranscriptSegment> segments})>
+  _activeVoiceCalls =
+      <String, ({BuddyVoiceCallSession session, List<BuddyVoiceTranscriptSegment> segments})>{};
+
+  @override
+  Future<BuddyVoiceCallSession> startBuddyVoiceCall(
+    String buddyId, {
+    String? model,
+    String? voice,
+  }) async {
+    _ensureSeeded();
+    final Buddy? buddy = _buddies[buddyId];
+    if (buddy == null) {
+      throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
+    }
+    if (_activeVoiceCalls.containsKey(buddyId)) {
+      throw const DaemonError(kErrConflict, 'Buddy is already on a voice call');
+    }
+    final DateTime now = DateTime.now().toUtc();
+    final String callId = 'fake-call-${++_buddyTurnCounter}';
+    final String interactionId = 'int-fake-$_buddyTurnCounter';
+    final BuddyVoiceCallSession session = BuddyVoiceCallSession(
+      callId: callId,
+      buddyId: buddyId,
+      interactionId: interactionId,
+      authToken: 'auth_tokens/fake-$_buddyTurnCounter',
+      webrtcUrl:
+          'https://generativelanguage.googleapis.com/v1beta/interactions/$interactionId:webrtc',
+      model: model ?? buddy.voiceModel ?? kDefaultBuddyVoiceModel,
+      voice: voice ?? buddy.voiceName ?? kDefaultBuddyVoiceName,
+      startedAt: now,
+    );
+    _activeVoiceCalls[buddyId] = (
+      session: session,
+      segments: <BuddyVoiceTranscriptSegment>[],
+    );
+    final Buddy onCall = buddy.copyWith(
+      status: BuddyStatus.onCall,
+      unreadCount: 0,
+      updatedAt: now,
+    );
+    _buddies[buddyId] = onCall;
+    _buddyUpdatesController.add(onCall);
+    _emitBuddyEvent(
+      buddyId,
+      AgentActivityEvent(
+        activity: AgentActivity(
+          id: 'buddy-voice-$callId',
+          kind: 'buddy_voice_call',
+          title: 'Voice call · live',
+          status: AgentActivityStatus.running,
+          details: <String>['${session.model} · ${session.voice}'],
+        ),
+      ),
+    );
+    return session;
+  }
+
+  @override
+  Future<BuddyVoiceToolResult> executeBuddyVoiceToolCall(
+    String buddyId, {
+    required String callId,
+    required String toolCallId,
+    required String name,
+    Map<String, Object?> arguments = const <String, Object?>{},
+  }) async {
+    _ensureSeeded();
+    final active = _activeVoiceCalls[buddyId];
+    if (active == null || active.session.callId != callId) {
+      throw DaemonError(kErrNotFound, 'Unknown voice call: $callId');
+    }
+    final bool isEnd = name == 'end_call';
+    return BuddyVoiceToolResult(
+      callId: toolCallId,
+      name: name,
+      output: '{"ok":true,"tool":"$name"}',
+      isError: false,
+      endCall: isEnd,
+    );
+  }
+
+  @override
+  Future<int> appendBuddyVoiceTranscript(
+    String buddyId, {
+    required String callId,
+    required List<BuddyVoiceTranscriptSegment> segments,
+  }) async {
+    _ensureSeeded();
+    final active = _activeVoiceCalls[buddyId];
+    if (active == null || active.session.callId != callId) {
+      throw DaemonError(kErrNotFound, 'Unknown voice call: $callId');
+    }
+    active.segments.addAll(segments);
+    return segments.length;
+  }
+
+  @override
+  Future<BuddyVoiceTokenRefresh> refreshBuddyVoiceToken(
+    String buddyId, {
+    required String callId,
+    bool newInteraction = false,
+  }) async {
+    _ensureSeeded();
+    final active = _activeVoiceCalls[buddyId];
+    if (active == null || active.session.callId != callId) {
+      throw DaemonError(kErrNotFound, 'Unknown voice call: $callId');
+    }
+    final String nextId = newInteraction
+        ? 'int-fake-${++_buddyTurnCounter}'
+        : active.session.interactionId;
+    return BuddyVoiceTokenRefresh(
+      interactionId: nextId,
+      authToken: 'auth_tokens/refreshed-${++_buddyTurnCounter}',
+      webrtcUrl:
+          'https://generativelanguage.googleapis.com/v1beta/interactions/$nextId:webrtc',
+    );
+  }
+
+  @override
+  Future<BuddyTurn> endBuddyVoiceCall(
+    String buddyId, {
+    required String callId,
+    String? reason,
+    List<BuddyVoiceTranscriptSegment> segments =
+        const <BuddyVoiceTranscriptSegment>[],
+  }) async {
+    _ensureSeeded();
+    final active = _activeVoiceCalls.remove(buddyId);
+    if (active == null || active.session.callId != callId) {
+      throw DaemonError(kErrNotFound, 'Unknown voice call: $callId');
+    }
+    active.segments.addAll(segments);
+    final DateTime now = DateTime.now().toUtc();
+    final Buddy? buddy = _buddies[buddyId];
+    final List<String> lines = <String>[
+      for (final BuddyVoiceTranscriptSegment seg in active.segments)
+        '${seg.speaker == 'user' ? 'You' : (buddy?.name ?? 'Buddy')}: ${seg.text}',
+    ];
+    _emitBuddyEvent(
+      buddyId,
+      AgentActivityEvent(
+        activity: AgentActivity(
+          id: 'buddy-voice-$callId',
+          kind: 'buddy_voice_call',
+          title: 'Voice call · ${now.difference(active.session.startedAt).inSeconds}s',
+          status: AgentActivityStatus.completed,
+          details: lines.isEmpty ? const <String>['No transcript captured.'] : lines,
+        ),
+      ),
+    );
+    _emitBuddyEvent(buddyId, const TurnCompleteEvent(stopReason: 'end_turn'));
+    final BuddyTurn turn = BuddyTurn(
+      id: callId,
+      providerSessionId: active.session.interactionId,
+      providerId: 'gemini_live',
+      model: active.session.model,
+      source: BuddyTurnSource.voiceCall,
+      spoke: active.segments.isNotEmpty,
+      status: 'completed',
+      startedAt: active.session.startedAt,
+      finishedAt: now,
+    );
+    (_buddyTurns[buddyId] ??= <BuddyTurn>[]).insert(0, turn);
+    if (buddy != null) {
+      final Buddy settled = _recountBuddy(
+        buddy.copyWith(
+          status: buddy.paused ? BuddyStatus.paused : BuddyStatus.idle,
+          lastTurnAt: () => now,
+          updatedAt: now,
+        ),
+      );
+      _buddies[buddyId] = settled;
+      if (!_disposed) _buddyUpdatesController.add(settled);
+    }
+    return turn;
   }
 
   // ---------------------------------------------------------------------

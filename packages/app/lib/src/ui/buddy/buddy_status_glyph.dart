@@ -43,6 +43,7 @@ class BuddyStatusGlyph extends StatelessWidget {
     final (FlameIntensity intensity, FlameFace face) = switch (status) {
       _ when dormant => (FlameIntensity.ember, FlameFace.asleep),
       BuddyStatus.running => (FlameIntensity.blaze, FlameFace.talking),
+      BuddyStatus.onCall => (FlameIntensity.blaze, FlameFace.talking),
       BuddyStatus.checking => (FlameIntensity.pilot, FlameFace.peeking),
       BuddyStatus.waking => (FlameIntensity.pilot, FlameFace.drowsy),
       BuddyStatus.idle => (FlameIntensity.ember, FlameFace.content),
@@ -51,6 +52,7 @@ class BuddyStatusGlyph extends StatelessWidget {
     };
     final bool working =
         status == BuddyStatus.running ||
+        status == BuddyStatus.onCall ||
         status == BuddyStatus.checking ||
         status == BuddyStatus.waking;
     return SizedBox.square(

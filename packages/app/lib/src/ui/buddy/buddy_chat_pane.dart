@@ -7,6 +7,7 @@ import 'package:pasteboard/pasteboard.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
+import '../../state/buddy_voice_store.dart';
 import '../../state/chat_store.dart';
 import '../../state/replies_store.dart';
 import '../../theme.dart';
@@ -18,6 +19,7 @@ import '../chat/oven.dart';
 import '../chat/replies.dart';
 import '../chat/timeline.dart';
 import '../toast.dart';
+import 'buddy_call_view.dart';
 import 'buddy_color.dart';
 import 'buddy_config_page.dart';
 import 'buddy_status_glyph.dart';
@@ -127,12 +129,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     final ConnectionStatus? prev = _lastConnStatus;
     _lastConnStatus = next;
     if (next == ConnectionStatus.connected &&
-        prev != ConnectionStatus.connected &&
-        (!data.buddies.hasLoadedHistoryFor(widget.daemonId, widget.buddyId) ||
-            data.buddies.historyStatusFor(widget.daemonId, widget.buddyId) ==
-                HistoryStatus.failed) &&
-        !data.buddies.isLoadingHistoryFor(widget.daemonId, widget.buddyId)) {
-      _retryLoadHistory();
+        prev != ConnectionStatus.connected) {
+      unawaited(data.buddyVoice.refreshAvailability(widget.daemonId));
+      if ((!data.buddies.hasLoadedHistoryFor(widget.daemonId, widget.buddyId) ||
+              data.buddies.historyStatusFor(widget.daemonId, widget.buddyId) ==
+                  HistoryStatus.failed) &&
+          !data.buddies.isLoadingHistoryFor(widget.daemonId, widget.buddyId)) {
+        _retryLoadHistory();
+      }
     } else if (!next.outOfReach) {
       _maybeMarkRead();
     }
@@ -225,6 +229,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
             .loadBuddyDetails(daemonId, buddyId)
             .catchError((Object _) {}),
       );
+      if (data.buddyVoice.isSupported) {
+        unawaited(data.buddyVoice.refreshAvailability(daemonId));
+      }
     });
   }
 
@@ -462,6 +469,43 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     );
   }
 
+  Future<void> _toggleCall(Buddy buddy) async {
+    final AppData data = AppScope.of(context);
+    final ActiveBuddyVoiceCall? current = data.buddyVoice.activeCall;
+    if (current != null &&
+        current.daemonId == widget.daemonId &&
+        current.buddyId == buddy.id) {
+      await data.buddyVoice.endCall(reason: 'ended by user');
+      return;
+    }
+    if (current != null) {
+      showToast(
+        context,
+        'Already on a call with ${current.buddyName}',
+        tone: ToastTone.info,
+      );
+      return;
+    }
+    final bool available =
+        data.buddyVoice.isVoiceAvailableFor(widget.daemonId) ||
+        await data.buddyVoice.refreshAvailability(widget.daemonId);
+    if (!mounted) return;
+    if (!available) {
+      showToast(
+        context,
+        'Set GEMINI_API_KEY in Daemon Environment to call ${buddy.name}',
+        tone: ToastTone.info,
+      );
+      return;
+    }
+    try {
+      await data.buddyVoice.startCall(daemonId: widget.daemonId, buddy: buddy);
+    } on Object catch (error) {
+      if (!mounted) return;
+      showToast(context, 'Could not start call: $error', tone: ToastTone.error);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final AppData data = AppScope.of(context);
@@ -471,6 +515,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     return ListenableBuilder(
       listenable: Listenable.merge(<Listenable>[
         data.buddies,
+        data.buddyVoice,
         data.connections,
         data.shares,
         data.replies,
@@ -496,6 +541,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
           widget.daemonId,
           widget.buddyId,
         );
+        final ActiveBuddyVoiceCall? activeVoiceCall =
+            data.buddyVoice.activeCall;
+        final bool onCallWithThisBuddy =
+            activeVoiceCall != null &&
+            activeVoiceCall.daemonId == widget.daemonId &&
+            activeVoiceCall.buddyId == buddy.id;
+        final bool onCall =
+            onCallWithThisBuddy || buddy.status == BuddyStatus.onCall;
         final bool active =
             !dormant &&
             (buddy.status == BuddyStatus.running ||
@@ -509,6 +562,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
             ? TurnHeat.off
             : switch (buddy.status) {
                 BuddyStatus.running => TurnHeat.cooking,
+                BuddyStatus.onCall => TurnHeat.cooking,
                 BuddyStatus.checking => TurnHeat.keepingWarm,
                 BuddyStatus.waking => TurnHeat.waking,
                 _ => TurnHeat.off,
@@ -579,6 +633,25 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                           color: scheme.primary,
                         ),
                       ),
+                    ),
+                  if (data.buddyVoice.isSupported)
+                    IconButton(
+                      key: const Key('buddy-call-button'),
+                      tooltip: onCallWithThisBuddy
+                          ? 'End voice call'
+                          : 'Call ${buddy.name}',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        onCallWithThisBuddy ? Icons.call_end : Icons.call,
+                        size: 18,
+                        color: onCallWithThisBuddy
+                            ? colors.error
+                            : (!dormant && !active ? scheme.primary : null),
+                      ),
+                      onPressed:
+                          dormant || (!onCallWithThisBuddy && (active || onCall))
+                          ? null
+                          : () => unawaited(_toggleCall(buddy)),
                     ),
                   IconButton(
                     key: const Key('buddy-config-button'),
@@ -655,6 +728,18 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                 ],
               ),
             ),
+
+            if (onCallWithThisBuddy)
+              BuddyCallStage(
+                call: activeVoiceCall,
+                dormant: dormant,
+                onToggleMute: () => unawaited(data.buddyVoice.toggleMute()),
+                onToggleSpeakerphone: () =>
+                    unawaited(data.buddyVoice.toggleSpeakerphone()),
+                onEndCall: () => unawaited(
+                  data.buddyVoice.endCall(reason: 'ended by user'),
+                ),
+              ),
 
             // Pending watcher approval callout (steady ember/amber border)
             if (buddy.pendingWatcherApprovals > 0)
@@ -906,7 +991,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                                 key: const Key('buddy-composer-input'),
                                 controller: _composerController,
                                 focusNode: _composerFocus,
-                                enabled: !dormant,
+                                enabled: !dormant && !onCall,
                                 minLines: 1,
                                 maxLines: 5,
                                 keyboardType: TextInputType.multiline,
@@ -919,12 +1004,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                                 decoration: InputDecoration(
                                   hintText: dormant
                                       ? 'Daemon unreachable…'
-                                      : 'Message ${buddy.name}…',
+                                      : (onCall
+                                            ? 'On a voice call — hang up to type…'
+                                            : 'Message ${buddy.name}…'),
                                   prefixIcon: IconButton(
                                     key: const Key('buddy-attach-button'),
                                     tooltip: 'Attach files',
                                     icon: const Icon(Icons.attach_file),
-                                    onPressed: dormant || _sending
+                                    onPressed: dormant || onCall || _sending
                                         ? null
                                         : _pickFiles,
                                   ),

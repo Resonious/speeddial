@@ -2076,6 +2076,8 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String? subSessionProviderId,
     String? subSessionModel,
     String? subSessionThinkingLevel,
+    String? voiceModel,
+    String? voiceName,
     int heartbeatMinutes = kDefaultBuddyHeartbeatMinutes,
     int sessionIdleMinutes = kDefaultBuddySessionIdleMinutes,
     int maxContextTokens = kDefaultBuddyMaxContextTokens,
@@ -2096,6 +2098,8 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'subSessionProviderId': ?subSessionProviderId,
         'subSessionModel': ?subSessionModel,
         'subSessionThinkingLevel': ?subSessionThinkingLevel,
+        'voiceModel': ?voiceModel,
+        'voiceName': ?voiceName,
         'heartbeatMinutes': heartbeatMinutes,
         'sessionIdleMinutes': sessionIdleMinutes,
         'maxContextTokens': maxContextTokens,
@@ -2126,6 +2130,10 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String? subSessionModel,
     bool clearSubSessionThinkingLevel = false,
     String? subSessionThinkingLevel,
+    bool clearVoiceModel = false,
+    String? voiceModel,
+    bool clearVoiceName = false,
+    String? voiceName,
     int? heartbeatMinutes,
     int? sessionIdleMinutes,
     int? maxContextTokens,
@@ -2159,6 +2167,8 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'subSessionThinkingLevel': null
       else
         'subSessionThinkingLevel': ?subSessionThinkingLevel,
+      if (clearVoiceModel) 'voiceModel': null else 'voiceModel': ?voiceModel,
+      if (clearVoiceName) 'voiceName': null else 'voiceName': ?voiceName,
       'heartbeatMinutes': ?heartbeatMinutes,
       'sessionIdleMinutes': ?sessionIdleMinutes,
       'maxContextTokens': ?maxContextTokens,
@@ -2382,6 +2392,111 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       watcher: BuddyWatcher.fromJson(_resultMap(map['watcher'])),
       matched: map['matched'] as bool? ?? false,
     );
+  }
+
+  @override
+  Future<BuddyVoiceCallSession> startBuddyVoiceCall(
+    String buddyId, {
+    String? model,
+    String? voice,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.call.start',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'model': ?model,
+        'voice': ?voice,
+      },
+    );
+    return BuddyVoiceCallSession.fromJson(
+      _resultMap(_resultField(result, 'call')),
+    );
+  }
+
+  @override
+  Future<BuddyVoiceToolResult> executeBuddyVoiceToolCall(
+    String buddyId, {
+    required String callId,
+    required String toolCallId,
+    required String name,
+    Map<String, Object?> arguments = const <String, Object?>{},
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.call.toolCall',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'callId': callId,
+        'toolCallId': toolCallId,
+        'name': name,
+        'arguments': arguments,
+      },
+    );
+    return BuddyVoiceToolResult.fromJson(
+      _resultMap(_resultField(result, 'result')),
+    );
+  }
+
+  @override
+  Future<int> appendBuddyVoiceTranscript(
+    String buddyId, {
+    required String callId,
+    required List<BuddyVoiceTranscriptSegment> segments,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.call.appendTranscript',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'callId': callId,
+        'segments': <Map<String, Object?>>[
+          for (final BuddyVoiceTranscriptSegment s in segments) s.toJson(),
+        ],
+      },
+    );
+    final Object? accepted = _resultField(result, 'accepted');
+    if (accepted is int) return accepted;
+    throw DaemonError(kErrInternal, 'malformed result: invalid accepted');
+  }
+
+  @override
+  Future<BuddyVoiceTokenRefresh> refreshBuddyVoiceToken(
+    String buddyId, {
+    required String callId,
+    bool newInteraction = false,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.call.refreshToken',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'callId': callId,
+        'newInteraction': newInteraction,
+      },
+    );
+    return BuddyVoiceTokenRefresh.fromJson(
+      _resultMap(_resultField(result, 'token')),
+    );
+  }
+
+  @override
+  Future<BuddyTurn> endBuddyVoiceCall(
+    String buddyId, {
+    required String callId,
+    String? reason,
+    List<BuddyVoiceTranscriptSegment> segments =
+        const <BuddyVoiceTranscriptSegment>[],
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'buddies.call.end',
+      <String, Object?>{
+        'buddyId': buddyId,
+        'callId': callId,
+        'reason': ?reason,
+        if (segments.isNotEmpty)
+          'segments': <Map<String, Object?>>[
+            for (final BuddyVoiceTranscriptSegment s in segments) s.toJson(),
+          ],
+      },
+    );
+    return BuddyTurn.fromJson(_resultMap(_resultField(result, 'turn')));
   }
 
   // ---------------------------------------------------------------------

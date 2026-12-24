@@ -38,6 +38,8 @@ DaemonInfo = {
   protocolVersion: 1,
   authRequired: boolean,
   providers: ProviderInfo[],
+  voiceAvailable?: boolean,   // default false when absent; true when a Gemini API key
+                              // (GEMINI_API_KEY or GOOGLE_API_KEY) is available for Buddy voice calls
 }
 
 DaemonSettings = {
@@ -1177,8 +1179,8 @@ emitted during the turn). Rows inserted directly by the agent into `messages`
 with `role = 'buddy'` are also detected and broadcast as visible Buddy messages.
 
 ```ts
-BuddyStatus = "idle" | "running" | "checking" | "waking" | "paused" | "error"
-BuddyTurnSource = "user" | "heartbeat" | "watcher" | "sub_session" | "reflection"
+BuddyStatus = "idle" | "running" | "checking" | "waking" | "on_call" | "paused" | "error"
+BuddyTurnSource = "user" | "heartbeat" | "watcher" | "sub_session" | "reflection" | "voice_call"
 BuddyWatcherMatchKind =
   | "exit_zero" | "exit_code" | "non_empty"
   | "stdout_equals" | "stdout_contains" | "stdout_regex" | "on_change"
@@ -1196,6 +1198,8 @@ Buddy = {
   subSessionProviderId: string | null,    // optional harness override for Buddy-started sessions (null = same as Buddy)
   subSessionModel: string | null,         // optional model override for Buddy-started sessions
   subSessionThinkingLevel: string | null, // optional thinking-level override for Buddy-started sessions
+  voiceModel?: string | null,             // optional Gemini Live voice model override (null = "gemini-live-duplex-1")
+  voiceName?: string | null,              // optional Gemini Live preset voice name (null = "Fola")
   heartbeatMinutes: int,         // 0 disables heartbeats; nonzero must be >= 60 (default 720)
   sessionIdleMinutes: int,       // default 30, >= 1
   maxContextTokens: int,         // default 100000; 0 disables token cap
@@ -1268,11 +1272,43 @@ BuddyTurn = {
   startedAt: string,
   finishedAt: string | null,
 }
+
+BuddyVoiceCallSession = {
+  callId: string,                // daemon-assigned call id (also the BuddyTurn id)
+  buddyId: string,
+  interactionId: string,         // Gemini Live Interactions id
+  authToken: string,             // interaction-scoped ephemeral token (never the API key)
+  webrtcUrl: string,             // POST target for SDP offer/answer (:webrtc)
+  model: string,                 // resolved model (e.g. "gemini-live-duplex-1" or "gemini-live-1")
+  voice: string,                 // resolved preset voice name (e.g. "Fola")
+  startedAt: string,
+}
+
+BuddyVoiceTranscriptSegment = {
+  id: string,                    // transcript_id from Gemini or client-assigned segment id
+  speaker: "user" | "buddy",
+  text: string,
+  timestamp: string,
+}
+
+BuddyVoiceToolResult = {
+  callId: string,                // Gemini function_call call_id
+  name: string,
+  output: string,                // text/JSON payload bounded for the WebRTC DataChannel
+  isError: boolean,
+  endCall: boolean,              // true when the voice model invoked end_call
+}
+
+BuddyVoiceTokenRefresh = {
+  interactionId: string,
+  authToken: string,
+  webrtcUrl: string,
+}
 ```
 
 - `buddies.list {}` → `{buddies: Buddy[]}`
-- `buddies.create {name: string, providerId: string, persona?: string, color?: string | null, model?: string, thinkingLevel?: string, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
-- `buddies.update {buddyId: string, name?: string, persona?: string, color?: string | null, providerId?: string, model?: string | null, thinkingLevel?: string | null, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
+- `buddies.create {name: string, providerId: string, persona?: string, color?: string | null, model?: string, thinkingLevel?: string, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, voiceModel?: string | null, voiceName?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean}` → `{buddy: Buddy}`
+- `buddies.update {buddyId: string, name?: string, persona?: string, color?: string | null, providerId?: string, model?: string | null, thinkingLevel?: string | null, subSessionProviderId?: string | null, subSessionModel?: string | null, subSessionThinkingLevel?: string | null, voiceModel?: string | null, voiceName?: string | null, heartbeatMinutes?: int, sessionIdleMinutes?: int, maxContextTokens?: int, maxSessionTurns?: int, quietHoursStart?: string | null, quietHoursEnd?: string | null, autoApproveWatchers?: boolean, paused?: boolean}` → `{buddy: Buddy}`
 
 Buddy sessions also receive two Buddy-only built-in MCP tools on the `speeddial` bridge:
 - `start_session {projectId: string, prompt: string, title?: string, baseBranch?: string, providerId?: string, model?: string, thinkingLevel?: string}` — creates a regular SpeedDial session tagged with `createdByBuddyId`/`createdByBuddyName` (defaulting to the Buddy's configured sub-session or own harness/model/thinking level, always `yolo: true`) and sends `prompt`.
@@ -1295,6 +1331,11 @@ When a turn finishes (completes, cancels, or errors) on a Buddy-started session,
 - `buddies.watchers.setEnabled {buddyId: string, watcherId: string, enabled: boolean}` → `{watcher: BuddyWatcher}`
 - `buddies.watchers.delete {buddyId: string, watcherId: string}` → `{}`
 - `buddies.watchers.runNow {buddyId: string, watcherId: string}` → `{watcher: BuddyWatcher, matched: boolean}` — executes an approved watcher immediately
+- `buddies.call.start {buddyId: string, model?: string, voice?: string}` → `{call: BuddyVoiceCallSession}` — creates a Gemini Live Interactions session (`store: false`, silent history seed from `buddy.db`, Buddy persona/memos in `system_instruction`, plus the Buddy's full SpeedDial + enabled MCP toolset and direct `buddy.db` peek/memo tools), mints an interaction-scoped ephemeral token, marks Buddy `on_call` (deferring proactive turns and blocking concurrent turns/calls with `-32003`), and returns the WebRTC connection details. Returns `-32010` when no Gemini API key (`GEMINI_API_KEY` or `GOOGLE_API_KEY`) is configured in the daemon environment.
+- `buddies.call.toolCall {buddyId: string, callId: string, toolCallId: string, name: string, arguments?: object}` → `{result: BuddyVoiceToolResult}` — executes a Gemini `function_call` in-process on the daemon against the call's `BuiltInMcpServer` + `LiveMcpProxy` (all enabled MCP servers and SpeedDial session tools) or Buddy DB / `end_call` tools, bounded for WebRTC DataChannel delivery.
+- `buddies.call.appendTranscript {buddyId: string, callId: string, segments: BuddyVoiceTranscriptSegment[]}` → `{accepted: int}` — streams finalized user/buddy transcript segments to the daemon during the call so disconnects never lose the conversation.
+- `buddies.call.refreshToken {buddyId: string, callId: string, newInteraction?: boolean}` → `{token: BuddyVoiceTokenRefresh}` — mints a fresh ephemeral token for the active interaction (for `interaction.requires_reconnection` or Wi-Fi↔cellular handoffs); when `newInteraction: true`, creates a replacement interaction seeded with the transcript accumulated so far.
+- `buddies.call.end {buddyId: string, callId: string, reason?: string, segments?: BuddyVoiceTranscriptSegment[]}` → `{turn: BuddyTurn}` — closes the active call, coalesces and persists the speaker-labeled transcript into `buddy.db`'s `messages` (FTS-indexed, `role: "buddy"`, `source: "voice_call"`), `turns`, and visible timeline `events`, disposes any warm Buddy harness client so the next harness turn rotates fresh and sees the call, and resumes queued proactive work.
 
 ## Notifications (daemon → all authenticated clients)
 

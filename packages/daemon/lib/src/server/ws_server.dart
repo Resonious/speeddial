@@ -19,6 +19,7 @@ import 'package:uuid/uuid.dart';
 
 import '../buddy/buddy_engine.dart';
 import '../buddy/buddy_prompt.dart';
+import '../buddy/buddy_voice.dart';
 import '../engine/session_engine.dart';
 import '../git/git_service.dart';
 import '../git/pr_service.dart';
@@ -139,6 +140,11 @@ const List<String> _kProtocolMethods = <String>[
   'buddies.watchers.setEnabled',
   'buddies.watchers.delete',
   'buddies.watchers.runNow',
+  'buddies.call.start',
+  'buddies.call.toolCall',
+  'buddies.call.appendTranscript',
+  'buddies.call.refreshToken',
+  'buddies.call.end',
 ];
 
 const List<String> _kInternalMcpMethods = <String>[
@@ -359,6 +365,68 @@ class SpeedDialServer {
       }
     }
     _oauth?.close();
+    _buddies.voiceMcpFactory = (Buddy buddy) {
+      final String sessionId = '$kBuddyMcpSessionPrefix${buddy.id}';
+      final String cwd = p.dirname(buddy.dbPath);
+      final LiveMcpProxy proxy = LiveMcpProxy(
+        servers: () => _store.listEnabledMcpServersForBuddy(buddy.id),
+        cwd: cwd,
+        currentCwd: () => cwd,
+        connector: _mcpConnector,
+      );
+      final BuiltInMcpServer server = BuiltInMcpServer(
+        sessionId: sessionId,
+        cwd: cwd,
+        daemonCall: (String method, Map<String, Object?> params) =>
+            Future<Object?>.value(
+              _dispatchInternalMcp(sessionId, proxy, method, params),
+            ),
+      );
+      return BuddyVoiceMcpHandle(
+        listTools: ({bool waitFull = false}) async {
+          final Map<String, Object?>? response = await server.handle(
+            <String, Object?>{
+              'jsonrpc': '2.0',
+              'id': 1,
+              'method': 'tools/list',
+              'params': const <String, Object?>{},
+            },
+          );
+          final Object? result = response?['result'];
+          if (result is Map) return result.cast<String, Object?>();
+          return const <String, Object?>{'tools': <Object?>[]};
+        },
+        callTool: (String name, Map<String, Object?> arguments) async {
+          final Map<String, Object?>? response = await server.handle(
+            <String, Object?>{
+              'jsonrpc': '2.0',
+              'id': 1,
+              'method': 'tools/call',
+              'params': <String, Object?>{
+                'name': name,
+                'arguments': arguments,
+              },
+            },
+          );
+          final Object? err = response?['error'];
+          if (err is Map) {
+            return <String, Object?>{
+              'isError': true,
+              'content': <Object?>[
+                <String, Object?>{
+                  'type': 'text',
+                  'text': '${err['message'] ?? err}',
+                },
+              ],
+            };
+          }
+          final Object? result = response?['result'];
+          if (result is Map) return result.cast<String, Object?>();
+          return const <String, Object?>{};
+        },
+        close: proxy.close,
+      );
+    };
     if (_ownsBuddies) {
       await _buddies.dispose();
     }
@@ -586,6 +654,68 @@ class SpeedDialServer {
           ],
         },
       ];
+    };
+    _buddies.voiceMcpFactory = (Buddy buddy) {
+      final String sessionId = '$kBuddyMcpSessionPrefix${buddy.id}';
+      final String cwd = p.dirname(buddy.dbPath);
+      final LiveMcpProxy proxy = LiveMcpProxy(
+        servers: () => _store.listEnabledMcpServersForBuddy(buddy.id),
+        cwd: cwd,
+        currentCwd: () => cwd,
+        connector: _mcpConnector,
+      );
+      final BuiltInMcpServer server = BuiltInMcpServer(
+        sessionId: sessionId,
+        cwd: cwd,
+        daemonCall: (String method, Map<String, Object?> params) =>
+            Future<Object?>.value(
+              _dispatchInternalMcp(sessionId, proxy, method, params),
+            ),
+      );
+      return BuddyVoiceMcpHandle(
+        listTools: ({bool waitFull = false}) async {
+          final Map<String, Object?>? response = await server.handle(
+            <String, Object?>{
+              'jsonrpc': '2.0',
+              'id': 1,
+              'method': 'tools/list',
+              'params': const <String, Object?>{},
+            },
+          );
+          final Object? result = response?['result'];
+          if (result is Map) return result.cast<String, Object?>();
+          return const <String, Object?>{'tools': <Object?>[]};
+        },
+        callTool: (String name, Map<String, Object?> arguments) async {
+          final Map<String, Object?>? response = await server.handle(
+            <String, Object?>{
+              'jsonrpc': '2.0',
+              'id': 1,
+              'method': 'tools/call',
+              'params': <String, Object?>{
+                'name': name,
+                'arguments': arguments,
+              },
+            },
+          );
+          final Object? err = response?['error'];
+          if (err is Map) {
+            return <String, Object?>{
+              'isError': true,
+              'content': <Object?>[
+                <String, Object?>{
+                  'type': 'text',
+                  'text': '${err['message'] ?? err}',
+                },
+              ],
+            };
+          }
+          final Object? result = response?['result'];
+          if (result is Map) return result.cast<String, Object?>();
+          return const <String, Object?>{};
+        },
+        close: proxy.close,
+      );
     };
     if (_ownsBuddies) {
       await _buddies.restore();
@@ -902,6 +1032,11 @@ class SpeedDialServer {
       'buddies.watchers.setEnabled' => _buddiesWatchersSetEnabled(params),
       'buddies.watchers.delete' => _buddiesWatchersDelete(params),
       'buddies.watchers.runNow' => _buddiesWatchersRunNow(params),
+      'buddies.call.start' => _buddiesCallStart(params),
+      'buddies.call.toolCall' => _buddiesCallToolCall(params),
+      'buddies.call.appendTranscript' => _buddiesCallAppendTranscript(params),
+      'buddies.call.refreshToken' => _buddiesCallRefreshToken(params),
+      'buddies.call.end' => _buddiesCallEnd(params),
       _ => throw DaemonError(
         _kErrInvalidParams,
         'Unknown method: $method', // Unreachable: the peer answers -32601.
@@ -1577,6 +1712,7 @@ class SpeedDialServer {
     protocolVersion: _kProtocolVersion,
     authRequired: _authToken != null,
     providers: await _providers.list(),
+    voiceAvailable: _buddies.isVoiceAvailable,
   ).toJson();
 
   Object? _daemonSettings() => <String, Object?>{
@@ -3267,6 +3403,8 @@ class SpeedDialServer {
     final String? subSessionModel = params['subSessionModel'] as String?;
     final String? subSessionThinkingLevel =
         params['subSessionThinkingLevel'] as String?;
+    final String? voiceModel = params['voiceModel'] as String?;
+    final String? voiceName = params['voiceName'] as String?;
     final int heartbeatMinutes =
         _optionalInt(params, 'heartbeatMinutes') ??
         kDefaultBuddyHeartbeatMinutes;
@@ -3292,6 +3430,8 @@ class SpeedDialServer {
       subSessionProviderId: subSessionProviderId,
       subSessionModel: subSessionModel,
       subSessionThinkingLevel: subSessionThinkingLevel,
+      voiceModel: voiceModel,
+      voiceName: voiceName,
       heartbeatMinutes: heartbeatMinutes,
       sessionIdleMinutes: sessionIdleMinutes,
       maxContextTokens: maxContextTokens,
@@ -3326,6 +3466,10 @@ class SpeedDialServer {
     final bool clearSubThinking =
         params.containsKey('subSessionThinkingLevel') &&
         params['subSessionThinkingLevel'] == null;
+    final bool clearVoiceModel =
+        params.containsKey('voiceModel') && params['voiceModel'] == null;
+    final bool clearVoiceName =
+        params.containsKey('voiceName') && params['voiceName'] == null;
     final bool clearQuiet =
         (params.containsKey('quietHoursStart') &&
             params['quietHoursStart'] == null) ||
@@ -3348,6 +3492,10 @@ class SpeedDialServer {
       subSessionModel: params['subSessionModel'] as String?,
       clearSubSessionThinkingLevel: clearSubThinking,
       subSessionThinkingLevel: params['subSessionThinkingLevel'] as String?,
+      clearVoiceModel: clearVoiceModel,
+      voiceModel: params['voiceModel'] as String?,
+      clearVoiceName: clearVoiceName,
+      voiceName: params['voiceName'] as String?,
       heartbeatMinutes: _optionalInt(params, 'heartbeatMinutes'),
       sessionIdleMinutes: _optionalInt(params, 'sessionIdleMinutes'),
       maxContextTokens: _optionalInt(params, 'maxContextTokens'),
@@ -3522,6 +3670,116 @@ class SpeedDialServer {
       'watcher': result.watcher.toJson(),
       'matched': result.matched,
     };
+  }
+
+  Future<Object?> _buddiesCallStart(Map<String, Object?> params) async {
+    final BuddyVoiceCallSession call = await _buddies.startVoiceCall(
+      _requiredString(params, 'buddyId'),
+      model: params['model'] as String?,
+      voice: params['voice'] as String?,
+    );
+    return <String, Object?>{'call': call.toJson()};
+  }
+
+  Future<Object?> _buddiesCallToolCall(Map<String, Object?> params) async {
+    final Object? rawArgs = params['arguments'];
+    if (rawArgs != null && rawArgs is! Map) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'arguments must be a JSON object',
+      );
+    }
+    final BuddyVoiceToolResult result = await _buddies.executeVoiceToolCall(
+      _requiredString(params, 'buddyId'),
+      callId: _requiredString(params, 'callId'),
+      toolCallId: _requiredString(params, 'toolCallId'),
+      name: _requiredString(params, 'name'),
+      arguments: rawArgs == null
+          ? const <String, Object?>{}
+          : (rawArgs as Map).cast<String, Object?>(),
+    );
+    return <String, Object?>{'result': result.toJson()};
+  }
+
+  Object? _buddiesCallAppendTranscript(Map<String, Object?> params) {
+    final List<BuddyVoiceTranscriptSegment> segments =
+        _parseVoiceTranscriptSegments(params['segments'], required: true);
+    final int accepted = _buddies.appendVoiceTranscript(
+      _requiredString(params, 'buddyId'),
+      callId: _requiredString(params, 'callId'),
+      segments: segments,
+    );
+    return <String, Object?>{'accepted': accepted};
+  }
+
+  Future<Object?> _buddiesCallRefreshToken(Map<String, Object?> params) async {
+    final Object? rawNew = params['newInteraction'];
+    if (rawNew != null && rawNew is! bool) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'newInteraction must be a boolean',
+      );
+    }
+    final BuddyVoiceTokenRefresh token = await _buddies.refreshVoiceToken(
+      _requiredString(params, 'buddyId'),
+      callId: _requiredString(params, 'callId'),
+      newInteraction: rawNew as bool? ?? false,
+    );
+    return <String, Object?>{'token': token.toJson()};
+  }
+
+  Future<Object?> _buddiesCallEnd(Map<String, Object?> params) async {
+    final List<BuddyVoiceTranscriptSegment> segments =
+        _parseVoiceTranscriptSegments(params['segments'], required: false);
+    final BuddyTurn turn = await _buddies.endVoiceCall(
+      _requiredString(params, 'buddyId'),
+      callId: _requiredString(params, 'callId'),
+      reason: params['reason'] as String?,
+      segments: segments,
+    );
+    return <String, Object?>{'turn': turn.toJson()};
+  }
+
+  List<BuddyVoiceTranscriptSegment> _parseVoiceTranscriptSegments(
+    Object? raw, {
+    required bool required,
+  }) {
+    if (raw == null) {
+      if (required) {
+        throw const DaemonError(
+          _kErrInvalidParams,
+          'Missing or invalid parameter: segments',
+        );
+      }
+      return const <BuddyVoiceTranscriptSegment>[];
+    }
+    if (raw is! List) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'segments must be a JSON array',
+      );
+    }
+    final List<BuddyVoiceTranscriptSegment> out =
+        <BuddyVoiceTranscriptSegment>[];
+    for (final Object? item in raw) {
+      if (item is! Map) {
+        throw const DaemonError(
+          _kErrInvalidParams,
+          'Each transcript segment must be a JSON object',
+        );
+      }
+      try {
+        out.add(
+          BuddyVoiceTranscriptSegment.fromJson(item.cast<String, Object?>()),
+        );
+      } on Object catch (error) {
+        throw DaemonError(
+          _kErrInvalidParams,
+          'Invalid transcript segment: $error',
+        );
+      }
+    }
+    return out;
   }
 
   int? _optionalInt(Map<String, Object?> params, String key) {

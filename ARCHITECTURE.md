@@ -253,7 +253,7 @@ lib/src/harnesses/  HarnessService detects supported installed CLIs
                     environment values are overlaid on probes, updates, and new
                     agent processes.
 lib/src/buddy/      Multi-Buddy proactive companion engine (`BuddyEngine`, `BuddyStore`,
-                    `watcher_runner.dart`, `buddy_prompt.dart`). Each Buddy owns an
+                    `buddy_voice.dart`, `watcher_runner.dart`, `buddy_prompt.dart`). Each Buddy owns an
                     isolated `<db-dir>/buddies/<id>/buddy.db` (WAL, `busy_timeout = 5000`,
                     `STRICT` tables, FTS5 `messages_fts`, `memos`, `watchers`, `turns`,
                     `events`, `attachments`) that agents may query and modify directly.
@@ -267,8 +267,14 @@ lib/src/buddy/      Multi-Buddy proactive companion engine (`BuddyEngine`, `Budd
                     `send_session_message` for spawning and replying to regular SpeedDial
                     sessions), wake automatically on delegated sub-session turn completion
                     (`sub_session` turn source) with configurable sub-session harness/model/thinking
-                    defaults (defaulting to Buddy's own setup), and keep `DaemonAutoUpdate`
-                    busy while running.
+                    defaults (defaulting to Buddy's own setup), support full-duplex Gemini Live
+                    Interactions voice calls (`buddies.call.*`: daemon mints interaction-scoped
+                    ephemeral tokens while keeping `GEMINI_API_KEY` daemon-side, silently seeds
+                    recent `buddy.db` history, proxies the Buddy's full SpeedDial + enabled MCP
+                    toolset alongside read-only `buddy.db` peek/memo tools, persists coalesced
+                    call transcripts back into `buddy.db`, and rotates any warm harness client
+                    on hangup; Android owns screen-off Opus WebRTC + Bluetooth earbud routing in
+                    `BuddyCallService.kt`), and keep `DaemonAutoUpdate` busy while running.
 lib/src/engine/     SessionEngine owns live AgentClient processes per session, maps
                     transport updates to protocol SessionEvents, assigns seq, persists
                     via SessionStore, and broadcasts to listeners. It preserves provider

@@ -11,6 +11,7 @@ import '../scope.dart';
 import '../state/notes_store.dart';
 import '../state/settings_store.dart';
 import '../theme.dart';
+import 'buddy/buddy_call_view.dart';
 import 'buddy/buddy_chat_pane.dart';
 import 'buddy/buddy_right_panel.dart';
 import 'chat/chat_pane.dart';
@@ -602,26 +603,33 @@ class _CenterPane extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppData data = AppScope.of(context);
-    return ListenableBuilder(
-      listenable: data.selection,
-      builder: (BuildContext context, Widget? _) {
-        final String? daemonId = data.selection.selectedDaemonId;
-        final String? buddyId = data.selection.selectedBuddyId;
-        if (daemonId != null && buddyId != null) {
-          return BuddyChatPane(
-            key: ValueKey<String>('buddy-chat:$daemonId:$buddyId'),
-            daemonId: daemonId,
-            buddyId: buddyId,
-            onOpenWatchers: onOpenWatchers,
-            mobileHomeChip: mobileHomeChip,
-          );
-        }
-        return ChatPane(
-          key: chatPaneKey,
-          composerFocusNode: composerFocusNode,
-          mobileHomeChip: mobileHomeChip,
-        );
-      },
+    return Column(
+      children: <Widget>[
+        const ActiveBuddyCallStrip(),
+        Expanded(
+          child: ListenableBuilder(
+            listenable: data.selection,
+            builder: (BuildContext context, Widget? _) {
+              final String? daemonId = data.selection.selectedDaemonId;
+              final String? buddyId = data.selection.selectedBuddyId;
+              if (daemonId != null && buddyId != null) {
+                return BuddyChatPane(
+                  key: ValueKey<String>('buddy-chat:$daemonId:$buddyId'),
+                  daemonId: daemonId,
+                  buddyId: buddyId,
+                  onOpenWatchers: onOpenWatchers,
+                  mobileHomeChip: mobileHomeChip,
+                );
+              }
+              return ChatPane(
+                key: chatPaneKey,
+                composerFocusNode: composerFocusNode,
+                mobileHomeChip: mobileHomeChip,
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }

@@ -870,6 +870,7 @@ class _ActivityTurnCard extends StatelessWidget {
       BuddyTurnSource.subSession =>
         _labeledSource('Sub-session', turn.watcherName ?? turn.watcherId),
       BuddyTurnSource.reflection => 'Reflection',
+      BuddyTurnSource.voiceCall => 'Voice call',
     };
     final (String outcome, Color outcomeColor) = switch (turn.status) {
       'running' => (

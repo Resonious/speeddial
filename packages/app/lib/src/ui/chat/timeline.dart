@@ -2312,18 +2312,21 @@ class _ActivityCard extends StatelessWidget {
     final ThemeData theme = Theme.of(context);
     final SpeedDialColors colors = context.speedDialColors;
     final bool isSubagent = activity.kind == 'subagent';
+    final bool isVoiceCall = activity.kind == 'buddy_voice_call';
     final Color accent = switch (activity.status) {
       AgentActivityStatus.running => colors.running,
       AgentActivityStatus.completed => theme.colorScheme.primary,
       AgentActivityStatus.failed => colors.error,
     };
     final Widget icon = switch (activity.status) {
-      AgentActivityStatus.running => SizedBox.square(
-        dimension: 16,
-        child: CircularProgressIndicator(strokeWidth: 2, color: accent),
-      ),
+      AgentActivityStatus.running => isVoiceCall
+          ? Icon(Icons.call, size: 17, color: accent)
+          : SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+            ),
       AgentActivityStatus.completed => Icon(
-        Icons.check_circle_outline,
+        isVoiceCall ? Icons.call : Icons.check_circle_outline,
         size: 17,
         color: accent,
       ),

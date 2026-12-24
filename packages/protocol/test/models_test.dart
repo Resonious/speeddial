@@ -174,6 +174,12 @@ void main() {
         ],
       });
       expect(decodedWithProtocol.providers[0].protocol, 'ante');
+      expect(decoded.voiceAvailable, isFalse);
+      final decodedVoice = DaemonInfo.fromJson(<String, Object?>{
+        ...model.toJson(),
+        'voiceAvailable': true,
+      });
+      expect(decodedVoice.voiceAvailable, isTrue);
       expect(decoded.toJson(), model.toJson());
     });
 

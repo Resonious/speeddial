@@ -28,6 +28,7 @@ import kotlin.concurrent.thread
 class MainActivity : FlutterActivity() {
     private val downloadSaver = DownloadSaver(this)
     private val pushBridge by lazy { PushBridge(this) }
+    private val buddyCallBridge by lazy { BuddyCallBridge(this) }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (!downloadSaver.onActivityResult(requestCode, resultCode, data)) {
@@ -40,9 +41,9 @@ class MainActivity : FlutterActivity() {
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
-        if (!pushBridge.onRequestPermissionsResult(requestCode, grantResults)) {
-            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        }
+        if (pushBridge.onRequestPermissionsResult(requestCode, grantResults)) return
+        if (buddyCallBridge.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     private var shareChannel: MethodChannel? = null
@@ -95,6 +96,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         pushBridge.attach(flutterEngine.dartExecutor.binaryMessenger)
+        buddyCallBridge.attach(flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "sh.speeddial/clipboard")
             .setMethodCallHandler { call, result ->
                 if (call.method != "writeHtml") {
@@ -221,6 +223,7 @@ class MainActivity : FlutterActivity() {
             imeInsetsSync = null
         }
         pushBridge.detach()
+        buddyCallBridge.detach()
         insetsChannel?.setMethodCallHandler(null)
         insetsChannel = null
         shareChannel?.setMethodCallHandler(null)
