@@ -283,6 +283,28 @@ class BuddyVoiceStore extends ChangeNotifier {
       // Always finalize daemon state even if native teardown reported an error.
     }
 
+    // Flush any in-progress utterance buffer if the user hung up mid-sentence
+    // before Gemini emitted `output.transcript.stop`.
+    final Set<String> openIds = <String>{
+      ..._captionBuffers.keys,
+      ..._interimCaptions.keys,
+    };
+    for (final String openId in openIds) {
+      final StringBuffer? buf = _captionBuffers.remove(openId);
+      final String? interim = _interimCaptions.remove(openId);
+      final String speaker = _captionSpeakers.remove(openId) ?? 'buddy';
+      final String text = _combineCaption(buf, interim);
+      if (text.isEmpty) continue;
+      _unsyncedSegments.add(
+        BuddyVoiceTranscriptSegment(
+          id: openId,
+          speaker: speaker,
+          text: text,
+          timestamp: _now().toUtc(),
+        ),
+      );
+    }
+
     final List<BuddyVoiceTranscriptSegment> remaining =
         List<BuddyVoiceTranscriptSegment>.of(_unsyncedSegments);
     _unsyncedSegments.clear();

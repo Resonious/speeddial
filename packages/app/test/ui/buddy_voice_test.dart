@@ -568,5 +568,54 @@ void main() {
       );
       expect(store.activeCall, isNull);
     });
+
+    test('flushes open in-progress caption buffer on hangup', () async {
+      final FakeDaemonClient fake = FakeDaemonClient(
+        sendLatency: Duration.zero,
+        toolDuration: Duration.zero,
+      );
+      final _FakeBuddyVoiceTransport transport = _FakeBuddyVoiceTransport();
+      final BuddyVoiceStore store = BuddyVoiceStore(
+        clientFor: (_) => fake,
+        transport: transport,
+      );
+      addTearDown(() {
+        store.dispose();
+        fake.dispose();
+      });
+
+      final List<Buddy> buddies = await fake.listBuddies();
+      await store.startCall(daemonId: 'd1', buddy: buddies.first);
+
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.start',
+          'transcript_id': 'tr_open',
+          'source': 'user',
+        }),
+      });
+      transport.emit(<String, Object?>{
+        'type': 'dataChannelMessage',
+        'payload': jsonEncode(<String, Object?>{
+          'event_type': 'output.transcript.delta',
+          'transcript_id': 'tr_open',
+          'transcription_type': 'interim',
+          'text': 'Mid-sentence hangup test',
+        }),
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      // Hang up BEFORE output.transcript.stop arrives.
+      await store.endCall(reason: 'ended by user');
+      final BuddyHistoryPage history = await fake.buddyHistory(buddies.first.id);
+      final AgentActivityEvent activity = history.events
+          .whereType<AgentActivityEvent>()
+          .last;
+      expect(
+        activity.activity.details.join('\n'),
+        contains('Mid-sentence hangup test'),
+      );
+    });
   });
 }

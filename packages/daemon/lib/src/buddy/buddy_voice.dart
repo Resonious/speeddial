@@ -91,11 +91,15 @@ class GeminiLiveInteractionsClient {
   final Duration _requestTimeout;
 
   /// Creates a `store: false` Live Interaction and returns its normalized ID.
+  ///
+  /// Background context (prior chat history, watchers, memos) is carried inside
+  /// [systemInstruction] rather than `input` so `gemini-live-duplex-1` never
+  /// treats seeded history as an unanswered user turn on WebRTC connect.
   Future<String> createInteraction({
     required String apiKey,
     required String model,
     required String systemInstruction,
-    required String silentSeed,
+    String silentSeed = '',
     required List<Map<String, Object?>> tools,
     required String voice,
     String language = 'en-US',
@@ -698,10 +702,16 @@ buildGeminiVoiceToolDeclarations({
   );
 }
 
-/// Builds the voice-optimized `system_instruction` for a Buddy call.
+/// Builds the voice-optimized `system_instruction` for a Buddy call,
+/// optionally including read-only background history/watchers and any in-call
+/// transcript accumulated before a temporary network reconnect.
 String buildBuddyVoiceSystemInstruction({
   required Buddy buddy,
   required List<BuddyMemo> memos,
+  List<BuddyMessageRecord> recentMessages = const <BuddyMessageRecord>[],
+  List<BuddyWatcher> watchers = const <BuddyWatcher>[],
+  List<BuddyVoiceTranscriptSegment> inCallTranscript =
+      const <BuddyVoiceTranscriptSegment>[],
   List<String> deferredMcpTools = const <String>[],
   List<String> mcpWarnings = const <String>[],
   required DateTime now,
@@ -718,7 +728,21 @@ String buildBuddyVoiceSystemInstruction({
   }
   out
     ..writeln()
-    ..writeln('Voice call style:')
+    ..writeln('Voice call rules & style:')
+    ..writeln(
+      '- When the call connects, stay completely silent and wait for the user '
+      'to address you. Do NOT speak unprompted, do NOT greet unless spoken to, '
+      'and do NOT run tools or start investigations on your own.',
+    )
+    ..writeln(
+      '- Ignore overheard background speech, side conversations between other '
+      'people, and ambient noise that are not clearly directed at you.',
+    )
+    ..writeln(
+      '- Be completely transparent about your actions: NEVER deny, hide, or '
+      'brush off a tool call or investigation you ran. If the user asks what '
+      'you are doing or why you called a tool, answer plainly and honestly.',
+    )
     ..writeln(
       '- The user is typically walking hands-free with earbuds and their phone '
       'screen off. Speak naturally, concisely, and conversationally — never '
@@ -794,6 +818,34 @@ String buildBuddyVoiceSystemInstruction({
       out.write(line);
       bytes += lineBytes;
       count++;
+    }
+  }
+
+  final bool hasBackground =
+      recentMessages.isNotEmpty ||
+      watchers.any((BuddyWatcher w) => w.enabled) ||
+      inCallTranscript.isNotEmpty;
+  if (hasBackground) {
+    final String background = buildBuddyVoiceSilentSeed(
+      buddy: buddy,
+      recentMessages: recentMessages,
+      watchers: watchers,
+      inCallTranscript: inCallTranscript,
+    );
+    if (background.isNotEmpty) {
+      out
+        ..writeln()
+        ..writeln(
+          '=== READ-ONLY BACKGROUND CONTEXT (ALREADY HAPPENED BEFORE NOW) ===',
+        )
+        ..writeln(
+          'Everything below is past reference memory only. Do NOT reply to, '
+          'investigate, follow up on, or call tools for any item below unless '
+          'the user explicitly asks about it aloud during this call.',
+        )
+        ..writeln()
+        ..writeln(background)
+        ..writeln('=== END READ-ONLY BACKGROUND CONTEXT ===');
     }
   }
 

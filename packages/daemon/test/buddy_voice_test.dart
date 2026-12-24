@@ -572,8 +572,13 @@ void main() {
         final Map<String, Object?> createBody = httpRequests.first.body;
         expect(createBody['model'], equals('gemini-live-duplex-1'));
         expect(createBody['store'], isFalse);
-        expect(createBody['input_mode'], equals('silent'));
-        expect(createBody['input'] as String, contains('shipping v2'));
+        expect(createBody.containsKey('input'), isFalse);
+        expect(createBody.containsKey('input_mode'), isFalse);
+        final String sysInstr = createBody['system_instruction']! as String;
+        expect(sysInstr, contains('READ-ONLY BACKGROUND CONTEXT'));
+        expect(sysInstr, contains('shipping v2'));
+        expect(sysInstr, contains('stay completely silent'));
+        expect(sysInstr, contains('NEVER deny, hide'));
         final List<String> declaredToolNames =
             (createBody['tools']! as List)
                 .map((Object? t) => (t! as Map)['name'] as String)
@@ -678,8 +683,10 @@ void main() {
             .where((r) => r.uri.path.endsWith('/interactions'))
             .last
             .body;
+        expect(replaceBody.containsKey('input'), isFalse);
+        expect(replaceBody.containsKey('input_mode'), isFalse);
         expect(
-          replaceBody['input'] as String,
+          replaceBody['system_instruction'] as String,
           contains('Android background audio fix'),
         );
 

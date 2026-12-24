@@ -1199,24 +1199,30 @@ class BuddyEngine {
           .recentMessages(limit: 25);
       final List<BuddyWatcher> watchers = listWatchers(buddyId);
 
-      final String systemInstruction = buildBuddyVoiceSystemInstruction(
+      // Keep the base prompt (without background history) on _ActiveVoiceCall
+      // so dead-zone replacement interactions rebuild background + in-call
+      // transcript cleanly inside system_instruction without duplicating text.
+      final String baseSystemInstruction = buildBuddyVoiceSystemInstruction(
         buddy: decorated,
         memos: memos,
         deferredMcpTools: toolBundle.deferredNames,
         mcpWarnings: mcpWarnings,
         now: nowUtc,
       );
-      final String silentSeed = buildBuddyVoiceSilentSeed(
+      final String systemInstruction = buildBuddyVoiceSystemInstruction(
         buddy: decorated,
+        memos: memos,
         recentMessages: recentMessages,
         watchers: watchers,
+        deferredMcpTools: toolBundle.deferredNames,
+        mcpWarnings: mcpWarnings,
+        now: nowUtc,
       );
 
       final String interactionId = await _voiceClient.createInteraction(
         apiKey: apiKey,
         model: effectiveModel,
         systemInstruction: systemInstruction,
-        silentSeed: silentSeed,
         tools: toolBundle.declarations,
         voice: effectiveVoice,
       );
@@ -1264,7 +1270,7 @@ class BuddyEngine {
         voice: effectiveVoice,
         startedAt: nowUtc,
         lastActivityAt: nowUtc,
-        systemInstruction: systemInstruction,
+        systemInstruction: baseSystemInstruction,
         tools: toolBundle.declarations,
         mcpHandle: mcpHandle,
       );
@@ -1434,17 +1440,25 @@ class BuddyEngine {
 
     if (newInteraction) {
       final Buddy decorated = _decorate(config);
-      final String seed = buildBuddyVoiceSilentSeed(
+      final String background = buildBuddyVoiceSilentSeed(
         buddy: decorated,
         recentMessages: runtime.store.recentMessages(limit: 20),
         watchers: listWatchers(buddyId),
         inCallTranscript: call.segments,
       );
+      final String refreshedInstruction = background.isEmpty
+          ? call.systemInstruction
+          : '${call.systemInstruction}\n\n'
+              '=== READ-ONLY BACKGROUND CONTEXT (ALREADY HAPPENED BEFORE NOW) ===\n'
+              'Everything below is past reference memory only. Do NOT reply to, '
+              'investigate, follow up on, or call tools for any item below '
+              'unless the user explicitly asks about it aloud during this call.\n\n'
+              '$background\n'
+              '=== END READ-ONLY BACKGROUND CONTEXT ===';
       call.interactionId = await _voiceClient.createInteraction(
         apiKey: apiKey,
         model: call.model,
-        systemInstruction: call.systemInstruction,
-        silentSeed: seed,
+        systemInstruction: refreshedInstruction,
         tools: call.tools,
         voice: call.voice,
       );
