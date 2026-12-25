@@ -95,6 +95,44 @@ class _FakeBuddyVoiceTransport implements BuddyVoiceTransport {
   }
 }
 
+class _DelayedVoiceStartDaemonClient extends FakeDaemonClient {
+  _DelayedVoiceStartDaemonClient()
+    : super(sendLatency: Duration.zero, toolDuration: Duration.zero);
+
+  Completer<void>? startGate;
+  int endCallCount = 0;
+
+  @override
+  Future<BuddyVoiceCallSession> startBuddyVoiceCall(
+    String buddyId, {
+    String? model,
+    String? voice,
+  }) async {
+    final Completer<void>? gate = startGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    return super.startBuddyVoiceCall(buddyId, model: model, voice: voice);
+  }
+
+  @override
+  Future<BuddyTurn> endBuddyVoiceCall(
+    String buddyId, {
+    String? callId,
+    String? reason,
+    List<BuddyVoiceTranscriptSegment> segments =
+        const <BuddyVoiceTranscriptSegment>[],
+  }) async {
+    endCallCount += 1;
+    return super.endBuddyVoiceCall(
+      buddyId,
+      callId: callId,
+      reason: reason,
+      segments: segments,
+    );
+  }
+}
+
 void main() {
   group('BuddyVoiceStore', () {
     test('handles full call lifecycle, captions, tool calls, reconnect, and end', () async {
@@ -251,7 +289,7 @@ void main() {
 
       await tester.tap(find.byKey(const Key('buddy-call-button')));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 250));
 
       expect(find.byKey(const Key('buddy-call-stage')), findsOneWidget);
 
@@ -268,7 +306,8 @@ void main() {
           'text': 'Hey, ready for our walk?',
         }),
       });
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
 
       expect(find.byKey(const Key('buddy-call-caption')), findsOneWidget);
       expect(find.textContaining('ready for our walk?'), findsOneWidget);
@@ -281,7 +320,7 @@ void main() {
       // End call removes stage and settles animations cleanly.
       await tester.tap(find.byKey(const Key('buddy-call-end-button')));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const Key('buddy-call-stage')), findsNothing);
       expect(transport.endCallCount, equals(1));
     });
@@ -329,6 +368,17 @@ void main() {
       await tester.pump();
 
       expect(find.byKey(const Key('active-buddy-call-strip')), findsOneWidget);
+      expect(
+        find.textContaining('Connecting to ${buddy.name}'),
+        findsOneWidget,
+      );
+
+      transport.emit(<String, Object?>{
+        'type': 'connectionState',
+        'state': 'connected',
+      });
+      await tester.pump();
+      await tester.pump();
       expect(find.textContaining('On call with ${buddy.name}'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('active-buddy-call-strip')));
@@ -617,5 +667,164 @@ void main() {
         contains('Mid-sentence hangup test'),
       );
     });
+
+    testWidgets(
+      'shows ringing stage immediately on tap before daemon responds and cancels cleanly',
+      (WidgetTester tester) async {
+        final _DelayedVoiceStartDaemonClient fake =
+            _DelayedVoiceStartDaemonClient();
+        final Completer<void> gate = Completer<void>();
+        fake.startGate = gate;
+        final _FakeBuddyVoiceTransport transport = _FakeBuddyVoiceTransport();
+        final AppData data = AppData(voiceTransport: transport);
+        data.registerClient('d1', fake);
+        await data.connections.addEndpoint(
+          id: 'd1',
+          name: 'Local',
+          url: 'fake://local',
+          token: '',
+          persist: false,
+        );
+        data.connections.setStatus('d1', ConnectionStatus.connected);
+        await data.buddies.refresh('d1');
+        final Buddy buddy = data.buddies.buddiesFor('d1').first;
+
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+          data.dispose();
+          fake.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: AppScope(
+              data: data,
+              child: Scaffold(
+                body: BuddyChatPane(daemonId: 'd1', buddyId: buddy.id),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Tap Call while startBuddyVoiceCall is still blocked on gate.
+        await tester.tap(find.byKey(const Key('buddy-call-button')));
+        await tester.pump();
+
+        expect(data.buddyVoice.activeCall, isNotNull);
+        expect(
+          data.buddyVoice.activeCall!.phase,
+          equals(BuddyVoiceCallPhase.ringing),
+        );
+        expect(find.byKey(const Key('buddy-call-stage')), findsOneWidget);
+        expect(find.text('Ringing…'), findsOneWidget);
+        expect(find.text('Cancel'), findsOneWidget);
+        expect(tester.hasRunningAnimations, isTrue);
+
+        // Let the stage finish easing open, then cancel while still ringing.
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.tap(find.byKey(const Key('buddy-call-end-button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(data.buddyVoice.activeCall, isNull);
+        expect(find.byKey(const Key('buddy-call-stage')), findsNothing);
+
+        gate.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(fake.endCallCount, equals(1));
+        expect(
+          data.buddies.buddyById('d1', buddy.id)!.status,
+          equals(BuddyStatus.idle),
+        );
+      },
+    );
+
+    testWidgets(
+      'BuddyCallStage ringing halo paints waves, stops on live/muted, and holds still under reduced motion and dormant',
+      (WidgetTester tester) async {
+        final ActiveBuddyVoiceCall ringingCall = ActiveBuddyVoiceCall(
+          daemonId: 'd1',
+          buddyId: 'b1',
+          buddyName: 'Walk Buddy',
+          model: 'gemini-live-duplex-1',
+          startedAt: DateTime.now().toUtc(),
+          phase: BuddyVoiceCallPhase.ringing,
+          muted: false,
+          speakerphone: false,
+          audioRoute: 'bluetooth',
+          runningTools: const <String>[],
+          transcript: const <BuddyVoiceTranscriptSegment>[],
+        );
+
+        final ThemeData darkTheme = buildSpeedDialTheme();
+        Widget buildStage({
+          required ActiveBuddyVoiceCall call,
+          bool reducedMotion = false,
+          bool dormant = false,
+        }) => MaterialApp(
+          theme: darkTheme,
+          builder: (BuildContext context, Widget? _) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              disableAnimations: reducedMotion,
+            ),
+            child: Scaffold(
+              body: BuddyCallStage(
+                call: call,
+                dormant: dormant,
+                onToggleMute: () {},
+                onToggleSpeakerphone: () {},
+                onEndCall: () {},
+              ),
+            ),
+          ),
+        );
+
+        // Live ringing animates and paints expanding wave circles.
+        await tester.pumpWidget(buildStage(call: ringingCall));
+        await tester.pump(const Duration(milliseconds: 450));
+        expect(tester.hasRunningAnimations, isTrue);
+        expect(
+          find.byKey(const Key('buddy-call-ring-halo')),
+          paints..circle(),
+        );
+
+        // Reduced motion holds completely still (no running tickers).
+        await tester.pumpWidget(
+          buildStage(call: ringingCall, reducedMotion: true),
+        );
+        await tester.pump();
+        expect(tester.hasRunningAnimations, isFalse);
+        expect(
+          find.byKey(const Key('buddy-call-ring-halo')),
+          paints..circle(),
+        );
+
+        // Dormant holds completely still once dormancy eases to grey.
+        await tester.pumpWidget(
+          buildStage(call: ringingCall, dormant: true),
+        );
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(tester.hasRunningAnimations, isFalse);
+
+        // Connected + muted stops all ring tickers and flame flicker once the
+        // 450 ms Flame pilot->ember ease finishes.
+        await tester.pumpWidget(
+          buildStage(
+            call: ringingCall.copyWith(
+              phase: BuddyVoiceCallPhase.connected,
+              connectedAt: () => DateTime.now().toUtc(),
+              muted: true,
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(tester.hasRunningAnimations, isFalse);
+      },
+    );
   });
 }

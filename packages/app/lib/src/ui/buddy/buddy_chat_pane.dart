@@ -528,20 +528,35 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
       );
       return;
     }
-    final bool available =
-        data.buddyVoice.isVoiceAvailableFor(widget.daemonId) ||
-        await data.buddyVoice.refreshAvailability(widget.daemonId);
-    if (!mounted) return;
-    if (!available) {
-      showToast(
-        context,
-        'Set GEMINI_API_KEY in Daemon Environment to call ${buddy.name}',
-        tone: ToastTone.info,
+    if (data.buddyVoice.hasCheckedAvailabilityFor(widget.daemonId) &&
+        !data.buddyVoice.isVoiceAvailableFor(widget.daemonId)) {
+      final bool available = await data.buddyVoice.refreshAvailability(
+        widget.daemonId,
       );
-      return;
+      if (!mounted) return;
+      if (!available) {
+        showToast(
+          context,
+          'Set GEMINI_API_KEY in Daemon Environment to call ${buddy.name}',
+          tone: ToastTone.info,
+        );
+        return;
+      }
     }
     try {
       await data.buddyVoice.startCall(daemonId: widget.daemonId, buddy: buddy);
+    } on DaemonError catch (error) {
+      if (!mounted) return;
+      if (error.code == kErrProviderUnavailable) {
+        unawaited(data.buddyVoice.refreshAvailability(widget.daemonId));
+        showToast(
+          context,
+          'Set GEMINI_API_KEY in Daemon Environment to call ${buddy.name}',
+          tone: ToastTone.info,
+        );
+      } else {
+        showToast(context, 'Could not start call: $error', tone: ToastTone.error);
+      }
     } on Object catch (error) {
       if (!mounted) return;
       showToast(context, 'Could not start call: $error', tone: ToastTone.error);
@@ -637,6 +652,64 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
             historyStatus == HistoryStatus.loading ||
             (!hasLoadedHistory && !historyFailed);
 
+        final bool reducedMotion =
+            MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+        final Widget callStageSection = onCallWithThisBuddy
+            ? BuddyCallStage(
+                call: activeVoiceCall,
+                dormant: dormant,
+                onToggleMute: () => unawaited(data.buddyVoice.toggleMute()),
+                onToggleSpeakerphone: () =>
+                    unawaited(data.buddyVoice.toggleSpeakerphone()),
+                onEndCall: () => unawaited(
+                  data.buddyVoice.endCall(reason: 'ended by user'),
+                ),
+              )
+            : remoteCallActive
+            ? Container(
+                key: const Key('buddy-remote-call-banner'),
+                margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.running.withValues(alpha: 0.12),
+                  border: Border.all(
+                    color: colors.running.withValues(alpha: 0.55),
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.phone_in_talk_outlined,
+                      size: 16,
+                      color: colors.running,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '${buddy.name} has an active voice call on another '
+                        'device (or left open after a restart).',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton(
+                      key: const Key('buddy-remote-call-end-button'),
+                      onPressed: dormant || _endingRemoteCall
+                          ? null
+                          : () => unawaited(_endRemoteCall(buddy)),
+                      child: Text(
+                        _endingRemoteCall ? 'Ending…' : 'End call',
+                        style: TextStyle(color: colors.error),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : const SizedBox.shrink();
+
         return Column(
           children: <Widget>[
             const FileTransferBanner(),
@@ -681,7 +754,10 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                     IconButton(
                       key: const Key('buddy-call-button'),
                       tooltip: onCallWithThisBuddy
-                          ? 'End voice call'
+                          ? (activeVoiceCall.phase ==
+                                    BuddyVoiceCallPhase.ringing
+                                ? 'Cancel call'
+                                : 'End voice call')
                           : (remoteCallActive
                                 ? 'End active voice call'
                                 : 'Call ${buddy.name}'),
@@ -775,59 +851,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
               ),
             ),
 
-            if (onCallWithThisBuddy)
-              BuddyCallStage(
-                call: activeVoiceCall,
-                dormant: dormant,
-                onToggleMute: () => unawaited(data.buddyVoice.toggleMute()),
-                onToggleSpeakerphone: () =>
-                    unawaited(data.buddyVoice.toggleSpeakerphone()),
-                onEndCall: () => unawaited(
-                  data.buddyVoice.endCall(reason: 'ended by user'),
-                ),
-              )
-            else if (remoteCallActive)
-              Container(
-                key: const Key('buddy-remote-call-banner'),
-                margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: colors.running.withValues(alpha: 0.12),
-                  border: Border.all(
-                    color: colors.running.withValues(alpha: 0.55),
-                  ),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: <Widget>[
-                    Icon(
-                      Icons.phone_in_talk_outlined,
-                      size: 16,
-                      color: colors.running,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '${buddy.name} has an active voice call on another '
-                        'device (or left open after a restart).',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ),
-                    TextButton(
-                      key: const Key('buddy-remote-call-end-button'),
-                      onPressed: dormant || _endingRemoteCall
-                          ? null
-                          : () => unawaited(_endRemoteCall(buddy)),
-                      child: Text(
-                        _endingRemoteCall ? 'Ending…' : 'End call',
-                        style: TextStyle(color: colors.error),
-                      ),
-                    ),
-                  ],
-                ),
+            if (reducedMotion)
+              callStageSection
+            else
+              AnimatedSize(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: callStageSection,
               ),
 
             // Pending watcher approval callout (steady ember/amber border)

@@ -468,12 +468,7 @@ class BuddyCallService : Service() {
 
     private fun ensureWebRtcInitialized() {
         if (peerConnectionFactory != null) return
-        if (!webrtcGlobalInitDone.getAndSet(true)) {
-            PeerConnectionFactory.initialize(
-                PeerConnectionFactory.InitializationOptions.builder(applicationContext)
-                    .createInitializationOptions(),
-            )
-        }
+        ensureWebRtcGlobals(applicationContext)
         val adm = JavaAudioDeviceModule.builder(applicationContext)
             .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
             .setAudioAttributes(
@@ -577,6 +572,13 @@ class BuddyCallService : Service() {
 
                 override fun onIceCandidate(candidate: IceCandidate?) {
                     hasCandidate.set(true)
+                    // Server-reflexive / relay candidates are enough for the
+                    // single-POST SDP offer to Google's ICE-lite edge; don't
+                    // stall waiting for slow IPv6/secondary interface timeouts.
+                    val sdp = candidate?.sdp.orEmpty()
+                    if (sdp.contains(" typ srflx") || sdp.contains(" typ relay")) {
+                        iceCompleteLatch.countDown()
+                    }
                 }
 
                 override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
@@ -638,9 +640,9 @@ class BuddyCallService : Service() {
             return false
         }
 
-        // Wait briefly for ICE candidates so the single-POST SDP offer carries
-        // host + server-reflexive candidates.
-        iceCompleteLatch.await(1500, TimeUnit.MILLISECONDS)
+        // Wait briefly for initial ICE candidates (capped at 350 ms; releases
+        // early as soon as a server-reflexive candidate or COMPLETE arrives).
+        iceCompleteLatch.await(350, TimeUnit.MILLISECONDS)
         val gatheredSdp = pc.localDescription?.description ?: offerSdp.description
 
         val answerSdpText = exchangeSdpOffer(webrtcUrl, authToken, gatheredSdp) ?: return false
@@ -1041,7 +1043,43 @@ class BuddyCallService : Service() {
         const val EXTRA_AUTH_TOKEN = "authToken"
 
         private val webrtcGlobalInitDone = AtomicBoolean(false)
+        private val webrtcInitLock = Any()
         @Volatile
         var activeService: BuddyCallService? = null
+
+        private fun ensureWebRtcGlobals(appContext: Context) {
+            if (webrtcGlobalInitDone.get()) return
+            synchronized(webrtcInitLock) {
+                if (webrtcGlobalInitDone.get()) return
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(appContext)
+                        .createInitializationOptions(),
+                )
+                webrtcGlobalInitDone.set(true)
+            }
+        }
+
+        /**
+         * Pre-loads `libjingle_peerconnection_so.so` on a background thread
+         * while the daemon prepares the Gemini Live interaction, hiding native
+         * WebRTC initialization behind the network round-trip.
+         */
+        fun prewarmWebRtc(appContext: Context) {
+            if (webrtcGlobalInitDone.get()) return
+            val ctx = appContext.applicationContext
+            Thread(
+                {
+                    try {
+                        ensureWebRtcGlobals(ctx)
+                    } catch (error: Throwable) {
+                        Log.w(LOG_TAG, "WebRTC prewarm failed", error)
+                    }
+                },
+                "speeddial-webrtc-prewarm",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 }

@@ -70,6 +70,9 @@ class BuddyCallBridge(private val activity: Activity) {
                 micGranted = grantResults[i] == PackageManager.PERMISSION_GRANTED
             }
         }
+        if (micGranted) {
+            BuddyCallService.prewarmWebRtc(activity.applicationContext)
+        }
         result.success(micGranted)
         return true
     }
@@ -175,6 +178,7 @@ class BuddyCallBridge(private val activity: Activity) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (needed.isEmpty()) {
+            BuddyCallService.prewarmWebRtc(activity.applicationContext)
             result.success(true)
             return
         }

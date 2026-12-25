@@ -377,6 +377,7 @@ class SpeedDialServer {
       final BuiltInMcpServer server = BuiltInMcpServer(
         sessionId: sessionId,
         cwd: cwd,
+        initialListWait: const Duration(milliseconds: 1200),
         daemonCall: (String method, Map<String, Object?> params) =>
             Future<Object?>.value(
               _dispatchInternalMcp(sessionId, proxy, method, params),
@@ -667,6 +668,7 @@ class SpeedDialServer {
       final BuiltInMcpServer server = BuiltInMcpServer(
         sessionId: sessionId,
         cwd: cwd,
+        initialListWait: const Duration(milliseconds: 1200),
         daemonCall: (String method, Map<String, Object?> params) =>
             Future<Object?>.value(
               _dispatchInternalMcp(sessionId, proxy, method, params),

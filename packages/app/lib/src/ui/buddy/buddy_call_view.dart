@@ -10,10 +10,12 @@ import 'buddy_color.dart';
 import 'buddy_status_glyph.dart';
 
 /// In-pane live voice call stage shown at the top of [BuddyChatPane] while
-/// talking to that Buddy.
+/// ringing or talking to that Buddy.
 ///
-/// Reuses [BuddyStatusGlyph] so the flame character blazes while speaking,
-/// keeps warm during tool calls, and cools to dormant if the daemon drops.
+/// Reuses [BuddyStatusGlyph] so the flame character rings outward with a
+/// double-pulse halo while ringing/connecting (matching SpeedDial's oven timer),
+/// blazes warmly while live, keeps warm during tool calls, and cools to dormant
+/// if the daemon drops.
 class BuddyCallStage extends StatefulWidget {
   const BuddyCallStage({
     super.key,
@@ -38,12 +40,34 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
   Timer? _clock;
   DateTime _now = DateTime.now().toUtc();
 
+  bool get _shouldTickClock =>
+      widget.call.phase == BuddyVoiceCallPhase.connected ||
+      widget.call.phase == BuddyVoiceCallPhase.reconnecting;
+
   @override
   void initState() {
     super.initState();
-    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => _now = DateTime.now().toUtc());
-    });
+    _syncClock();
+  }
+
+  @override
+  void didUpdateWidget(BuddyCallStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.call.phase != widget.call.phase) {
+      _now = DateTime.now().toUtc();
+      _syncClock();
+    }
+  }
+
+  void _syncClock() {
+    if (_shouldTickClock) {
+      _clock ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() => _now = DateTime.now().toUtc());
+      });
+    } else {
+      _clock?.cancel();
+      _clock = null;
+    }
   }
 
   @override
@@ -59,7 +83,12 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
     final SpeedDialColors colors = theme.speedDialColors;
     final ActiveBuddyVoiceCall call = widget.call;
     final Color? buddyColor = parseBuddyColor(call.buddyColor);
-    final Duration elapsed = _now.difference(call.session.startedAt);
+    final bool isRinging = call.phase == BuddyVoiceCallPhase.ringing;
+    final bool isSettingUp =
+        isRinging || call.phase == BuddyVoiceCallPhase.connecting;
+    final DateTime timerAnchor =
+        call.connectedAt ?? call.session?.startedAt ?? call.startedAt;
+    final Duration elapsed = _now.difference(timerAnchor);
     final String elapsedLabel = _formatElapsed(elapsed);
     final String routeLabel = switch (call.audioRoute) {
       'bluetooth' => 'Earbuds',
@@ -68,6 +97,7 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
       _ => 'Phone',
     };
     final (String phaseLabel, Color phaseColor) = switch (call.phase) {
+      BuddyVoiceCallPhase.ringing => ('Ringing…', buddyColor ?? scheme.primary),
       BuddyVoiceCallPhase.connecting => ('Connecting…', colors.running),
       BuddyVoiceCallPhase.connected => (
         call.muted ? 'Muted' : 'Live',
@@ -80,6 +110,7 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
       BuddyVoiceCallPhase.ending => ('Ending…', scheme.onSurfaceVariant),
     };
     final BuddyStatus glyphStatus = switch (call.phase) {
+      BuddyVoiceCallPhase.ringing => BuddyStatus.waking,
       BuddyVoiceCallPhase.connecting => BuddyStatus.waking,
       BuddyVoiceCallPhase.reconnecting => BuddyStatus.checking,
       BuddyVoiceCallPhase.ending => BuddyStatus.idle,
@@ -87,6 +118,11 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
         call.runningTools.isNotEmpty
             ? BuddyStatus.checking
             : (call.muted ? BuddyStatus.idle : BuddyStatus.onCall),
+    };
+    final String subtitle = switch (call.phase) {
+      BuddyVoiceCallPhase.ringing => 'Waking ${call.buddyName} · ${call.model}',
+      BuddyVoiceCallPhase.connecting => 'Opening audio · ${call.model}',
+      _ => '${call.model} · $routeLabel',
     };
 
     return Container(
@@ -107,12 +143,20 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              BuddyStatusGlyph(
-                status: glyphStatus,
-                size: 40,
+              _CallRingHalo(
+                key: const Key('buddy-call-ring-halo'),
+                active: isSettingUp,
                 dormant: widget.dormant,
-                glow: call.phase == BuddyVoiceCallPhase.connected && !call.muted,
-                color: buddyColor,
+                color: widget.dormant ? colors.idle : phaseColor,
+                child: BuddyStatusGlyph(
+                  status: glyphStatus,
+                  size: 38,
+                  dormant: widget.dormant,
+                  glow:
+                      call.phase == BuddyVoiceCallPhase.connected &&
+                      !call.muted,
+                  color: buddyColor,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -135,20 +179,22 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
                             ),
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          elapsedLabel,
-                          key: const Key('buddy-call-timer'),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            fontFamily: 'IBM Plex Mono',
-                            color: scheme.onSurfaceVariant,
+                        if (_shouldTickClock) ...<Widget>[
+                          const SizedBox(width: 8),
+                          Text(
+                            elapsedLabel,
+                            key: const Key('buddy-call-timer'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontFamily: 'IBM Plex Mono',
+                              color: scheme.onSurfaceVariant,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${call.session.model} · $routeLabel',
+                      subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(
@@ -234,12 +280,21 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
                 child: OutlinedButton.icon(
                   key: const Key('buddy-call-mute-button'),
                   style: OutlinedButton.styleFrom(
+                    disabledForegroundColor: scheme.onSurfaceVariant.withValues(
+                      alpha: 0.45,
+                    ),
+                    side: BorderSide(
+                      color: (isRinging ||
+                              call.phase == BuddyVoiceCallPhase.ending)
+                          ? colors.border.withValues(alpha: 0.6)
+                          : colors.border,
+                    ),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
                       vertical: 10,
                     ),
                   ),
-                  onPressed: call.phase == BuddyVoiceCallPhase.ending
+                  onPressed: isRinging || call.phase == BuddyVoiceCallPhase.ending
                       ? null
                       : widget.onToggleMute,
                   icon: Icon(
@@ -258,12 +313,21 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
                 child: OutlinedButton.icon(
                   key: const Key('buddy-call-speaker-button'),
                   style: OutlinedButton.styleFrom(
+                    disabledForegroundColor: scheme.onSurfaceVariant.withValues(
+                      alpha: 0.45,
+                    ),
+                    side: BorderSide(
+                      color: (isRinging ||
+                              call.phase == BuddyVoiceCallPhase.ending)
+                          ? colors.border.withValues(alpha: 0.6)
+                          : colors.border,
+                    ),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
                       vertical: 10,
                     ),
                   ),
-                  onPressed: call.phase == BuddyVoiceCallPhase.ending
+                  onPressed: isRinging || call.phase == BuddyVoiceCallPhase.ending
                       ? null
                       : widget.onToggleSpeakerphone,
                   icon: Icon(
@@ -297,8 +361,8 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
                     ),
                   ),
                   icon: const Icon(Icons.call_end, size: 18),
-                  label: const Text(
-                    'End',
+                  label: Text(
+                    isRinging ? 'Cancel' : 'End',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -310,6 +374,160 @@ class _BuddyCallStageState extends State<BuddyCallStage> {
       ),
     );
   }
+}
+
+/// Double-pulse ringing halo around [child] while a Buddy voice call is
+/// ringing or connecting — echoes SpeedDial's oven timer chime without moving
+/// layout. Holds one calm static ring under reduced motion and stops all
+/// tickers once connected, ending, or dormant.
+class _CallRingHalo extends StatefulWidget {
+  const _CallRingHalo({
+    super.key,
+    required this.active,
+    required this.dormant,
+    required this.color,
+    required this.child,
+  });
+
+  final bool active;
+  final bool dormant;
+  final Color color;
+  final Widget child;
+
+  @override
+  State<_CallRingHalo> createState() => _CallRingHaloState();
+}
+
+class _CallRingHaloState extends State<_CallRingHalo>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ring = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1800),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(_CallRingHalo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active ||
+        oldWidget.dormant != widget.dormant) {
+      _syncTicker();
+    }
+  }
+
+  void _syncTicker() {
+    final bool reducedMotion =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (!widget.active || widget.dormant) {
+      _ring.stop();
+      _ring.value = 0;
+    } else if (reducedMotion) {
+      _ring.stop();
+      _ring.value = 0.35;
+    } else if (!_ring.isAnimating) {
+      _ring.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ring.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final bool reducedMotion =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    return SizedBox.square(
+      dimension: 52,
+      child: Stack(
+        alignment: const Alignment(0, -0.22),
+        children: <Widget>[
+          if (widget.active)
+            Positioned.fill(
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: _CallRingPainter(
+                    ring: _ring,
+                    color: widget.color,
+                    dormant: widget.dormant,
+                    reducedMotion: reducedMotion,
+                    alphaScale: dark ? 1.0 : 0.78,
+                  ),
+                ),
+              ),
+            ),
+          widget.child,
+        ],
+      ),
+    );
+  }
+}
+
+class _CallRingPainter extends CustomPainter {
+  _CallRingPainter({
+    required this.ring,
+    required this.color,
+    required this.dormant,
+    required this.reducedMotion,
+    required this.alphaScale,
+  }) : super(repaint: ring);
+
+  final Animation<double> ring;
+  final Color color;
+  final bool dormant;
+  final bool reducedMotion;
+  final double alphaScale;
+  final Paint _wave = Paint()..style = PaintingStyle.stroke;
+
+  /// Double-pulse "ring-ring" wave starts within the 1.8 s cycle.
+  static const List<double> _waves = <double>[0.0, 0.22];
+  static const double _waveLength = 0.54;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Centered on the waking pilot flame's visual body inside the 52×52 box
+    // (the flame anchors to the bottom of its 38px glyph box).
+    final Offset center = Offset(size.width * 0.5, size.height * 0.59);
+    const double baseRadius = 10.0;
+    const double maxExpand = 11.5;
+
+    if (dormant || reducedMotion) {
+      _wave
+        ..strokeWidth = 1.4
+        ..color = color.withValues(
+          alpha: (dormant ? 0.30 : 0.45) * alphaScale,
+        );
+      canvas.drawCircle(center, baseRadius + maxExpand * 0.55, _wave);
+      return;
+    }
+
+    final double t = ring.value;
+    for (final double start in _waves) {
+      final double spread = (t - start) / _waveLength;
+      if (spread < 0 || spread >= 1) continue;
+      final double eased = Curves.easeOut.transform(spread);
+      _wave
+        ..strokeWidth = 1.6 * (1 - spread) + 0.5
+        ..color = color.withValues(alpha: 0.72 * (1 - spread) * alphaScale);
+      canvas.drawCircle(center, baseRadius + maxExpand * eased, _wave);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CallRingPainter oldDelegate) =>
+      oldDelegate.ring != ring ||
+      oldDelegate.color != color ||
+      oldDelegate.dormant != dormant ||
+      oldDelegate.reducedMotion != reducedMotion ||
+      oldDelegate.alphaScale != alphaScale;
 }
 
 /// Slim persistent top strip shown when a Buddy voice call is active while the
@@ -339,6 +557,16 @@ class ActiveBuddyCallStrip extends StatelessWidget {
         final SpeedDialColors colors = theme.speedDialColors;
         final bool dormant = data.connections.statusOf(call.daemonId).outOfReach;
         final Color? buddyColor = parseBuddyColor(call.buddyColor);
+        final bool isRinging = call.phase == BuddyVoiceCallPhase.ringing;
+        final String stripText = switch (call.phase) {
+          BuddyVoiceCallPhase.ringing => 'Ringing ${call.buddyName}…',
+          BuddyVoiceCallPhase.connecting => 'Connecting to ${call.buddyName}…',
+          BuddyVoiceCallPhase.reconnecting =>
+            'Reconnecting to ${call.buddyName}…',
+          BuddyVoiceCallPhase.ending => 'Ending call with ${call.buddyName}…',
+          BuddyVoiceCallPhase.connected =>
+            'On call with ${call.buddyName}${call.muted ? ' · Muted' : ''}',
+        };
 
         return Material(
           key: const Key('active-buddy-call-strip'),
@@ -360,7 +588,10 @@ class ActiveBuddyCallStrip extends StatelessWidget {
               child: Row(
                 children: <Widget>[
                   BuddyStatusGlyph(
-                    status: BuddyStatus.onCall,
+                    status: isRinging ||
+                            call.phase == BuddyVoiceCallPhase.connecting
+                        ? BuddyStatus.waking
+                        : BuddyStatus.onCall,
                     size: 18,
                     dormant: dormant,
                     color: buddyColor,
@@ -368,8 +599,7 @@ class ActiveBuddyCallStrip extends StatelessWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'On call with ${call.buddyName}'
-                      '${call.muted ? ' · Muted' : ''}',
+                      stripText,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(
@@ -377,17 +607,18 @@ class ActiveBuddyCallStrip extends StatelessWidget {
                       ),
                     ),
                   ),
-                  IconButton(
-                    tooltip: call.muted ? 'Unmute' : 'Mute',
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      call.muted ? Icons.mic_off : Icons.mic,
-                      size: 18,
+                  if (!isRinging)
+                    IconButton(
+                      tooltip: call.muted ? 'Unmute' : 'Mute',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        call.muted ? Icons.mic_off : Icons.mic,
+                        size: 18,
+                      ),
+                      onPressed: () => unawaited(data.buddyVoice.toggleMute()),
                     ),
-                    onPressed: () => unawaited(data.buddyVoice.toggleMute()),
-                  ),
                   IconButton(
-                    tooltip: 'End call',
+                    tooltip: isRinging ? 'Cancel call' : 'End call',
                     visualDensity: VisualDensity.compact,
                     icon: Icon(Icons.call_end, size: 18, color: colors.error),
                     onPressed: () => unawaited(

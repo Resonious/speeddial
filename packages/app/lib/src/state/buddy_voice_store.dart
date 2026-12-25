@@ -9,7 +9,7 @@ import '../api/daemon_client.dart';
 import '../voice/buddy_voice_transport.dart';
 
 /// Lifecycle phase of the active Buddy voice call.
-enum BuddyVoiceCallPhase { connecting, connected, reconnecting, ending }
+enum BuddyVoiceCallPhase { ringing, connecting, connected, reconnecting, ending }
 
 /// Snapshot of the currently active Buddy voice call.
 @immutable
@@ -18,13 +18,16 @@ class ActiveBuddyVoiceCall {
     required this.daemonId,
     required this.buddyId,
     required this.buddyName,
-    required this.session,
+    required this.model,
+    required this.startedAt,
     required this.phase,
     required this.muted,
     required this.speakerphone,
     required this.audioRoute,
     required this.runningTools,
     required this.transcript,
+    this.session,
+    this.connectedAt,
     this.buddyColor,
     this.liveCaption,
     this.captionSpeaker,
@@ -35,7 +38,13 @@ class ActiveBuddyVoiceCall {
   final String buddyId;
   final String buddyName;
   final String? buddyColor;
-  final BuddyVoiceCallSession session;
+  final String model;
+  final DateTime startedAt;
+  final DateTime? connectedAt;
+
+  /// Null while still in [BuddyVoiceCallPhase.ringing] waiting for the daemon
+  /// to create the Gemini Live interaction and mint an ephemeral token.
+  final BuddyVoiceCallSession? session;
   final BuddyVoiceCallPhase phase;
   final bool muted;
   final bool speakerphone;
@@ -49,7 +58,9 @@ class ActiveBuddyVoiceCall {
   final String? notice;
 
   ActiveBuddyVoiceCall copyWith({
-    BuddyVoiceCallSession? session,
+    String? model,
+    DateTime? Function()? connectedAt,
+    BuddyVoiceCallSession? Function()? session,
     BuddyVoiceCallPhase? phase,
     bool? muted,
     bool? speakerphone,
@@ -64,7 +75,10 @@ class ActiveBuddyVoiceCall {
     buddyId: buddyId,
     buddyName: buddyName,
     buddyColor: buddyColor,
-    session: session ?? this.session,
+    model: model ?? this.model,
+    startedAt: startedAt,
+    connectedAt: connectedAt == null ? this.connectedAt : connectedAt(),
+    session: session == null ? this.session : session(),
     phase: phase ?? this.phase,
     muted: muted ?? this.muted,
     speakerphone: speakerphone ?? this.speakerphone,
@@ -111,6 +125,7 @@ class BuddyVoiceStore extends ChangeNotifier {
   Object? _lastError;
   String? _lastErrorMessage;
   int _errorSequence = 0;
+  int _callAttemptId = 0;
   DateTime? _disconnectedAt;
   bool _reconnecting = false;
   bool _ending = false;
@@ -134,6 +149,9 @@ class BuddyVoiceStore extends ChangeNotifier {
   bool isVoiceAvailableFor(String daemonId) =>
       _voiceAvailableByDaemon[daemonId] ?? false;
 
+  bool hasCheckedAvailabilityFor(String daemonId) =>
+      _voiceAvailableByDaemon.containsKey(daemonId);
+
   /// Probes `daemon.info` to learn whether the daemon has a Gemini API key
   /// configured for Buddy voice calls.
   Future<bool> refreshAvailability(String daemonId) async {
@@ -150,6 +168,12 @@ class BuddyVoiceStore extends ChangeNotifier {
   }
 
   /// Starts a full-duplex voice call with [buddy] on [daemonId].
+  ///
+  /// Enters [BuddyVoiceCallPhase.ringing] synchronously so the UI responds on
+  /// the very first frame while permissions, daemon MCP discovery, and Gemini
+  /// Live interaction setup run asynchronously. Calling [endCall] while still
+  /// ringing cancels the attempt cleanly and finalizes any late-arriving daemon
+  /// session so nothing leaks into `onCall`.
   Future<void> startCall({
     required String daemonId,
     required Buddy buddy,
@@ -161,42 +185,60 @@ class BuddyVoiceStore extends ChangeNotifier {
       throw StateError('Another Buddy voice call is already active.');
     }
     _lastError = null;
-    final bool granted = await _transport.requestPermissions();
-    if (!granted) {
-      final StateError err = StateError(
-        'Microphone permission is required to call Buddy.',
-      );
-      _lastError = err;
-      notifyListeners();
-      throw err;
-    }
+    final int attemptId = ++_callAttemptId;
+    final DateTime startedAt = _now().toUtc();
+
+    _captionBuffers.clear();
+    _interimCaptions.clear();
+    _captionSpeakers.clear();
+    _unsyncedSegments.clear();
+    _disconnectedAt = null;
+    _reconnecting = false;
+    _ending = false;
+    _ensureEventsSubscribed();
+
+    _activeCall = ActiveBuddyVoiceCall(
+      daemonId: daemonId,
+      buddyId: buddy.id,
+      buddyName: buddy.name,
+      buddyColor: buddy.color,
+      model: buddy.voiceModel ?? kDefaultBuddyVoiceModel,
+      startedAt: startedAt,
+      phase: BuddyVoiceCallPhase.ringing,
+      muted: false,
+      speakerphone: false,
+      audioRoute: 'earpiece',
+      runningTools: const <String>[],
+      transcript: const <BuddyVoiceTranscriptSegment>[],
+    );
+    notifyListeners();
 
     BuddyVoiceCallSession? session;
     try {
+      final bool granted = await _transport.requestPermissions();
+      if (_disposed || _callAttemptId != attemptId) return;
+      if (!granted) {
+        throw StateError('Microphone permission is required to call Buddy.');
+      }
+
       session = await _clientFor(daemonId).startBuddyVoiceCall(buddy.id);
-      if (_disposed) return;
+      if (_disposed || _callAttemptId != attemptId) {
+        unawaited(
+          _clientFor(daemonId)
+              .endBuddyVoiceCall(
+                buddy.id,
+                callId: session.callId,
+                reason: 'cancelled while ringing',
+              )
+              .then<void>((_) {}, onError: (Object _) {}),
+        );
+        return;
+      }
 
-      _captionBuffers.clear();
-      _interimCaptions.clear();
-      _captionSpeakers.clear();
-      _unsyncedSegments.clear();
-      _disconnectedAt = null;
-      _reconnecting = false;
-      _ending = false;
-      _ensureEventsSubscribed();
-
-      _activeCall = ActiveBuddyVoiceCall(
-        daemonId: daemonId,
-        buddyId: buddy.id,
-        buddyName: buddy.name,
-        buddyColor: buddy.color,
-        session: session,
+      _activeCall = _activeCall!.copyWith(
+        model: session.model,
+        session: () => session,
         phase: BuddyVoiceCallPhase.connecting,
-        muted: false,
-        speakerphone: false,
-        audioRoute: 'earpiece',
-        runningTools: const <String>[],
-        transcript: const <BuddyVoiceTranscriptSegment>[],
       );
       notifyListeners();
 
@@ -208,6 +250,20 @@ class BuddyVoiceStore extends ChangeNotifier {
         authToken: session.authToken,
       );
     } on Object catch (error) {
+      if (_callAttemptId != attemptId) {
+        if (session != null) {
+          unawaited(
+            _clientFor(daemonId)
+                .endBuddyVoiceCall(
+                  buddy.id,
+                  callId: session.callId,
+                  reason: 'cancelled while ringing',
+                )
+                .then<void>((_) {}, onError: (Object _) {}),
+          );
+        }
+        return;
+      }
       _lastError = error;
       if (session != null) {
         unawaited(
@@ -263,12 +319,30 @@ class BuddyVoiceStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Cleanly ends the active call, flushing any unsynced transcript segments
-  /// back to the daemon so `buddy.db` records the full conversation.
+  /// Cleanly ends the active call (or cancels a call that is still ringing),
+  /// flushing any unsynced transcript segments back to the daemon so `buddy.db`
+  /// records the full conversation.
   Future<void> endCall({String? reason}) async {
     final ActiveBuddyVoiceCall? call = _activeCall;
     if (call == null || _ending) return;
+
+    // Cancel immediately if we are still ringing before the daemon has
+    // returned a call session; startCall() observes the incremented attempt id
+    // and cleans up any late daemon session in the background.
+    final BuddyVoiceCallSession? session = call.session;
+    if (session == null) {
+      _callAttemptId += 1;
+      _activeCall = null;
+      _captionBuffers.clear();
+      _interimCaptions.clear();
+      _captionSpeakers.clear();
+      _unsyncedSegments.clear();
+      if (!_disposed) notifyListeners();
+      return;
+    }
+
     _ending = true;
+    _callAttemptId += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _autoEndTimer?.cancel();
@@ -311,7 +385,7 @@ class BuddyVoiceStore extends ChangeNotifier {
     try {
       await _clientFor(call.daemonId).endBuddyVoiceCall(
         call.buddyId,
-        callId: call.session.callId,
+        callId: session.callId,
         reason: reason,
         segments: remaining,
       );
@@ -393,6 +467,7 @@ class BuddyVoiceStore extends ChangeNotifier {
             _reconnectTimer = null;
             _activeCall = call.copyWith(
               phase: BuddyVoiceCallPhase.connected,
+              connectedAt: () => call.connectedAt ?? _now().toUtc(),
               notice: () => null,
             );
             notifyListeners();
@@ -577,7 +652,10 @@ class BuddyVoiceStore extends ChangeNotifier {
     notifyListeners();
 
     _unsyncedSegments.add(segment);
-    unawaited(_flushUnsyncedSegments(call.daemonId, call.buddyId, call.session.callId));
+    final String? callId = call.session?.callId;
+    if (callId != null) {
+      unawaited(_flushUnsyncedSegments(call.daemonId, call.buddyId, callId));
+    }
   }
 
   Future<void> _flushUnsyncedSegments(
@@ -607,7 +685,8 @@ class BuddyVoiceStore extends ChangeNotifier {
     required Map<String, Object?> args,
   }) async {
     final ActiveBuddyVoiceCall? call = _activeCall;
-    if (call == null || _ending) return;
+    final BuddyVoiceCallSession? session = call?.session;
+    if (call == null || session == null || _ending) return;
 
     final List<String> nextRunning = <String>[...call.runningTools, name];
     _activeCall = call.copyWith(
@@ -619,7 +698,7 @@ class BuddyVoiceStore extends ChangeNotifier {
     try {
       result = await _clientFor(call.daemonId).executeBuddyVoiceToolCall(
         call.buddyId,
-        callId: call.session.callId,
+        callId: session.callId,
         toolCallId: toolCallId,
         name: name,
         arguments: args,
@@ -681,7 +760,8 @@ class BuddyVoiceStore extends ChangeNotifier {
 
   Future<void> _performReconnect({required bool newInteraction}) async {
     final ActiveBuddyVoiceCall? call = _activeCall;
-    if (call == null || _reconnecting || _ending) return;
+    final BuddyVoiceCallSession? session = call?.session;
+    if (call == null || session == null || _reconnecting || _ending) return;
     _reconnecting = true;
     _activeCall = call.copyWith(
       phase: BuddyVoiceCallPhase.reconnecting,
@@ -693,13 +773,13 @@ class BuddyVoiceStore extends ChangeNotifier {
       await _flushUnsyncedSegments(
         call.daemonId,
         call.buddyId,
-        call.session.callId,
+        session.callId,
       );
       BuddyVoiceTokenRefresh refreshed;
       try {
         refreshed = await _clientFor(call.daemonId).refreshBuddyVoiceToken(
           call.buddyId,
-          callId: call.session.callId,
+          callId: session.callId,
           newInteraction: newInteraction,
         );
       } on Object {
@@ -707,22 +787,23 @@ class BuddyVoiceStore extends ChangeNotifier {
         // Fall back to a replacement interaction seeded with in-call transcript.
         refreshed = await _clientFor(call.daemonId).refreshBuddyVoiceToken(
           call.buddyId,
-          callId: call.session.callId,
+          callId: session.callId,
           newInteraction: true,
         );
       }
       if (_disposed || _ending || _activeCall == null) return;
+      final BuddyVoiceCallSession nextSession = BuddyVoiceCallSession(
+        callId: session.callId,
+        buddyId: call.buddyId,
+        interactionId: refreshed.interactionId,
+        authToken: refreshed.authToken,
+        webrtcUrl: refreshed.webrtcUrl,
+        model: session.model,
+        voice: session.voice,
+        startedAt: session.startedAt,
+      );
       _activeCall = _activeCall!.copyWith(
-        session: BuddyVoiceCallSession(
-          callId: call.session.callId,
-          buddyId: call.buddyId,
-          interactionId: refreshed.interactionId,
-          authToken: refreshed.authToken,
-          webrtcUrl: refreshed.webrtcUrl,
-          model: call.session.model,
-          voice: call.session.voice,
-          startedAt: call.session.startedAt,
-        ),
+        session: () => nextSession,
       );
       notifyListeners();
       await _transport.reconnect(
