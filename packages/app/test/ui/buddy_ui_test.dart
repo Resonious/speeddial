@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
@@ -14,6 +15,7 @@ import 'package:speeddial_app/src/ui/buddy/buddy_chat_pane.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_config_page.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_right_panel.dart';
 import 'package:speeddial_app/src/ui/buddy/buddy_status_glyph.dart';
+import 'package:speeddial_app/src/ui/chat/oven.dart';
 import 'package:speeddial_app/src/ui/chat/replies.dart';
 import 'package:speeddial_app/src/ui/chat/timeline.dart';
 import 'package:speeddial_app/src/ui/flame.dart';
@@ -1337,6 +1339,516 @@ void main() {
       expect(data.buddies.buddyById('test', buddy.id)!.unreadCount, equals(0));
     },
   );
+
+  test('buddyTurnHeatFor maps Buddy statuses and sending state cleanly', () {
+    const List<TimelineItem> asked = <TimelineItem>[
+      UserMessageItem(text: 'hi', forkSeq: 1),
+    ];
+    const List<TimelineItem> answering = <TimelineItem>[
+      UserMessageItem(text: 'hi', forkSeq: 1),
+      AgentMessageItem(text: 'hello'),
+    ];
+    expect(buddyTurnHeatFor(BuddyStatus.idle, asked), TurnHeat.off);
+    expect(
+      buddyTurnHeatFor(BuddyStatus.idle, asked, sending: true),
+      TurnHeat.preheating,
+    );
+    expect(buddyTurnHeatFor(BuddyStatus.waking, asked), TurnHeat.waking);
+    expect(
+      buddyTurnHeatFor(BuddyStatus.checking, asked),
+      TurnHeat.keepingWarm,
+    );
+    expect(buddyTurnHeatFor(BuddyStatus.running, asked), TurnHeat.preheating);
+    expect(buddyTurnHeatFor(BuddyStatus.running, answering), TurnHeat.cooking);
+    expect(buddyTurnHeatFor(BuddyStatus.onCall, answering), TurnHeat.off);
+    expect(buddyTurnHeatFor(BuddyStatus.error, answering), TurnHeat.off);
+    expect(buddyTurnHeatFor(BuddyStatus.paused, answering), TurnHeat.off);
+  });
+
+  testWidgets(
+    'Buddy send shows BakingBubble and Preheating immediately, prevents double send, and pops on echo',
+    (WidgetTester tester) async {
+      final FakeDaemonClient fake = FakeDaemonClient(
+        eventDelay: const Duration(milliseconds: 20),
+        sendLatency: const Duration(seconds: 2),
+      );
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('buddy-composer-input')),
+        'bake my buddy message',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('buddy-send-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Instant feedback before the daemon answers: baking bubble + preheating.
+      expect(find.byKey(const Key('baking-bubble')), findsOneWidget);
+      expect(find.text('bake my buddy message'), findsOneWidget);
+      expect(find.byKey(const Key('turn-flame')), findsOneWidget);
+      expect(find.text('Preheating…'), findsOneWidget);
+      expect(find.byKey(const Key('delivered-pop')), findsNothing);
+      expect(data.buddies.outgoingFor('test', buddy.id), hasLength(1));
+
+      // Follow-up input cannot fire a duplicate while the first send is in flight.
+      await tester.enterText(
+        find.byKey(const Key('buddy-composer-input')),
+        'second thought',
+      );
+      await tester.pump();
+      final IconButton sendButton = tester.widget<IconButton>(
+        find.byKey(const Key('buddy-send-button')),
+      );
+      expect(sendButton.onPressed, isNull);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('buddy-composer-input')))
+            .controller!
+            .text,
+        'second thought',
+      );
+
+      // Once the daemon echoes, BakingBubble swaps for DeliveredPop.
+      for (int i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        if (find.byKey(const Key('delivered-pop')).evaluate().isNotEmpty) break;
+      }
+      expect(find.byKey(const Key('delivered-pop')), findsOneWidget);
+      expect(find.byKey(const Key('baking-bubble')), findsNothing);
+      expect(find.text('bake my buddy message'), findsOneWidget);
+      expect(data.buddies.outgoingFor('test', buddy.id), isEmpty);
+      expect(data.buddies.deliveredSeqsFor('test', buddy.id), isNotEmpty);
+
+      // Turn completes and all animations settle.
+      for (int i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        if (data.buddies.buddyById('test', buddy.id)!.status ==
+                BuddyStatus.idle &&
+            !tester.hasRunningAnimations) {
+          break;
+        }
+      }
+      expect(find.byKey(const Key('turn-flame')), findsNothing);
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
+
+  testWidgets(
+    'brand-new empty Buddy replaces empty state with BakingBubble and Preheating on first send',
+    (WidgetTester tester) async {
+      final _ControlledSendBuddyClient fake = _ControlledSendBuddyClient(
+        initialEvents: const <SessionEvent>[],
+      );
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialLightTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Say hi to ${buddy.name}'), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const Key('buddy-composer-input')),
+        'first hello',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('buddy-send-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      // Empty placeholder yields immediately to the baking bubble + flame.
+      expect(find.text('Say hi to ${buddy.name}'), findsNothing);
+      expect(find.byKey(const Key('baking-bubble')), findsOneWidget);
+      expect(find.text('first hello'), findsOneWidget);
+      expect(find.text('Preheating…'), findsOneWidget);
+
+      // Fail the send -> restores draft, drops baking bubble, returns to empty.
+      fake.failNextSend(const DaemonConnectionError('offline'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('baking-bubble')), findsNothing);
+      expect(find.text('Say hi to ${buddy.name}'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('buddy-composer-input')))
+            .controller!
+            .text,
+        'first hello',
+      );
+      expect(find.textContaining('Send failed'), findsOneWidget);
+      // Drain toast auto-dismiss timer so no pending timers outlive the test.
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Buddy oversized attachment shows upload progress crust in BakingBubble',
+    (WidgetTester tester) async {
+      final _ControlledSendBuddyClient fake = _ControlledSendBuddyClient();
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      final Uint8List bigFile = Uint8List(kMaxAttachmentBytes + 4096);
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(
+                daemonId: 'test',
+                buddyId: buddy.id,
+                attachmentPicker: () async => <({String name, Uint8List bytes})>[
+                  (name: 'big.bin', bytes: bigFile),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('buddy-attach-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('buddy-send-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.byKey(const Key('baking-bubble')), findsOneWidget);
+      expect(find.byKey(const Key('upload-progress')), findsOneWidget);
+
+      fake.completeSendAndEcho(
+        buddy.id,
+        text: '',
+        attachments: <Attachment>[
+          Attachment(
+            id: 'att-big',
+            name: 'big.bin',
+            mimeType: 'application/octet-stream',
+            size: bigFile.length,
+          ),
+        ],
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byKey(const Key('baking-bubble')), findsNothing);
+      expect(find.byKey(const Key('delivered-pop')), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 2));
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
+
+  testWidgets(
+    'Buddy oven holds still under reduced motion, shows dormant status when out of reach, and allows follow-up while active',
+    (WidgetTester tester) async {
+      final _ControlledSendBuddyClient fake = _ControlledSendBuddyClient();
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      Widget buildPane() => AppScope(
+        data: data,
+        child: MaterialApp(
+          theme: buildSpeedDialTheme(),
+          home: Scaffold(
+            body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+          ),
+        ),
+      );
+
+      // Reduced motion: baking + preheating render immediately with no ticker.
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      await tester.pumpWidget(buildPane());
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('buddy-composer-input')),
+        'still bake',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('buddy-send-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('baking-bubble')), findsOneWidget);
+      expect(find.text('Preheating…'), findsOneWidget);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Daemon echoes and marks Buddy running.
+      fake.completeSendAndEcho(
+        buddy.id,
+        text: 'still bake',
+        nextStatus: BuddyStatus.running,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('delivered-pop')), findsOneWidget);
+      expect(find.byKey(const Key('buddy-cancel-button')), findsOneWidget);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // While Buddy is active, typing shows a queue-send button alongside Stop.
+      await tester.enterText(
+        find.byKey(const Key('buddy-composer-input')),
+        'follow up on mobile',
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('buddy-send-button')), findsOneWidget);
+      expect(find.byKey(const Key('buddy-cancel-button')), findsOneWidget);
+
+      // Switch to normal motion, then drop daemon out of reach mid-turn:
+      // flame stays visible as dormant Reconnecting… with no running ticker.
+      tester.platformDispatcher.clearAccessibilityFeaturesTestValue();
+      await tester.pump();
+      data.connections.setStatus('test', ConnectionStatus.reconnecting);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('turn-flame')), findsOneWidget);
+      expect(find.text('Reconnecting…'), findsOneWidget);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      data.connections.setStatus('test', ConnectionStatus.failed);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('turn-flame')),
+          matching: find.text('Daemon unreachable'),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
+
+  test(
+    'BuddiesStore retires acknowledged outgoing message via resync history without matching older identical text',
+    () async {
+      final _ResyncRaceBuddyClient fake = _ResyncRaceBuddyClient();
+      final BuddiesStore store = BuddiesStore(clientFor: (_) => fake);
+      addTearDown(store.dispose);
+
+      await store.refresh('test');
+      final Buddy buddy = store.buddiesFor('test').first;
+      await store.loadBuddyDetails('test', buddy.id);
+      // History already contains an old "hi" at seq 1.
+      expect(store.eventsFor('test', buddy.id), hasLength(1));
+
+      // User sends "hi" again; RPC returns seq 2 but live buddy.event is missed.
+      await store.sendMessage('test', buddy.id, 'hi');
+      expect(store.outgoingFor('test', buddy.id), hasLength(1));
+
+      // Reconnect resync brings history containing [seq 1 ("hi"), seq 2 ("hi")].
+      fake.includeSeq2 = true;
+      await store.loadBuddyDetails('test', buddy.id, resync: true);
+      expect(store.outgoingFor('test', buddy.id), isEmpty);
+      expect(store.deliveredSeqsFor('test', buddy.id), contains(2));
+      expect(store.deliveredSeqsFor('test', buddy.id), isNot(contains(1)));
+      expect(store.isCatchingUpFor('test', buddy.id), isFalse);
+    },
+  );
+}
+
+class _ControlledSendBuddyClient extends FakeDaemonClient {
+  _ControlledSendBuddyClient({this.initialEvents});
+
+  final List<SessionEvent>? initialEvents;
+  final StreamController<Buddy> _updates = StreamController<Buddy>.broadcast();
+  final StreamController<
+    ({String buddyId, int seq, bool visible, SessionEvent event})
+  >
+  _liveEvents = StreamController.broadcast();
+  Completer<int>? _pendingSend;
+  int _nextSeq = 10;
+
+  @override
+  Stream<Buddy> get buddyUpdates => _updates.stream;
+
+  @override
+  Stream<({int seq, bool visible, SessionEvent event})> buddyEvents(
+    String buddyId,
+  ) => _liveEvents.stream
+      .where((e) => e.buddyId == buddyId)
+      .map((e) => (seq: e.seq, visible: e.visible, event: e.event));
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    if (initialEvents != null) {
+      return BuddyHistoryPage(events: initialEvents!, hasMore: false);
+    }
+    return super.buddyHistory(
+      buddyId,
+      beforeSeq: beforeSeq,
+      limit: limit,
+      includeSilent: includeSilent,
+    );
+  }
+
+  @override
+  Future<int> sendBuddyMessage(
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) {
+    final Completer<int> completer = Completer<int>();
+    _pendingSend = completer;
+    return completer.future;
+  }
+
+  void completeSendAndEcho(
+    String buddyId, {
+    required String text,
+    List<Attachment> attachments = const <Attachment>[],
+    BuddyStatus nextStatus = BuddyStatus.idle,
+  }) {
+    final int seq = ++_nextSeq;
+    _liveEvents.add((
+      buddyId: buddyId,
+      seq: seq,
+      visible: true,
+      event: UserMessageEvent(
+        text: text,
+        attachments: attachments,
+        seq: seq,
+        timestamp: DateTime.now().toUtc(),
+      ),
+    ));
+    _pendingSend?.complete(seq);
+    _pendingSend = null;
+    if (nextStatus != BuddyStatus.idle) {
+      unawaited(
+        listBuddies().then((List<Buddy> list) {
+          if (_updates.isClosed) return;
+          for (final Buddy b in list) {
+            if (b.id == buddyId) {
+              _updates.add(b.copyWith(status: nextStatus));
+            }
+          }
+        }),
+      );
+    }
+  }
+
+  void failNextSend(Object error) {
+    _pendingSend?.completeError(error);
+    _pendingSend = null;
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _updates.close();
+    await _liveEvents.close();
+    await super.dispose();
+  }
+}
+
+class _ResyncRaceBuddyClient extends FakeDaemonClient {
+  bool includeSeq2 = false;
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    return BuddyHistoryPage(
+      events: <SessionEvent>[
+        UserMessageEvent(
+          text: 'hi',
+          seq: 1,
+          timestamp: DateTime.utc(2026, 12, 20),
+        ),
+        if (includeSeq2)
+          UserMessageEvent(
+            text: 'hi',
+            seq: 2,
+            timestamp: DateTime.utc(2026, 12, 27),
+          ),
+      ],
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<int> sendBuddyMessage(
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) async => 2;
 }
 
 class _UnreadTrackingBuddyClient extends FakeDaemonClient {

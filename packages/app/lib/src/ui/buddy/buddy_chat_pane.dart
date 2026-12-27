@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,7 @@ import '../../scope.dart';
 import '../../state/buddy_voice_store.dart';
 import '../../state/chat_store.dart';
 import '../../state/replies_store.dart';
+import '../../state/turn_cache.dart';
 import '../../theme.dart';
 import '../chat/composer.dart';
 import '../chat/file_action_dialog.dart';
@@ -23,6 +25,26 @@ import 'buddy_call_view.dart';
 import 'buddy_color.dart';
 import 'buddy_config_page.dart';
 import 'buddy_status_glyph.dart';
+
+/// Oven heat for a Buddy timeline: [sending] lights the flame immediately
+/// before the daemon echoes the user message or marks the Buddy running.
+TurnHeat buddyTurnHeatFor(
+  BuddyStatus status,
+  List<TimelineItem> items, {
+  bool sending = false,
+}) {
+  if (sending) return TurnHeat.preheating;
+  return switch (status) {
+    BuddyStatus.waking => TurnHeat.waking,
+    BuddyStatus.checking => TurnHeat.keepingWarm,
+    BuddyStatus.running =>
+      items.isEmpty || items.last is UserMessageItem
+          ? TurnHeat.preheating
+          : TurnHeat.cooking,
+    BuddyStatus.onCall => TurnHeat.off,
+    _ => TurnHeat.off,
+  };
+}
 
 /// Center conversation pane for the selected Buddy.
 ///
@@ -55,18 +77,30 @@ class BuddyChatPane extends StatefulWidget {
 }
 
 class _BuddyChatPaneState extends State<BuddyChatPane>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   final TextEditingController _composerController = TextEditingController();
   final FocusNode _composerFocus = FocusNode();
   final List<OutgoingAttachment> _attachments = <OutgoingAttachment>[];
-  final ValueNotifier<double> _uploadProgress = ValueNotifier<double>(0);
   final Set<int> _settledReplies = <int>{};
   late final PasteImageAction _pasteImageAction;
+  late final AnimationController _bounce = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 460),
+  );
+  TurnCache<TimelineItem> _timeline = TurnCache<TimelineItem>(
+    (List<SessionEvent> events, bool running) =>
+        deriveTimelineItems(events, running: running),
+  );
+  int _revision = -1;
+  bool _active = false;
+  List<TimelineItem> _items = const <TimelineItem>[];
+  int _turnSeed = 0;
+  SessionEvent? _tail;
+  int _activity = 0;
   int? _openReply;
   int _followLatestRequest = 0;
   int _pastedImageCount = 0;
   bool _sending = false;
-  bool _uploading = false;
   bool _choosingFile = false;
   bool _markingRead = false;
   bool _endingRemoteCall = false;
@@ -120,6 +154,16 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
       _pastedImageCount = 0;
       _openReply = null;
       _settledReplies.clear();
+      _revision = -1;
+      _active = false;
+      _timeline = TurnCache<TimelineItem>(
+        (List<SessionEvent> events, bool running) =>
+            deriveTimelineItems(events, running: running),
+      );
+      _items = const <TimelineItem>[];
+      _turnSeed = 0;
+      _tail = null;
+      _activity = 0;
       _markingRead = false;
       _lastMarkReadAttemptedUnread = 0;
       _lastConnStatus = _data?.connections.statusOf(widget.daemonId);
@@ -259,7 +303,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     _data?.connections.removeListener(_onConnectionsChanged);
     _data?.buddies.removeListener(_onBuddiesChanged);
     _data?.buddyVoice.removeListener(_onVoiceChanged);
-    _uploadProgress.dispose();
+    _bounce.dispose();
     _composerController.dispose();
     _composerFocus.dispose();
     super.dispose();
@@ -387,12 +431,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
       data.replies.repliesFor(widget.daemonId, _buddySessionKey),
     );
     final String message = formatMessageWithReplies(replies, text);
-    if ((message.isEmpty && allAttachments.isEmpty) || _sending) return;
-    _uploadProgress.value = 0;
+    final bool alreadySending =
+        _sending ||
+        data.buddies.outgoingFor(widget.daemonId, widget.buddyId).isNotEmpty;
+    if ((message.isEmpty && allAttachments.isEmpty) || alreadySending) return;
     setState(() {
       _sending = true;
-      _uploading = allAttachments.isNotEmpty;
       _openReply = null;
+      _followLatestRequest++;
       _composerController.clear();
       _attachments.clear();
     });
@@ -402,11 +448,6 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
         widget.buddyId,
         message,
         attachments: allAttachments,
-        onUploadProgress: allAttachments.isNotEmpty
-            ? (double value) {
-                if (mounted) _uploadProgress.value = value;
-              }
-            : null,
       );
       if (sharedAttachments.isNotEmpty) {
         data.shares.removeStaged(
@@ -429,14 +470,13 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
         selection: TextSelection.collapsed(offset: text.length),
       );
       setState(() => _attachments.addAll(localAttachments));
+      if (!(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
+        unawaited(_bounce.forward(from: 0));
+      }
       showToast(context, 'Send failed: $error', tone: ToastTone.error);
     } finally {
       if (mounted) {
-        _uploadProgress.value = 0;
-        setState(() {
-          _sending = false;
-          _uploading = false;
-        });
+        setState(() => _sending = false);
       }
     }
   }
@@ -598,6 +638,11 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
           widget.daemonId,
           widget.buddyId,
         );
+        final List<OutgoingMessage> outgoing = data.buddies.outgoingFor(
+          widget.daemonId,
+          widget.buddyId,
+        );
+        final bool sending = _sending || outgoing.isNotEmpty;
         final ActiveBuddyVoiceCall? activeVoiceCall =
             data.buddyVoice.activeCall;
         final bool onCallWithThisBuddy =
@@ -612,19 +657,34 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
             (buddy.status == BuddyStatus.running ||
                 buddy.status == BuddyStatus.checking ||
                 buddy.status == BuddyStatus.waking);
-        final List<TimelineItem> items = deriveTimelineItems(
-          events,
-          running: active,
+        final int revision = data.buddies.revisionFor(
+          widget.daemonId,
+          widget.buddyId,
         );
-        final TurnHeat heat = dormant
-            ? TurnHeat.off
-            : switch (buddy.status) {
-                BuddyStatus.running => TurnHeat.cooking,
-                BuddyStatus.onCall => TurnHeat.cooking,
-                BuddyStatus.checking => TurnHeat.keepingWarm,
-                BuddyStatus.waking => TurnHeat.waking,
-                _ => TurnHeat.off,
-              };
+        if (revision != _revision || active != _active) {
+          _revision = revision;
+          _active = active;
+          _items = _timeline.update(events, running: active);
+          _turnSeed = latestTurnSeed(_items);
+          final SessionEvent? tail = events.isEmpty ? null : events.last;
+          if (_tail != null && tail != null && !identical(tail, _tail)) {
+            _activity++;
+          }
+          _tail = tail;
+        }
+        final TurnHeat heat = buddyTurnHeatFor(
+          buddy.status,
+          _items,
+          sending: sending,
+        );
+        final String? unreachable = switch (conn) {
+          ConnectionStatus.failed => 'Daemon unreachable',
+          final ConnectionStatus link when link.outOfReach => 'Reconnecting…',
+          _ => null,
+        };
+        final bool catchingUp =
+            data.buddies.isCatchingUpFor(widget.daemonId, widget.buddyId) &&
+            !dormant;
         final bool showQuiet = data.buddies.showQuietChecksFor(
           widget.daemonId,
           widget.buddyId,
@@ -646,7 +706,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
         } else {
           _maybeMarkRead(defer: true);
         }
-        final bool bare = items.isEmpty && !active;
+        final bool bare = _items.isEmpty && outgoing.isEmpty && !active;
         final bool historyFailed = historyStatus == HistoryStatus.failed;
         final bool loadingHistory =
             historyStatus == HistoryStatus.loading ||
@@ -723,7 +783,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
               child: Row(
                 children: <Widget>[
                   BuddyStatusGlyph(
-                    status: buddy.status,
+                    status: sending && buddy.status == BuddyStatus.idle
+                        ? BuddyStatus.waking
+                        : buddy.status,
                     size: 17,
                     dormant: dormant,
                     color: buddyColor,
@@ -767,11 +829,13 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                         size: 18,
                         color: onCall
                             ? colors.error
-                            : (!dormant && !active ? scheme.primary : null),
+                            : (!dormant && !active && !sending
+                                  ? scheme.primary
+                                  : null),
                       ),
                       onPressed: dormant ||
                               _endingRemoteCall ||
-                              (!onCall && active)
+                              (!onCall && (active || sending))
                           ? null
                           : () => unawaited(_toggleCall(buddy)),
                     ),
@@ -966,16 +1030,22 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                           ),
                         Expanded(
                           child: Timeline(
-                            items: items,
+                            items: _items,
+                            outgoing: outgoing,
+                            delivered: data.buddies.deliveredSeqsFor(
+                              widget.daemonId,
+                              widget.buddyId,
+                            ),
                             heat: heat,
-                            turnSeed: latestTurnSeed(items),
-                            activity: events.length,
+                            turnSeed: _turnSeed,
+                            activity: _activity,
                             followLatestRequest: _followLatestRequest,
+                            catchingUp: catchingUp,
                             hasOlder: data.buddies.hasMoreHistoryFor(
                               widget.daemonId,
                               widget.buddyId,
                             ),
-                            loadingOlder: data.buddies.isLoadingHistoryFor(
+                            loadingOlder: data.buddies.isLoadingOlderHistoryFor(
                               widget.daemonId,
                               widget.buddyId,
                             ),
@@ -983,7 +1053,7 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                               widget.daemonId,
                               widget.buddyId,
                             ),
-                            unreachable: dormant ? 'Daemon unreachable' : null,
+                            unreachable: unreachable,
                             flameColor: buddyColor,
                             openLocalFile: _openLocalFile,
                             onReply: (String quote, String reply) =>
@@ -1019,137 +1089,122 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
                     const Divider(height: 1),
-                    if (_uploading)
-                      ValueListenableBuilder<double>(
-                        valueListenable: _uploadProgress,
-                        builder: (BuildContext _, double value, Widget? _) =>
-                            value > 0 && value < 1
-                            ? LinearProgressIndicator(
-                                key: const Key('buddy-upload-progress'),
-                                value: value,
-                                minHeight: 2,
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                    Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        8,
-                        8,
-                        8,
-                        widget.mobileHomeChip == null ? 8 : 4,
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          if (_attachments.isNotEmpty ||
-                              sharedAttachments.isNotEmpty ||
-                              replies.isNotEmpty)
-                            AttachmentChips(
-                              key: const Key('buddy-attachment-chips'),
-                              replies: <Widget>[
-                                for (final ReplyDraft reply in replies)
-                                  ReplyChip(
-                                    key: ValueKey<String>(
-                                      'reply-chip-${reply.id}',
+                    AnimatedBuilder(
+                      animation: _bounce,
+                      builder: _shake,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          8,
+                          8,
+                          8,
+                          widget.mobileHomeChip == null ? 8 : 4,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            if (_attachments.isNotEmpty ||
+                                sharedAttachments.isNotEmpty ||
+                                replies.isNotEmpty)
+                              AttachmentChips(
+                                key: const Key('buddy-attachment-chips'),
+                                replies: <Widget>[
+                                  for (final ReplyDraft reply in replies)
+                                    ReplyChip(
+                                      key: ValueKey<String>(
+                                        'reply-chip-${reply.id}',
+                                      ),
+                                      reply: reply,
+                                      open: reply.id == _openReply,
+                                      fresh: !_settledReplies.contains(
+                                        reply.id,
+                                      ),
+                                      onTap: () => setState(
+                                        () => _openReply =
+                                            _openReply == reply.id
+                                            ? null
+                                            : reply.id,
+                                      ),
+                                      onRemove: () {
+                                        if (_openReply == reply.id) {
+                                          setState(() => _openReply = null);
+                                        }
+                                        data.replies.remove(
+                                          widget.daemonId,
+                                          _buddySessionKey,
+                                          <int>[reply.id],
+                                        );
+                                      },
                                     ),
-                                    reply: reply,
-                                    open: reply.id == _openReply,
-                                    fresh: !_settledReplies.contains(reply.id),
-                                    onTap: () => setState(
-                                      () => _openReply = _openReply == reply.id
+                                ],
+                                attachments: <OutgoingAttachment>[
+                                  ..._attachments,
+                                  ...sharedAttachments,
+                                ],
+                                onRemove: (OutgoingAttachment attachment) {
+                                  if (sharedAttachments.contains(attachment)) {
+                                    data.shares.removeStaged(
+                                      widget.daemonId,
+                                      _buddySessionKey,
+                                      <OutgoingAttachment>[attachment],
+                                    );
+                                  } else {
+                                    setState(
+                                      () => _attachments.remove(attachment),
+                                    );
+                                  }
+                                },
+                              ),
+                            _openReplyEditor(data, replies),
+                            Actions(
+                              actions: <Type, Action<Intent>>{
+                                PasteTextIntent: _pasteImageAction,
+                              },
+                              child: Focus(
+                                onKeyEvent: (FocusNode _, KeyEvent event) {
+                                  if (event is KeyDownEvent &&
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.enter &&
+                                      !HardwareKeyboard
+                                          .instance
+                                          .isShiftPressed) {
+                                    unawaited(_send());
+                                    return KeyEventResult.handled;
+                                  }
+                                  return KeyEventResult.ignored;
+                                },
+                                child: TextField(
+                                  key: const Key('buddy-composer-input'),
+                                  controller: _composerController,
+                                  focusNode: _composerFocus,
+                                  enabled: !dormant && !onCall,
+                                  minLines: 1,
+                                  maxLines: 5,
+                                  keyboardType: TextInputType.multiline,
+                                  textInputAction: TextInputAction.newline,
+                                  contentInsertionConfiguration:
+                                      ContentInsertionConfiguration(
+                                        onContentInserted: _onContentInserted,
+                                      ),
+                                  contextMenuBuilder: _buildContextMenu,
+                                  decoration: InputDecoration(
+                                    hintText: dormant
+                                        ? 'Daemon unreachable…'
+                                        : (onCall
+                                              ? 'On a voice call — hang up to type…'
+                                              : (active
+                                                    ? 'Queue a message for ${buddy.name}…'
+                                                    : 'Message ${buddy.name}…')),
+                                    prefixIcon: IconButton(
+                                      key: const Key('buddy-attach-button'),
+                                      tooltip: 'Attach files',
+                                      icon: const Icon(Icons.attach_file),
+                                      onPressed: dormant || onCall || sending
                                           ? null
-                                          : reply.id,
+                                          : _pickFiles,
                                     ),
-                                    onRemove: () {
-                                      if (_openReply == reply.id) {
-                                        setState(() => _openReply = null);
-                                      }
-                                      data.replies.remove(
-                                        widget.daemonId,
-                                        _buddySessionKey,
-                                        <int>[reply.id],
-                                      );
-                                    },
-                                  ),
-                              ],
-                              attachments: <OutgoingAttachment>[
-                                ..._attachments,
-                                ...sharedAttachments,
-                              ],
-                              onRemove: (OutgoingAttachment attachment) {
-                                if (sharedAttachments.contains(attachment)) {
-                                  data.shares.removeStaged(
-                                    widget.daemonId,
-                                    _buddySessionKey,
-                                    <OutgoingAttachment>[attachment],
-                                  );
-                                } else {
-                                  setState(
-                                    () => _attachments.remove(attachment),
-                                  );
-                                }
-                              },
-                            ),
-                          _openReplyEditor(data, replies),
-                          Actions(
-                            actions: <Type, Action<Intent>>{
-                              PasteTextIntent: _pasteImageAction,
-                            },
-                            child: Focus(
-                              onKeyEvent: (FocusNode _, KeyEvent event) {
-                                if (event is KeyDownEvent &&
-                                    event.logicalKey ==
-                                        LogicalKeyboardKey.enter &&
-                                    !HardwareKeyboard.instance.isShiftPressed) {
-                                  unawaited(_send());
-                                  return KeyEventResult.handled;
-                                }
-                                return KeyEventResult.ignored;
-                              },
-                              child: TextField(
-                                key: const Key('buddy-composer-input'),
-                                controller: _composerController,
-                                focusNode: _composerFocus,
-                                enabled: !dormant && !onCall,
-                                minLines: 1,
-                                maxLines: 5,
-                                keyboardType: TextInputType.multiline,
-                                textInputAction: TextInputAction.newline,
-                                contentInsertionConfiguration:
-                                    ContentInsertionConfiguration(
-                                      onContentInserted: _onContentInserted,
-                                    ),
-                                contextMenuBuilder: _buildContextMenu,
-                                decoration: InputDecoration(
-                                  hintText: dormant
-                                      ? 'Daemon unreachable…'
-                                      : (onCall
-                                            ? 'On a voice call — hang up to type…'
-                                            : 'Message ${buddy.name}…'),
-                                  prefixIcon: IconButton(
-                                    key: const Key('buddy-attach-button'),
-                                    tooltip: 'Attach files',
-                                    icon: const Icon(Icons.attach_file),
-                                    onPressed: dormant || onCall || _sending
-                                        ? null
-                                        : _pickFiles,
-                                  ),
-                                  suffixIcon: active
-                                      ? Padding(
-                                          padding: const EdgeInsets.all(4),
-                                          child: IconButton(
-                                            key: const Key(
-                                              'buddy-cancel-button',
-                                            ),
-                                            tooltip: 'Cancel turn',
-                                            onPressed: _cancel,
-                                            icon: const Icon(
-                                              Icons.stop_circle_outlined,
-                                            ),
-                                          ),
-                                        )
-                                      : ValueListenableBuilder<
+                                    suffixIcon:
+                                        ValueListenableBuilder<
                                           TextEditingValue
                                         >(
                                           valueListenable: _composerController,
@@ -1165,8 +1220,52 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                                                 replies.isNotEmpty;
                                             final bool canSend =
                                                 !dormant &&
-                                                !_sending &&
+                                                !sending &&
                                                 hasContent;
+                                            if (active) {
+                                              return Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: <Widget>[
+                                                  if (canSend)
+                                                    IconButton(
+                                                      key: const Key(
+                                                        'buddy-send-button',
+                                                      ),
+                                                      tooltip:
+                                                          'Queue for after this turn',
+                                                      onPressed: _send,
+                                                      style:
+                                                          IconButton.styleFrom(
+                                                            backgroundColor:
+                                                                scheme.primary,
+                                                            foregroundColor:
+                                                                scheme
+                                                                    .onPrimary,
+                                                          ),
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .schedule_send_outlined,
+                                                        size: 18,
+                                                      ),
+                                                    ),
+                                                  Padding(
+                                                    padding:
+                                                        const EdgeInsets.all(4),
+                                                    child: IconButton(
+                                                      key: const Key(
+                                                        'buddy-cancel-button',
+                                                      ),
+                                                      tooltip: 'Cancel turn',
+                                                      onPressed: _cancel,
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .stop_circle_outlined,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              );
+                                            }
                                             return Padding(
                                               padding: const EdgeInsets.all(4),
                                               child: IconButton(
@@ -1195,11 +1294,12 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                                             );
                                           },
                                         ),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                     if (widget.mobileHomeChip != null)
@@ -1216,6 +1316,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
       },
     );
   }
+
+  Widget _shake(BuildContext context, Widget? child) => Transform.translate(
+    offset: Offset(
+      7 * math.sin(_bounce.value * math.pi * 5) * (1 - _bounce.value),
+      0,
+    ),
+    child: child,
+  );
 
   Widget _openReplyEditor(AppData data, List<ReplyDraft> replies) {
     ReplyDraft? open;

@@ -54,15 +54,23 @@ class BuddiesStore extends ChangeNotifier {
 
   final Map<_BuddyKey, List<SessionEvent>> _events =
       <_BuddyKey, List<SessionEvent>>{};
+  final Map<_BuddyKey, int> _revisions = <_BuddyKey, int>{};
   final Map<_BuddyKey, int> _oldestSeq = <_BuddyKey, int>{};
   final Map<_BuddyKey, int> _maxSeq = <_BuddyKey, int>{};
   final Map<_BuddyKey, bool> _hasMoreHistory = <_BuddyKey, bool>{};
   final Map<_BuddyKey, bool> _loadingHistory = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, bool> _loadingOlderHistory = <_BuddyKey, bool>{};
+  final Map<_BuddyKey, bool> _resyncing = <_BuddyKey, bool>{};
   final Map<_BuddyKey, bool> _historyLoaded = <_BuddyKey, bool>{};
   final Map<_BuddyKey, Object?> _historyError = <_BuddyKey, Object?>{};
   final Map<_BuddyKey, int> _loadGeneration = <_BuddyKey, int>{};
   final Map<_BuddyKey, List<({int seq, SessionEvent event})>> _pendingLive =
       <_BuddyKey, List<({int seq, SessionEvent event})>>{};
+  final Map<_BuddyKey, List<OutgoingMessage>> _outgoing =
+      <_BuddyKey, List<OutgoingMessage>>{};
+  final Map<_BuddyKey, Map<int, int>> _acknowledgedSeqs =
+      <_BuddyKey, Map<int, int>>{};
+  final Map<_BuddyKey, Set<int>> _deliveredSeqs = <_BuddyKey, Set<int>>{};
   final Map<_BuddyKey, bool> _showQuietChecks = <_BuddyKey, bool>{};
   final Map<_BuddyKey, List<BuddyMemo>> _memos = <_BuddyKey, List<BuddyMemo>>{};
   final Map<_BuddyKey, List<BuddyWatcher>> _watchers =
@@ -72,6 +80,7 @@ class BuddiesStore extends ChangeNotifier {
   _eventSubs =
       <_BuddyKey, StreamSubscription<({int seq, bool visible, SessionEvent event})>>{};
 
+  int _nextOutgoingId = 0;
   Object? _lastError;
   bool _disposed = false;
 
@@ -108,11 +117,41 @@ class BuddiesStore extends ChangeNotifier {
             const <SessionEvent>[],
       );
 
+  /// Monotonic mutation counter for one Buddy's buffered timeline events.
+  int revisionFor(String daemonId, String buddyId) =>
+      _revisions[(daemonId: daemonId, buddyId: buddyId)] ?? 0;
+
+  /// Messages sent to this Buddy from this client that the daemon has not
+  /// echoed back yet, oldest first.
+  List<OutgoingMessage> outgoingFor(String daemonId, String buddyId) =>
+      UnmodifiableListView<OutgoingMessage>(
+        _outgoing[(daemonId: daemonId, buddyId: buddyId)] ??
+            const <OutgoingMessage>[],
+      );
+
+  /// Seqs of `userMessage` events that confirmed a message sent from this
+  /// client while watching this Buddy.
+  Set<int> deliveredSeqsFor(String daemonId, String buddyId) =>
+      UnmodifiableSetView<int>(
+        _deliveredSeqs[(daemonId: daemonId, buddyId: buddyId)] ?? const <int>{},
+      );
+
   bool hasMoreHistoryFor(String daemonId, String buddyId) =>
       _hasMoreHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
 
-  bool isLoadingHistoryFor(String daemonId, String buddyId) =>
-      _loadingHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+  bool isLoadingHistoryFor(String daemonId, String buddyId) {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
+    return (_loadingHistory[key] ?? false) ||
+        (_loadingOlderHistory[key] ?? false);
+  }
+
+  bool isLoadingOlderHistoryFor(String daemonId, String buddyId) =>
+      _loadingOlderHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
+
+  /// True while a reconnect resync is refetching timeline history for an
+  /// already-loaded Buddy.
+  bool isCatchingUpFor(String daemonId, String buddyId) =>
+      _resyncing[(daemonId: daemonId, buddyId: buddyId)] ?? false;
 
   bool hasLoadedHistoryFor(String daemonId, String buddyId) =>
       _historyLoaded[(daemonId: daemonId, buddyId: buddyId)] ?? false;
@@ -191,6 +230,7 @@ class BuddiesStore extends ChangeNotifier {
               loadBuddyDetails(
                 daemonId,
                 key.buddyId,
+                resync: true,
               ).catchError((Object _) {}),
             );
           }
@@ -213,6 +253,9 @@ class BuddiesStore extends ChangeNotifier {
       }
       // Avoid duplicates if a buffered proactive event is flushed or replayed.
       if (entry.seq > 0 && entry.seq <= (_maxSeq[key] ?? 0)) {
+        if (_retireAcknowledgedBySeq(key, entry.seq)) {
+          notifyListeners();
+        }
         return;
       }
       final List<SessionEvent> list = _events[key] ??= <SessionEvent>[];
@@ -221,8 +264,77 @@ class BuddiesStore extends ChangeNotifier {
         _oldestSeq.putIfAbsent(key, () => entry.seq);
       }
       _appendOrMerge(list, entry.event);
+      _bumpRevision(key);
+      _noteLiveEvent(key, entry.event);
       notifyListeners();
     });
+  }
+
+  void _bumpRevision(_BuddyKey key) {
+    _revisions[key] = (_revisions[key] ?? 0) + 1;
+  }
+
+  void _noteLiveEvent(_BuddyKey key, SessionEvent event) {
+    switch (event) {
+      case final UserMessageEvent message:
+        _deliverOutgoing(key, message);
+      case TurnCompleteEvent():
+      case SessionErrorEvent():
+        _dropAcknowledged(key);
+      default:
+        break;
+    }
+  }
+
+  /// Retires the oldest outgoing message [event] echoes, remembering its seq
+  /// so the timeline can celebrate that arrival with [DeliveredPop].
+  void _deliverOutgoing(_BuddyKey key, UserMessageEvent event) {
+    final List<OutgoingMessage>? outgoing = _outgoing[key];
+    if (outgoing == null || outgoing.isEmpty) return;
+    final int? seq = event.seq;
+    if (seq != null && _retireAcknowledgedBySeq(key, seq)) return;
+    for (int i = 0; i < outgoing.length; i++) {
+      final OutgoingMessage message = outgoing[i];
+      if (message.text != event.text ||
+          message.attachments.length != event.attachments.length) {
+        continue;
+      }
+      outgoing.removeAt(i);
+      _acknowledgedSeqs[key]?.remove(message.id);
+      if (seq != null) {
+        (_deliveredSeqs[key] ??= <int>{}).add(seq);
+      }
+      return;
+    }
+  }
+
+  /// Retires an acknowledged outgoing message whose exact daemon-assigned [seq]
+  /// has appeared in live events or a resynced history page.
+  bool _retireAcknowledgedBySeq(_BuddyKey key, int? seq) {
+    if (seq == null) return false;
+    final Map<int, int>? acked = _acknowledgedSeqs[key];
+    if (acked == null || acked.isEmpty) return false;
+    int? matchedId;
+    for (final MapEntry<int, int> entry in acked.entries) {
+      if (entry.value == seq) {
+        matchedId = entry.key;
+        break;
+      }
+    }
+    if (matchedId == null) return false;
+    acked.remove(matchedId);
+    final List<OutgoingMessage>? outgoing = _outgoing[key];
+    outgoing?.removeWhere((OutgoingMessage m) => m.id == matchedId);
+    (_deliveredSeqs[key] ??= <int>{}).add(seq);
+    return true;
+  }
+
+  void _dropAcknowledged(_BuddyKey key) {
+    final Map<int, int>? acked = _acknowledgedSeqs[key];
+    if (acked == null || acked.isEmpty) return;
+    final Set<int> ids = Set<int>.of(acked.keys);
+    _outgoing[key]?.removeWhere((OutgoingMessage m) => ids.contains(m.id));
+    acked.clear();
   }
 
   static void _appendOrMerge(List<SessionEvent> list, SessionEvent event) {
@@ -296,13 +408,20 @@ class BuddiesStore extends ChangeNotifier {
   /// discards the chat timeline. Does not call [markRead] — only an actively
   /// viewed foreground [BuddyChatPane] marks a Buddy read so background
   /// reconnect resyncs never wipe unreads for unseen Buddies.
-  Future<void> loadBuddyDetails(String daemonId, String buddyId) async {
+  Future<void> loadBuddyDetails(
+    String daemonId,
+    String buddyId, {
+    bool resync = false,
+  }) async {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
     final int generation = (_loadGeneration[key] ?? 0) + 1;
     _loadGeneration[key] = generation;
     _ensureDaemonSubscribed(daemonId);
     _ensureEventSubscribed(daemonId, buddyId);
     _loadingHistory[key] = true;
+    if (resync && (_historyLoaded[key] ?? false)) {
+      _resyncing[key] = true;
+    }
     _historyError.remove(key);
     _pendingLive[key] = <({int seq, SessionEvent event})>[];
     notifyListeners();
@@ -345,18 +464,21 @@ class BuddiesStore extends ChangeNotifier {
         final List<SessionEvent> merged = <SessionEvent>[];
         for (final SessionEvent event in page.events) {
           _appendOrMerge(merged, event);
+          _retireAcknowledgedBySeq(key, event.seq);
         }
         int? firstSeq = page.events.isEmpty ? null : page.events.first.seq;
         int? lastSeq = page.events.isEmpty ? null : page.events.last.seq;
         for (final ({int seq, SessionEvent event}) live in inflightLive) {
           if (live.seq > 0 && live.seq <= (lastSeq ?? 0)) continue;
           _appendOrMerge(merged, live.event);
+          _noteLiveEvent(key, live.event);
           if (live.seq > 0) {
             firstSeq ??= live.seq;
             lastSeq = live.seq;
           }
         }
         _events[key] = merged;
+        _bumpRevision(key);
         if (firstSeq != null) {
           _oldestSeq[key] = firstSeq;
         } else {
@@ -418,6 +540,7 @@ class BuddiesStore extends ChangeNotifier {
     } finally {
       if (!_disposed && _loadGeneration[key] == generation) {
         _loadingHistory[key] = false;
+        _resyncing[key] = false;
         notifyListeners();
       }
     }
@@ -425,7 +548,9 @@ class BuddiesStore extends ChangeNotifier {
 
   Future<void> loadMoreHistory(String daemonId, String buddyId) async {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
-    if ((_loadingHistory[key] ?? false) || !(_hasMoreHistory[key] ?? false)) {
+    if ((_loadingOlderHistory[key] ?? false) ||
+        (_loadingHistory[key] ?? false) ||
+        !(_hasMoreHistory[key] ?? false)) {
       return;
     }
     final int? beforeSeq = _oldestSeq[key];
@@ -434,7 +559,7 @@ class BuddiesStore extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    _loadingHistory[key] = true;
+    _loadingOlderHistory[key] = true;
     notifyListeners();
     try {
       final BuddyHistoryPage page = await _clientFor(daemonId).buddyHistory(
@@ -463,6 +588,7 @@ class BuddiesStore extends ChangeNotifier {
         _appendOrMerge(combined, event);
       }
       _events[key] = combined;
+      _bumpRevision(key);
       _hasMoreHistory[key] = page.hasMore;
     } on Object catch (error) {
       if (_disposed) return;
@@ -471,7 +597,7 @@ class BuddiesStore extends ChangeNotifier {
       rethrow;
     } finally {
       if (!_disposed) {
-        _loadingHistory[key] = false;
+        _loadingOlderHistory[key] = false;
         notifyListeners();
       }
     }
@@ -639,6 +765,7 @@ class BuddiesStore extends ChangeNotifier {
     List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
     void Function(double progress)? onUploadProgress,
   }) async {
+    final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
     final List<OutgoingAttachment> outgoing = streamOversizedAttachments(
       attachments,
     );
@@ -654,6 +781,15 @@ class BuddiesStore extends ChangeNotifier {
     if (progress != null && onUploadProgress != null) {
       progress.addListener(forwardProgress);
     }
+    final OutgoingMessage pending = OutgoingMessage(
+      id: _nextOutgoingId++,
+      text: text,
+      attachments: outgoing,
+      upload: progress,
+      timestamp: DateTime.now().toUtc(),
+    );
+    (_outgoing[key] ??= <OutgoingMessage>[]).add(pending);
+    if (!_disposed) notifyListeners();
     try {
       _ensureDaemonSubscribed(daemonId);
       _ensureEventSubscribed(daemonId, buddyId);
@@ -665,8 +801,27 @@ class BuddiesStore extends ChangeNotifier {
               progress!,
             )
           : outgoing;
-      await client.sendBuddyMessage(buddyId, text, attachments: sent);
+      final int seq = await client.sendBuddyMessage(
+        buddyId,
+        text,
+        attachments: sent,
+      );
+      if (_disposed) return;
+      final List<OutgoingMessage>? list = _outgoing[key];
+      if (list != null && list.contains(pending)) {
+        final bool alreadyPersisted =
+            _events[key]?.any((SessionEvent e) => e.seq == seq) ?? false;
+        if (alreadyPersisted) {
+          list.remove(pending);
+          (_deliveredSeqs[key] ??= <int>{}).add(seq);
+          notifyListeners();
+        } else {
+          (_acknowledgedSeqs[key] ??= <int, int>{})[pending.id] = seq;
+        }
+      }
     } on Object catch (error) {
+      _outgoing[key]?.remove(pending);
+      _acknowledgedSeqs[key]?.remove(pending.id);
       for (final String id in uploadIds) {
         unawaited(
           client.cancelUpload(id).then<void>((_) {}, onError: (Object _) {}),
@@ -677,9 +832,8 @@ class BuddiesStore extends ChangeNotifier {
       if (!_disposed) notifyListeners();
       rethrow;
     } finally {
-      if (progress != null) {
+      if (progress != null && onUploadProgress != null) {
         progress.removeListener(forwardProgress);
-        progress.dispose();
       }
     }
   }
@@ -920,14 +1074,20 @@ class BuddiesStore extends ChangeNotifier {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
     unawaited(_eventSubs.remove(key)?.cancel());
     _events.remove(key);
+    _revisions.remove(key);
     _oldestSeq.remove(key);
     _maxSeq.remove(key);
     _hasMoreHistory.remove(key);
     _loadingHistory.remove(key);
+    _loadingOlderHistory.remove(key);
+    _resyncing.remove(key);
     _historyLoaded.remove(key);
     _historyError.remove(key);
     _loadGeneration.remove(key);
     _pendingLive.remove(key);
+    _outgoing.remove(key);
+    _acknowledgedSeqs.remove(key);
+    _deliveredSeqs.remove(key);
     _showQuietChecks.remove(key);
     _memos.remove(key);
     _watchers.remove(key);

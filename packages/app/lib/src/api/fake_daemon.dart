@@ -3220,6 +3220,9 @@ class FakeDaemonClient implements DaemonClient {
     List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
   }) async {
     _ensureSeeded();
+    if (sendLatency > Duration.zero) {
+      await Future<void>.delayed(sendLatency);
+    }
     final Buddy? buddy = _buddies[buddyId];
     if (buddy == null) {
       throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
