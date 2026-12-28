@@ -3,6 +3,7 @@ library;
 
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
 import 'package:speeddial_daemon/src/harnesses/harness_service.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 import 'package:test/test.dart';
@@ -144,5 +145,49 @@ void main() {
             .having((e) => e.message, 'message', contains('update refused')),
       ),
     );
+  });
+
+  test('detects and invokes ~/.local/bin/agy when not on PATH', () async {
+    final Directory tempHome = await Directory.systemTemp.createTemp(
+      'harness_local_bin_test',
+    );
+    addTearDown(() => tempHome.delete(recursive: true));
+    final File agy = File(
+      p.join(
+        tempHome.path,
+        '.local',
+        'bin',
+        Platform.isWindows ? 'agy.exe' : 'agy',
+      ),
+    )..createSync(recursive: true);
+    final List<String> invocations = <String>[];
+    final HarnessService service = HarnessService(
+      environmentProvider: () => <String, String>{
+        'PATH': '',
+        'HOME': tempHome.path,
+        'USERPROFILE': tempHome.path,
+      },
+      processRunner:
+          (
+            String executable,
+            List<String> arguments, {
+            required Map<String, String> environment,
+          }) async {
+            invocations.add('$executable ${arguments.join(' ')}');
+            return ProcessResult(1, 0, 'agy 1.0.0', '');
+          },
+    );
+
+    final List<HarnessInfo> harnesses = await service.list();
+    expect(harnesses.map((HarnessInfo h) => h.id), <String>['antigravity']);
+    expect(harnesses.single.version, 'agy 1.0.0');
+
+    final HarnessInfo updated = await service.update('antigravity');
+    expect(updated.id, 'antigravity');
+    expect(invocations, <String>[
+      '${agy.path} --version',
+      '${agy.path} update',
+      '${agy.path} --version',
+    ]);
   });
 }

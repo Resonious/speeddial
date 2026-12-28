@@ -38,11 +38,12 @@ class HarnessService {
     HarnessExecutableResolver? executableResolver,
     HarnessProcessRunner? processRunner,
   }) : _environmentProvider = environmentProvider ?? _emptyEnvironmentProvider,
-       _executableResolver = executableResolver ?? isExecutableResolvable,
+       // ignore: prefer_initializing_formals
+       _executableResolver = executableResolver,
        _processRunner = processRunner ?? _runProcess;
 
   final HarnessEnvironmentProvider _environmentProvider;
-  final HarnessExecutableResolver _executableResolver;
+  final HarnessExecutableResolver? _executableResolver;
   final HarnessProcessRunner _processRunner;
   final Set<String> _updating = <String>{};
 
@@ -51,8 +52,9 @@ class HarnessService {
     final Map<String, String> environment = _environment();
     final List<Future<HarnessInfo>> probes = <Future<HarnessInfo>>[];
     for (final _HarnessSpec spec in _supportedHarnesses) {
-      if (_executableResolver(spec.executable, environment)) {
-        probes.add(_probe(spec, environment));
+      final String? resolved = _resolveExecutable(spec.executable, environment);
+      if (resolved != null) {
+        probes.add(_probe(spec, resolved, environment));
       }
     }
     return Future.wait(probes);
@@ -65,7 +67,8 @@ class HarnessService {
       throw DaemonError(kErrNotFound, 'Unknown harness: $id');
     }
     final Map<String, String> environment = _environment();
-    if (!_executableResolver(spec.executable, environment)) {
+    final String? resolved = _resolveExecutable(spec.executable, environment);
+    if (resolved == null) {
       throw DaemonError(
         kErrProviderUnavailable,
         '${spec.name} is not installed',
@@ -77,7 +80,7 @@ class HarnessService {
     try {
       final ProcessResult result;
       try {
-        result = await _processRunner(spec.executable, const <String>[
+        result = await _processRunner(resolved, const <String>[
           'update',
         ], environment: environment);
       } on ProcessException catch (error) {
@@ -96,7 +99,7 @@ class HarnessService {
           '${spec.name} update failed: $detail',
         );
       }
-      return await _probe(spec, environment);
+      return await _probe(spec, resolved, environment);
     } finally {
       _updating.remove(id);
     }
@@ -104,12 +107,13 @@ class HarnessService {
 
   Future<HarnessInfo> _probe(
     _HarnessSpec spec,
+    String executable,
     Map<String, String> environment,
   ) async {
     String version = 'Version unavailable';
     try {
       final ProcessResult result = await _processRunner(
-        spec.executable,
+        executable,
         const <String>['--version'],
         environment: environment,
       ).timeout(const Duration(seconds: 10));
@@ -122,6 +126,17 @@ class HarnessService {
       // unsupported or temporarily fails.
     }
     return HarnessInfo(id: spec.id, name: spec.name, version: version);
+  }
+
+  String? _resolveExecutable(
+    String executable,
+    Map<String, String> environment,
+  ) {
+    final HarnessExecutableResolver? resolver = _executableResolver;
+    if (resolver != null) {
+      return resolver(executable, environment) ? executable : null;
+    }
+    return resolveExecutable(executable, environment);
   }
 
   Map<String, String> _environment() => <String, String>{

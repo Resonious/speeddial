@@ -2942,7 +2942,9 @@ class BuddyEngine {
     required AcpReadTextFileHandler readTextFile,
     required AcpWriteTextFileHandler writeTextFile,
   }) {
-    final List<String> command = spec.commandFor(yolo: true);
+    final List<String> command = _providers.resolveCommand(
+      spec.commandFor(yolo: true),
+    );
     return switch (spec.protocol) {
       ProviderProtocol.acp when spec.id == 'freehand' => FreehandClient.spawn(
         command,
@@ -2974,7 +2976,9 @@ class BuddyEngine {
       ProviderProtocol.ante => AnteClient.spawn(
         command,
         cwd: cwd,
-        catalogCommand: spec.catalogCommand,
+        catalogCommand: spec.catalogCommand == null
+            ? null
+            : _providers.resolveCommand(spec.catalogCommand!),
         environment: environment,
         systemPromptAppend: systemPromptAppend,
         includeSessionSummaryInstruction: false,

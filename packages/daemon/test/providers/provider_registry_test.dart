@@ -261,6 +261,72 @@ void main() {
     );
   });
 
+  test(
+    'antigravity resolves ~/.local/bin/agy even when not on PATH',
+    () async {
+      final Directory tempHome = await Directory.systemTemp.createTemp(
+        'agy_local_bin_test',
+      );
+      addTearDown(() => tempHome.delete(recursive: true));
+      final File agy = File(
+        p.join(
+          tempHome.path,
+          '.local',
+          'bin',
+          Platform.isWindows ? 'agy.exe' : 'agy',
+        ),
+      )..createSync(recursive: true);
+
+      final ProviderRegistry registry = ProviderRegistry(
+        modelsProbe: noModels,
+        environment: <String, String>{
+          'PATH': '',
+          'HOME': tempHome.path,
+          'USERPROFILE': tempHome.path,
+        },
+      );
+
+      expect(registry.isAvailable('antigravity'), isTrue);
+      final ProviderInfo info = (await registry.list()).firstWhere(
+        (ProviderInfo value) => value.id == 'antigravity',
+      );
+      expect(info.available, isTrue);
+      expect(info.command, 'agy acp');
+      expect(
+        registry.resolveCommand(
+          registry.byId('antigravity')!.commandFor(yolo: false),
+        ),
+        <String>[agy.path, 'acp'],
+      );
+    },
+  );
+
+  test('availability respects daemon-managed PATH overrides', () async {
+    final Directory binDir = await Directory.systemTemp.createTemp(
+      'managed_path_test',
+    );
+    addTearDown(() => binDir.delete(recursive: true));
+    final String exeName = Platform.isWindows
+        ? 'custom-managed-bin.exe'
+        : 'custom-managed-bin';
+    final File binary = File(p.join(binDir.path, exeName))..createSync();
+    String managedPath = '';
+
+    final ProviderRegistry registry = ProviderRegistry(
+      configOverrides: fakeProvider('Managed', <String>['custom-managed-bin']),
+      modelsProbe: noModels,
+      environmentProvider: () => <String, String>{'PATH': managedPath},
+    );
+
+    expect(registry.isAvailable('fake'), isFalse);
+    managedPath = binDir.path;
+    expect(registry.isAvailable('fake'), isTrue);
+    expect(
+      registry.resolveCommand(const <String>['custom-managed-bin', 'acp']),
+      <String>[binary.path, 'acp'],
+    );
+  });
+
   test('config overrides a built-in and adds a custom provider', () async {
     final registry = registryWith(<String, Object?>{
       'providers': <String, Object?>{

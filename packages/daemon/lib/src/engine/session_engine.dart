@@ -1447,7 +1447,9 @@ class SessionEngine {
       questions: questions,
       expired: expired,
     );
-    final List<String> command = spec.commandFor(yolo: session.yolo);
+    final List<String> command = _providers.resolveCommand(
+      spec.commandFor(yolo: session.yolo),
+    );
     return switch (spec.protocol) {
       ProviderProtocol.acp when spec.id == 'freehand' => FreehandClient.spawn(
         command,
@@ -1485,7 +1487,9 @@ class SessionEngine {
       ProviderProtocol.ante => AnteClient.spawn(
         command,
         cwd: session.cwd,
-        catalogCommand: spec.catalogCommand,
+        catalogCommand: spec.catalogCommand == null
+            ? null
+            : _providers.resolveCommand(spec.catalogCommand!),
         environment: environment,
         requestPermission: permissionHandler,
         onTurnStarted: (turnId) => _store.recordAnteTurn(session.id, turnId),

@@ -71,4 +71,52 @@ void main() {
     );
     expect(isExecutableResolvable('goose', <String, String>{}), isFalse);
   });
+
+  test('falls back to ~/.local/bin when executable is not on PATH', () {
+    expect(
+      resolveExecutable(
+        'agy',
+        <String, String>{'PATH': '/usr/bin:/bin', 'HOME': '/Users/alice'},
+        isWindows: false,
+        fileExists: (String path) => path == '/Users/alice/.local/bin/agy',
+      ),
+      '/Users/alice/.local/bin/agy',
+    );
+    expect(
+      resolveExecutable(
+        'agy',
+        <String, String>{'HOME': '/Users/alice'},
+        isWindows: false,
+        fileExists: (String path) => path == '/Users/alice/.local/bin/agy',
+      ),
+      '/Users/alice/.local/bin/agy',
+    );
+    expect(
+      resolveExecutable(
+        'agy',
+        <String, String>{'USERPROFILE': r'C:\Users\alice'},
+        isWindows: true,
+        fileExists: (String path) =>
+            path == r'C:\Users\alice\.local\bin\agy.exe',
+      ),
+      r'C:\Users\alice\.local\bin\agy.exe',
+    );
+  });
+
+  test('PATH takes precedence over ~/.local/bin', () {
+    expect(
+      resolveExecutable(
+        'agy',
+        <String, String>{
+          'PATH': '/opt/homebrew/bin:/usr/bin',
+          'HOME': '/Users/alice',
+        },
+        isWindows: false,
+        fileExists: (String path) =>
+            path == '/opt/homebrew/bin/agy' ||
+            path == '/Users/alice/.local/bin/agy',
+      ),
+      '/opt/homebrew/bin/agy',
+    );
+  });
 }

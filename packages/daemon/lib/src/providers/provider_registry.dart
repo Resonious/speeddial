@@ -28,7 +28,8 @@
 ///     probing. The built-in `omp` provider probes `omp models --json`.
 ///
 /// A provider is `available` when its executable is an absolute path that
-/// exists, or resolves via `PATH`. Unavailable providers are never probed.
+/// exists, or resolves via `PATH` or `~/.local/bin`. Unavailable providers are
+/// never probed.
 library;
 
 import 'dart:async';
@@ -136,7 +137,9 @@ class ProviderRegistry {
     CatalogProbe? catalogProbe,
     Map<String, String>? environment,
     ProviderEnvironmentProvider? environmentProvider,
-  }) : _modelsProbe =
+  }) : _environmentOverride = environment,
+       _environmentProvider = environmentProvider,
+       _modelsProbe =
            modelsProbe ??
            ((List<String> command) => _runModelsCommand(
              command,
@@ -199,6 +202,8 @@ class ProviderRegistry {
   }
 
   late final Map<String, ProviderSpec> _providers;
+  final Map<String, String>? _environmentOverride;
+  final ProviderEnvironmentProvider? _environmentProvider;
   final ModelsProbe _modelsProbe;
   final CatalogProbe _catalogProbe;
 
@@ -257,14 +262,26 @@ class ProviderRegistry {
   ProviderSpec? byId(String id) => _providers[id];
 
   /// Whether the provider's executable can be launched on this host:
-  /// an absolute command that exists, or an executable found on `PATH`.
+  /// an absolute command that exists, or an executable found on `PATH` or in
+  /// `~/.local/bin`.
   bool isAvailable(String id) {
     final spec = _providers[id];
-    return spec != null && _isResolvable(spec.command.first);
+    return spec != null &&
+        isExecutableResolvable(spec.command.first, _environment());
   }
 
-  static bool _isResolvable(String executable) =>
-      isExecutableResolvable(executable, Platform.environment);
+  /// Resolves the executable of [command] against the daemon's effective
+  /// environment (`PATH` plus `~/.local/bin`), returning a command whose first
+  /// element is the resolved path when found.
+  List<String> resolveCommand(List<String> command) {
+    if (command.isEmpty) return command;
+    final String? resolved = resolveExecutable(command.first, _environment());
+    if (resolved == null || resolved == command.first) return command;
+    return <String>[resolved, ...command.skip(1)];
+  }
+
+  Map<String, String> _environment() =>
+      _effectiveEnvironment(_environmentOverride, _environmentProvider);
 
   /// The selectable models for [spec]: the static list when configured,
   /// otherwise a cached or fresh probe of [ProviderSpec.modelsCommand] (or,
@@ -322,8 +339,10 @@ class ProviderRegistry {
     Map<String, String> environment,
   ) async {
     try {
+      final String executable =
+          resolveExecutable(command.first, environment) ?? command.first;
       final result = await Process.run(
-        command.first,
+        executable,
         command.sublist(1),
         environment: environment,
         includeParentEnvironment: false,
@@ -355,8 +374,10 @@ class ProviderRegistry {
     Map<String, String> environment,
   ) async {
     try {
+      final String executable =
+          resolveExecutable(command.first, environment) ?? command.first;
       final result = await Process.run(
-        command.first,
+        executable,
         command.sublist(1),
         environment: environment,
         includeParentEnvironment: false,
