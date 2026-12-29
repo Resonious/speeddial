@@ -55,6 +55,10 @@ class BrowserStore extends ChangeNotifier {
   bool _loading = false;
   bool _streamingPaused = false;
   String? _activeTargetId;
+  bool _lastAutoMobileFit = false;
+  int? _lastMobileWidth;
+  int? _lastMobileHeight;
+  double? _lastDevicePixelRatio;
   int _lastMaxWidth = 1280;
   int _lastMaxHeight = 800;
 
@@ -153,6 +157,10 @@ class BrowserStore extends ChangeNotifier {
     }
     _ensureDaemonListening(daemonId);
     _openDaemonId = daemonId;
+    _lastAutoMobileFit = autoMobileFit;
+    _lastMobileWidth = mobileWidth;
+    _lastMobileHeight = mobileHeight;
+    _lastDevicePixelRatio = devicePixelRatio;
     _loading = true;
     _streamingPaused = false;
     _errors.remove(daemonId);
@@ -258,11 +266,16 @@ class BrowserStore extends ChangeNotifier {
     _streamingPaused = false;
     final String? daemonId = _openDaemonId;
     final String? targetId = _activeTargetId;
-    if (daemonId == null || targetId == null) return;
+    if (daemonId == null) return;
+    if (targetId == null) {
+      await _onDaemonResynced(daemonId);
+      return;
+    }
     try {
       await _subscribeCurrent(daemonId, targetId);
-    } on Object catch (error) {
-      _recordError(daemonId, error);
+    } on Object {
+      // Tab may have been replaced while backgrounded (e.g. daemon restart).
+      await _onDaemonResynced(daemonId);
     }
   }
 
@@ -588,7 +601,13 @@ class BrowserStore extends ChangeNotifier {
             _activeTargetId != null &&
             status.tabs.isNotEmpty &&
             !status.tabs.any((BrowserTab t) => t.id == _activeTargetId)) {
-          _activeTargetId = status.tabs.first.id;
+          final String nextId = status.tabs.first.id;
+          _activeTargetId = nextId;
+          if (!_streamingPaused) {
+            unawaited(
+              _subscribeCurrent(daemonId, nextId).catchError((Object _) {}),
+            );
+          }
         }
         _notify();
       }),
@@ -650,12 +669,48 @@ class BrowserStore extends ChangeNotifier {
 
   Future<void> _onDaemonResynced(String daemonId) async {
     try {
-      await refreshStatus(daemonId);
-      if (_openDaemonId == daemonId &&
-          !_streamingPaused &&
-          _activeTargetId != null) {
-        await _subscribeCurrent(daemonId, _activeTargetId!);
+      final BrowserStatus status = await refreshStatus(daemonId);
+      if (_openDaemonId != daemonId || _streamingPaused) return;
+      if (!status.running || status.tabs.isEmpty) {
+        await openBrowser(
+          daemonId,
+          autoMobileFit: _lastAutoMobileFit,
+          mobileWidth: _lastMobileWidth,
+          mobileHeight: _lastMobileHeight,
+          devicePixelRatio: _lastDevicePixelRatio,
+          maxWidth: _lastMaxWidth,
+          maxHeight: _lastMaxHeight,
+        );
+        return;
       }
+      String chosenId = _activeTargetId ?? status.tabs.first.id;
+      if (!status.tabs.any((BrowserTab t) => t.id == chosenId)) {
+        chosenId = status.attention?.tabId ?? status.tabs.first.id;
+        if (!status.tabs.any((BrowserTab t) => t.id == chosenId)) {
+          chosenId = status.tabs.first.id;
+        }
+        _activeTargetId = chosenId;
+      }
+      final BrowserTab chosenTab = status.tabs.firstWhere(
+        (BrowserTab t) => t.id == chosenId,
+      );
+      if (_lastAutoMobileFit &&
+          !chosenTab.agentActive &&
+          chosenTab.viewportMode != BrowserViewportMode.mobile &&
+          _lastMobileWidth != null &&
+          _lastMobileHeight != null) {
+        final BrowserTab updated = await _clientFor(daemonId)
+            .browserSetViewport(
+              chosenId,
+              mode: BrowserViewportMode.mobile,
+              width: _lastMobileWidth!.clamp(320, 900),
+              height: _lastMobileHeight!.clamp(400, 1400),
+              deviceScaleFactor: (_lastDevicePixelRatio ?? 2.0).clamp(1.0, 2.0),
+            );
+        _replaceTab(daemonId, updated);
+      }
+      await _subscribeCurrent(daemonId, chosenId);
+      _notify();
     } on Object {
       // Transient reconnect failure; next resync retries.
     }

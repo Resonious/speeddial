@@ -83,7 +83,7 @@ class BrowserTabController {
   int _screencastMaxHeight = kBrowserDefaultDesktopHeight;
   Timer? _settleTimer;
   Timer? _agentActiveTimer;
-  bool _capturingCrisp = false;
+  Future<BrowserFrame?>? _inFlightCapture;
   bool _resyncingWindow = false;
   DateTime _lastWindowResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   Future<void> _insertTextQueue = Future<void>.value();
@@ -186,6 +186,7 @@ class BrowserTabController {
         if (frame is Map && frame['parentId'] == null) {
           final String? url = frame['url'] as String?;
           if (url != null && url != _tab.url) {
+            _latestFrame = null;
             _tab = _tab.copyWith(url: url);
             onTabChanged(_tab);
           }
@@ -255,13 +256,14 @@ class BrowserTabController {
       subscriber.onDialog(dialog);
     }
 
-    // If no warm frame is cached yet, grab an immediate screenshot to return in
-    // the RPC response (without pushing a duplicate notification or arming
-    // waitingAck on the new subscriber).
-    if (_latestFrame == null) {
-      await captureStillFrame(crisp: true, excludeClientId: subscriber.clientId);
-    }
-    return _latestFrame;
+    // Always grab a fresh still screenshot after syncing window bounds so a
+    // subscriber never gets stuck on a stale/blank cached frame when opening a
+    // static page (which emits no screencast frames until scrolled).
+    final BrowserFrame? fresh = await captureStillFrame(
+      crisp: true,
+      excludeClientId: subscriber.clientId,
+    );
+    return fresh ?? _latestFrame;
   }
 
   /// Removes a client subscription and stops CDP screencast if none remain.
@@ -325,6 +327,7 @@ class BrowserTabController {
       nextDpr,
       syncWindowBounds: true,
     );
+    _latestFrame = null;
     _tab = _tab.copyWith(
       viewportMode: mode,
       width: nextWidth,
@@ -649,8 +652,29 @@ class BrowserTabController {
     bool crisp = true,
     String? excludeClientId,
   }) async {
-    if (_disposed || _capturingCrisp) return _latestFrame;
-    _capturingCrisp = true;
+    if (_disposed) return _latestFrame;
+    final Future<BrowserFrame?>? inFlight = _inFlightCapture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final Future<BrowserFrame?> capture = _runCaptureStillFrame(
+      crisp: crisp,
+      excludeClientId: excludeClientId,
+    );
+    _inFlightCapture = capture;
+    try {
+      return await capture;
+    } finally {
+      if (identical(_inFlightCapture, capture)) {
+        _inFlightCapture = null;
+      }
+    }
+  }
+
+  Future<BrowserFrame?> _runCaptureStillFrame({
+    required bool crisp,
+    String? excludeClientId,
+  }) async {
     try {
       String format = 'webp';
       Map<String, Object?> result;
@@ -688,8 +712,6 @@ class BrowserTabController {
       return frame;
     } on Object {
       return _latestFrame;
-    } finally {
-      _capturingCrisp = false;
     }
   }
 
