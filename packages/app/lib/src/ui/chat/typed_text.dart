@@ -88,6 +88,7 @@ class TypedText extends StatefulWidget {
     this.caretColor,
     this.typeRate = defaultTypeRate,
     this.eraseRate = defaultEraseRate,
+    this.overflow = TextOverflow.ellipsis,
   });
 
   final String text;
@@ -98,6 +99,7 @@ class TypedText extends StatefulWidget {
   /// Typing pace, in characters a second; backspacing goes faster.
   final double typeRate;
   final double eraseRate;
+  final TextOverflow overflow;
 
   static const double defaultTypeRate = 70;
   static const double defaultEraseRate = 160;
@@ -168,7 +170,8 @@ class _TypedTextState extends State<TypedText>
     final Widget text = Text(
       _typer.visible,
       maxLines: 1,
-      overflow: TextOverflow.ellipsis,
+      softWrap: false,
+      overflow: widget.overflow,
       style: widget.style,
     );
     if (!_typer.busy || caretColor == null) return text;

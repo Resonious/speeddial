@@ -541,6 +541,10 @@ lib/src/ui/shell.dart        responsive shell: >=1000px → three columns (left 
                              reveal the left drawer using its native drag transition.
                              The chat gets a shorter touch slop than the drawer so
                              wide tables and code blocks win sideways drags.
+lib/src/ui/title_marquee.dart horizontal marquee for overflowing single-line top-bar
+                             titles: rests, glides smoothly with soft edge fades, rests
+                             at the tail, and eases back; no ticker or mask when the
+                             title fits or under reduced motion.
 lib/src/ui/flame.dart        hand-painted flame glyph (flickering seamless loop, blaze, small
                              warm ember or blue pilot light; `steady` holds it lit but still;
                              arbitrary custom colors derive HSL root/body/tip/core palettes

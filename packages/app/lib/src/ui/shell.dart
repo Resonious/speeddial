@@ -24,6 +24,7 @@ import 'home/home_pane.dart';
 import 'left/left_rail.dart';
 import 'native_title_bar.dart';
 import 'session_title_dialog.dart';
+import 'title_marquee.dart';
 import 'right/right_panel.dart';
 import 'toast.dart';
 import 'touch_slop.dart';
@@ -1236,15 +1237,26 @@ class _TopBarTitle extends StatelessWidget {
         data.buddies,
       ]),
       builder: (BuildContext context, Widget? _) {
+        final String text = _topBarTitle(data);
+        final TextStyle effectiveStyle =
+            style ?? DefaultTextStyle.of(context).style;
+        final Color caretColor = Theme.of(context).brightness == Brightness.dark
+            ? context.speedDialColors.flameTip
+            : context.speedDialColors.flameRoot;
         final Widget title = KeyedSubtree(
           key: const Key('top-bar-title'),
-          child: TypedText(
-            _topBarTitle(data),
-            key: ValueKey<Object>(_topBarTitleOwner(data)),
-            style: style ?? DefaultTextStyle.of(context).style,
-            caretColor: Theme.of(context).brightness == Brightness.dark
-                ? context.speedDialColors.flameTip
-                : context.speedDialColors.flameRoot,
+          child: TitleMarquee(
+            text: text,
+            style: effectiveStyle,
+            builder: (BuildContext context, bool overflowing) => TypedText(
+              text,
+              key: ValueKey<Object>(_topBarTitleOwner(data)),
+              style: effectiveStyle,
+              caretColor: caretColor,
+              overflow: overflowing
+                  ? TextOverflow.visible
+                  : TextOverflow.ellipsis,
+            ),
           ),
         );
         if (!expandable || data.selection.selectedSessionId == null) {
