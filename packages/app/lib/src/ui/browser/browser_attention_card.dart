@@ -137,7 +137,7 @@ class BrowserAttentionCard extends StatelessWidget {
                     icon: const Icon(Icons.open_in_browser_rounded, size: 16),
                     label: const Text('Open Browser'),
                   ),
-                  if (stillActive && event.attention.blocking)
+                  if (stillActive)
                     OutlinedButton(
                       key: Key('resolve-browser-${event.attention.id}'),
                       onPressed: offline

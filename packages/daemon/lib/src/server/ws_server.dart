@@ -3982,7 +3982,7 @@ class SpeedDialServer {
     final String reason = _requiredString(params, 'reason');
     final String? tabId = params['tabId'] as String?;
     final String? url = params['url'] as String?;
-    final bool blocking = (params['blocking'] as bool?) ?? true;
+    final bool blocking = (params['blocking'] as bool?) ?? false;
     final ({
       BrowserAttention attention,
       Future<({String outcome, String? note})>? completion,
@@ -4365,6 +4365,27 @@ class SpeedDialServer {
       );
     }
     await _emitBrowserAttentionResolved(resolved, outcome: outcome);
+    // For non-blocking handoffs, tapping "Done — Hand back" automatically
+    // resumes the originating session or Buddy with a short confirmation note.
+    if (!resolved.blocking && outcome == 'done') {
+      final String? sessionId = resolved.sessionId;
+      if (sessionId != null && sessionId.isNotEmpty) {
+        final String extra = (params['note'] as String?)?.trim() ?? '';
+        final String resumeText = extra.isEmpty
+            ? 'Browser handoff complete (${resolved.reason}). You can continue.'
+            : 'Browser handoff complete (${resolved.reason}): $extra';
+        final String? buddyId = _buddyIdFromMcpSession(sessionId);
+        try {
+          if (buddyId != null) {
+            await _buddies.sendMessage(buddyId, text: resumeText);
+          } else if (_store.getSession(sessionId) != null) {
+            await _engine.sendMessage(sessionId, resumeText, queue: true);
+          }
+        } on Object {
+          // Best-effort auto-resume; attention is already resolved.
+        }
+      }
+    }
     return <String, Object?>{'ok': true};
   }
 

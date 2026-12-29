@@ -199,16 +199,18 @@ class BrowserStore extends ChangeNotifier {
           mode: BrowserViewportMode.mobile,
           width: mobileWidth.clamp(320, 900),
           height: mobileHeight.clamp(400, 1400),
-          deviceScaleFactor: (devicePixelRatio ?? 2.0).clamp(1.0, 2.5),
+          deviceScaleFactor: (devicePixelRatio ?? 2.0).clamp(1.0, 2.0),
         );
         _replaceTab(daemonId, updated);
       }
 
-      _lastMaxWidth = (maxWidth ?? (autoMobileFit ? 900 : 1440)).clamp(
+      // Keep motion screencast frames compact (~1 Noise chunk on mobile relay)
+      // while post-motion crisp settle frames render at full Retina DPR.
+      _lastMaxWidth = (maxWidth ?? (autoMobileFit ? 480 : 1280)).clamp(
         360,
         2560,
       );
-      _lastMaxHeight = (maxHeight ?? (autoMobileFit ? 1800 : 1200)).clamp(
+      _lastMaxHeight = (maxHeight ?? (autoMobileFit ? 960 : 900)).clamp(
         400,
         2560,
       );
@@ -550,8 +552,8 @@ class BrowserStore extends ChangeNotifier {
           targetId,
           maxWidth: _lastMaxWidth,
           maxHeight: _lastMaxHeight,
-          quality: relay ? 65 : 80,
-          maxFps: relay ? 10 : 20,
+          quality: relay ? 55 : 78,
+          maxFps: relay ? 12 : 20,
         );
     _replaceTab(daemonId, res.tab);
     final BrowserFrame? initialFrame = res.frame;

@@ -292,13 +292,36 @@ void main() {
       isTrue,
     );
 
-    // Pointer tap and insertText reach CDP cleanly.
+    // Pointer tap in mobile mode uses Input.dispatchTouchEvent (never
+    // Emulation.setEmitTouchEventsForMouse, which deadlocks Chrome 145 input).
+    expect(
+      fakeCdp.commands.any(
+        (c) => c.method == 'Emulation.setEmitTouchEventsForMouse',
+      ),
+      isFalse,
+    );
     await client.peer.call('browser.input.pointer', <String, Object?>{
       'targetId': 'target-1',
       'kind': 'tap',
       'x': 120,
       'y': 220,
     });
+    expect(
+      fakeCdp.commands.any(
+        (c) =>
+            c.method == 'Input.dispatchTouchEvent' &&
+            c.params['type'] == 'touchStart',
+      ),
+      isTrue,
+    );
+    expect(
+      fakeCdp.commands.any(
+        (c) =>
+            c.method == 'Input.dispatchTouchEvent' &&
+            c.params['type'] == 'touchEnd',
+      ),
+      isTrue,
+    );
     await client.peer.call('browser.input.insertText', <String, Object?>{
       'targetId': 'target-1',
       'text': 'hello@example.com',

@@ -374,28 +374,45 @@ class BrowserTabController {
   }) async {
     switch (kind) {
       case 'tap':
-        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
-          'type': 'mouseMoved',
-          'x': x,
-          'y': y,
-          'modifiers': modifiers,
-        }, sessionId);
-        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
-          'type': 'mousePressed',
-          'x': x,
-          'y': y,
-          'button': button,
-          'clickCount': clickCount,
-          'modifiers': modifiers,
-        }, sessionId);
-        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
-          'type': 'mouseReleased',
-          'x': x,
-          'y': y,
-          'button': button,
-          'clickCount': clickCount,
-          'modifiers': modifiers,
-        }, sessionId);
+        if (_tab.viewportMode == BrowserViewportMode.mobile) {
+          await _cdp.call('Input.dispatchTouchEvent', <String, Object?>{
+            'type': 'touchStart',
+            'touchPoints': <Map<String, Object?>>[
+              <String, Object?>{'x': x, 'y': y, 'id': 1},
+            ],
+            'modifiers': modifiers,
+          }, sessionId);
+          await _cdp.call('Input.dispatchTouchEvent', <String, Object?>{
+            'type': 'touchEnd',
+            'touchPoints': const <Map<String, Object?>>[],
+            'modifiers': modifiers,
+          }, sessionId);
+        } else {
+          await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+            'type': 'mouseMoved',
+            'x': x,
+            'y': y,
+            'modifiers': modifiers,
+          }, sessionId);
+          await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+            'type': 'mousePressed',
+            'x': x,
+            'y': y,
+            'button': button,
+            'buttons': 1,
+            'clickCount': clickCount,
+            'modifiers': modifiers,
+          }, sessionId);
+          await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+            'type': 'mouseReleased',
+            'x': x,
+            'y': y,
+            'button': button,
+            'buttons': 0,
+            'clickCount': clickCount,
+            'modifiers': modifiers,
+          }, sessionId);
+        }
       case 'contextMenu':
         await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
           'type': 'mouseMoved',
@@ -590,16 +607,22 @@ class BrowserTabController {
       String format = 'webp';
       Map<String, Object?> result;
       try {
-        result = await _cdp.call('Page.captureScreenshot', <String, Object?>{
-          'format': 'webp',
-          'quality': 90,
-        }, sessionId);
+        result = await _cdp
+            .call('Page.captureScreenshot', <String, Object?>{
+              'format': 'webp',
+              'quality': 84,
+              'optimizeForSpeed': true,
+            }, sessionId)
+            .timeout(const Duration(seconds: 4));
       } on Object {
         format = 'jpeg';
-        result = await _cdp.call('Page.captureScreenshot', <String, Object?>{
-          'format': 'jpeg',
-          'quality': 90,
-        }, sessionId);
+        result = await _cdp
+            .call('Page.captureScreenshot', <String, Object?>{
+              'format': 'jpeg',
+              'quality': 86,
+              'optimizeForSpeed': true,
+            }, sessionId)
+            .timeout(const Duration(seconds: 4));
       }
       final String? data = result['data'] as String?;
       if (data == null || data.isEmpty || _disposed) return _latestFrame;
@@ -658,10 +681,6 @@ class BrowserTabController {
       'enabled': isMobile,
       'maxTouchPoints': isMobile ? 5 : 1,
     });
-    await _cdpCallSafe(
-      'Emulation.setEmitTouchEventsForMouse',
-      <String, Object?>{'enabled': isMobile},
-    );
   }
 
   Future<void> _syncScreencast({bool forceRestart = false}) async {

@@ -308,7 +308,7 @@ class _BrowserPaneState extends State<BrowserPane>
           mode: BrowserViewportMode.mobile,
           width: w,
           height: h,
-          deviceScaleFactor: dpr.clamp(1.0, 2.5),
+          deviceScaleFactor: dpr.clamp(1.0, 2.0),
         );
       } else {
         await store.setViewport(
@@ -333,7 +333,7 @@ class _BrowserPaneState extends State<BrowserPane>
     _lastScrollPagePos = pagePos;
     _pendingScrollDx += dx;
     _pendingScrollDy += dy;
-    _scrollFlushTimer ??= Timer(const Duration(milliseconds: 45), () {
+    _scrollFlushTimer ??= Timer(const Duration(milliseconds: 33), () {
       _scrollFlushTimer = null;
       final double sx = _pendingScrollDx;
       final double sy = _pendingScrollDy;
@@ -1047,6 +1047,14 @@ class _BrowserPaneState extends State<BrowserPane>
                           _viewportFocus.requestFocus();
                           _urlFocus.unfocus();
                           final Offset p = toPageCoords(details.localPosition);
+                          // Immediate local ripple feedback while the tap crosses
+                          // the relay round-trip.
+                          _ripplePagePoint = p;
+                          if (reduceMotion) {
+                            _rippleController.value = 1.0;
+                          } else {
+                            _rippleController.forward(from: 0);
+                          }
                           unawaited(
                             store
                                 .sendPointer(kind: 'tap', x: p.dx, y: p.dy)

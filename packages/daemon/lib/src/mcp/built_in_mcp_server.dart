@@ -349,7 +349,7 @@ class BuiltInMcpServer {
     final String? tabId = _optionalString(arguments, 'tabId');
     final String? url = _optionalString(arguments, 'url');
     final Object? rawBlocking = arguments['blocking'];
-    final bool blocking = rawBlocking is bool ? rawBlocking : true;
+    final bool blocking = rawBlocking is bool ? rawBlocking : false;
     final Object? result = await _daemonCall(
       'internal.mcpBrowserRequestAttention',
       <String, Object?>{
@@ -892,9 +892,10 @@ class BuiltInMcpServer {
           'description':
               'Notify the user (including mobile push + in-chat card) when human '
               'action is needed in the shared browser—such as SSO login, 2FA, '
-              'CAPTCHA, or confirming a destructive dashboard action. When '
-              'blocking is true (default), this call waits until the user clicks '
-              'Done or cancels.',
+              'CAPTCHA, or confirming a destructive dashboard action. Defaults '
+              'to non-blocking so you can end your turn without hitting MCP '
+              'tool timeouts; when the user taps "Done — Hand back", SpeedDial '
+              'automatically resumes the session with a follow-up message.',
           'inputSchema': <String, Object?>{
             'type': 'object',
             'properties': <String, Object?>{
@@ -915,7 +916,9 @@ class BuiltInMcpServer {
               'blocking': <String, Object?>{
                 'type': 'boolean',
                 'description':
-                    'When true (default), pause until the user hands the browser back.',
+                    'When true, keep the MCP call open until the user resolves '
+                    'it (may hit harness tool timeouts on long waits). Defaults '
+                    'to false (recommended: end turn and let Done auto-resume).',
               },
             },
             'required': <String>['reason'],
