@@ -18,6 +18,9 @@ const int kBrowserDefaultDesktopWidth = 1280;
 /// Default desktop viewport height in logical CSS pixels.
 const int kBrowserDefaultDesktopHeight = 800;
 
+/// Default logical CSS edge length for tiled compositor tiles.
+const int kBrowserDefaultTileSize = 256;
+
 /// Built-in preset name for the official `chrome-devtools-mcp` server wired to
 /// SpeedDial's shared browser.
 const String kSharedBrowserMcpName = 'Shared Browser';
@@ -478,5 +481,306 @@ class BrowserAgentActivity {
     if (x != null) 'x': x,
     if (y != null) 'y': y,
     if (label != null) 'label': label,
+  };
+}
+
+/// Scroll container metadata emitted in a [BrowserSceneCommit], mirroring a
+/// Chromium `cc::ScrollTree` node so clients can run 120fps local scroll
+/// physics and reconcile smoothly with server commits.
+class BrowserScrollNode {
+  const BrowserScrollNode({
+    required this.id,
+    this.parentId,
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.scrollX,
+    required this.scrollY,
+    required this.maxScrollX,
+    required this.maxScrollY,
+    required this.contentWidth,
+    required this.contentHeight,
+  });
+
+  /// Scroll container identifier (`0` is the root document scroller).
+  final int id;
+  final int? parentId;
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+  final double scrollX;
+  final double scrollY;
+  final double maxScrollX;
+  final double maxScrollY;
+  final double contentWidth;
+  final double contentHeight;
+
+  factory BrowserScrollNode.fromJson(Map<String, Object?> json) =>
+      BrowserScrollNode(
+        id: (json['id']! as num).toInt(),
+        parentId: (json['parentId'] as num?)?.toInt(),
+        x: (json['x'] as num?)?.toDouble() ?? 0,
+        y: (json['y'] as num?)?.toDouble() ?? 0,
+        width: (json['width'] as num?)?.toDouble() ?? 0,
+        height: (json['height'] as num?)?.toDouble() ?? 0,
+        scrollX: (json['scrollX'] as num?)?.toDouble() ?? 0,
+        scrollY: (json['scrollY'] as num?)?.toDouble() ?? 0,
+        maxScrollX: (json['maxScrollX'] as num?)?.toDouble() ?? 0,
+        maxScrollY: (json['maxScrollY'] as num?)?.toDouble() ?? 0,
+        contentWidth: (json['contentWidth'] as num?)?.toDouble() ?? 0,
+        contentHeight: (json['contentHeight'] as num?)?.toDouble() ?? 0,
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    if (parentId != null) 'parentId': parentId,
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+    'scrollX': scrollX,
+    'scrollY': scrollY,
+    'maxScrollX': maxScrollX,
+    'maxScrollY': maxScrollY,
+    'contentWidth': contentWidth,
+    'contentHeight': contentHeight,
+  };
+}
+
+/// Interactive hit-test region in viewport CSS pixels (`touch-action: none`,
+/// `<canvas>`, etc.) that tells clients when a drag must bypass local scroll
+/// prediction and forward raw pointer events straight to Chromium.
+class BrowserHitRegion {
+  const BrowserHitRegion({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    this.scrollNodeId = 0,
+    this.passThrough = true,
+  });
+
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+  final int scrollNodeId;
+  final bool passThrough;
+
+  bool contains(double px, double py) =>
+      px >= x && py >= y && px <= x + width && py <= y + height;
+
+  factory BrowserHitRegion.fromJson(Map<String, Object?> json) =>
+      BrowserHitRegion(
+        x: (json['x'] as num?)?.toDouble() ?? 0,
+        y: (json['y'] as num?)?.toDouble() ?? 0,
+        width: (json['width'] as num?)?.toDouble() ?? 0,
+        height: (json['height'] as num?)?.toDouble() ?? 0,
+        scrollNodeId: (json['scrollNodeId'] as num?)?.toInt() ?? 0,
+        passThrough: (json['passThrough'] as bool?) ?? true,
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+    'scrollNodeId': scrollNodeId,
+    'passThrough': passThrough,
+  };
+}
+
+/// One draw quad inside a [BrowserSceneCommit], mirroring a Chromium
+/// `viz::DrawQuad` (`"tile"` or `"solid"`).
+///
+/// Coordinates are in content CSS pixels for `scrollNodeId >= 0` (translated
+/// by the client's local scroll offset during painting) and in viewport CSS
+/// pixels when `scrollNodeId == -1`.
+class BrowserSceneQuad {
+  const BrowserSceneQuad({
+    required this.kind,
+    this.tileId,
+    this.color,
+    this.scrollNodeId = 0,
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  /// `"tile"` or `"solid"`.
+  final String kind;
+  final String? tileId;
+  final int? color;
+  final int scrollNodeId;
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+
+  factory BrowserSceneQuad.fromJson(Map<String, Object?> json) =>
+      BrowserSceneQuad(
+        kind: (json['kind'] as String?) ?? 'tile',
+        tileId: json['tileId'] as String?,
+        color: (json['color'] as num?)?.toInt(),
+        scrollNodeId: (json['scrollNodeId'] as num?)?.toInt() ?? 0,
+        x: (json['x'] as num?)?.toDouble() ?? 0,
+        y: (json['y'] as num?)?.toDouble() ?? 0,
+        width: (json['width'] as num?)?.toDouble() ?? 0,
+        height: (json['height'] as num?)?.toDouble() ?? 0,
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'kind': kind,
+    if (tileId != null) 'tileId': tileId,
+    if (color != null) 'color': color,
+    'scrollNodeId': scrollNodeId,
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+  };
+}
+
+/// One content-addressed rasterized tile uploaded to a compositor-subscribed
+/// client (`browser.tile`).
+class BrowserTile {
+  const BrowserTile({
+    required this.targetId,
+    required this.tileId,
+    required this.format,
+    required this.width,
+    required this.height,
+    required this.data,
+    this.dpr = 1.0,
+  });
+
+  final String targetId;
+  final String tileId;
+
+  /// Encoded image format: `"webp"`, `"jpeg"`, or `"png"`.
+  final String format;
+
+  /// Raster pixel width.
+  final int width;
+
+  /// Raster pixel height.
+  final int height;
+
+  /// Effective device/zoom scale factor at which this tile was rasterized.
+  final double dpr;
+
+  /// Base64-encoded image bytes.
+  final String data;
+
+  factory BrowserTile.fromJson(Map<String, Object?> json) => BrowserTile(
+    targetId: json['targetId']! as String,
+    tileId: json['tileId']! as String,
+    format: (json['format'] as String?) ?? 'webp',
+    width: (json['width']! as num).toInt(),
+    height: (json['height']! as num).toInt(),
+    dpr: (json['dpr'] as num?)?.toDouble() ?? 1.0,
+    data: json['data']! as String,
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'targetId': targetId,
+    'tileId': tileId,
+    'format': format,
+    'width': width,
+    'height': height,
+    'dpr': dpr,
+    'data': data,
+  };
+}
+
+/// Atomic compositor scene description (`browser.scene`) referencing cached
+/// [BrowserTile]s, scroll container bounds, and pass-through hit regions.
+class BrowserSceneCommit {
+  const BrowserSceneCommit({
+    required this.targetId,
+    required this.seq,
+    required this.viewportWidth,
+    required this.viewportHeight,
+    this.deviceScaleFactor = 1.0,
+    this.pageScale = 1.0,
+    this.backgroundColor = 0xFFFFFFFF,
+    this.scrollNodes = const <BrowserScrollNode>[],
+    this.hitRegions = const <BrowserHitRegion>[],
+    this.quads = const <BrowserSceneQuad>[],
+  });
+
+  final String targetId;
+  final int seq;
+  final int viewportWidth;
+  final int viewportHeight;
+  final double deviceScaleFactor;
+  final double pageScale;
+  final int backgroundColor;
+  final List<BrowserScrollNode> scrollNodes;
+  final List<BrowserHitRegion> hitRegions;
+  final List<BrowserSceneQuad> quads;
+
+  BrowserScrollNode? get rootScrollNode {
+    for (final BrowserScrollNode node in scrollNodes) {
+      if (node.id == 0) return node;
+    }
+    return scrollNodes.isEmpty ? null : scrollNodes.first;
+  }
+
+  factory BrowserSceneCommit.fromJson(Map<String, Object?> json) =>
+      BrowserSceneCommit(
+        targetId: json['targetId']! as String,
+        seq: (json['seq']! as num).toInt(),
+        viewportWidth: (json['viewportWidth']! as num).toInt(),
+        viewportHeight: (json['viewportHeight']! as num).toInt(),
+        deviceScaleFactor: (json['deviceScaleFactor'] as num?)?.toDouble() ?? 1,
+        pageScale: (json['pageScale'] as num?)?.toDouble() ?? 1,
+        backgroundColor:
+            (json['backgroundColor'] as num?)?.toInt() ?? 0xFFFFFFFF,
+        scrollNodes:
+            ((json['scrollNodes'] as List<Object?>?) ?? const <Object?>[])
+                .map(
+                  (Object? raw) => BrowserScrollNode.fromJson(
+                    Map<String, Object?>.from(raw! as Map<Object?, Object?>),
+                  ),
+                )
+                .toList(growable: false),
+        hitRegions:
+            ((json['hitRegions'] as List<Object?>?) ?? const <Object?>[])
+                .map(
+                  (Object? raw) => BrowserHitRegion.fromJson(
+                    Map<String, Object?>.from(raw! as Map<Object?, Object?>),
+                  ),
+                )
+                .toList(growable: false),
+        quads: ((json['quads'] as List<Object?>?) ?? const <Object?>[])
+            .map(
+              (Object? raw) => BrowserSceneQuad.fromJson(
+                Map<String, Object?>.from(raw! as Map<Object?, Object?>),
+              ),
+            )
+            .toList(growable: false),
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'targetId': targetId,
+    'seq': seq,
+    'viewportWidth': viewportWidth,
+    'viewportHeight': viewportHeight,
+    'deviceScaleFactor': deviceScaleFactor,
+    'pageScale': pageScale,
+    'backgroundColor': backgroundColor,
+    'scrollNodes': <Map<String, Object?>>[
+      for (final BrowserScrollNode node in scrollNodes) node.toJson(),
+    ],
+    'hitRegions': <Map<String, Object?>>[
+      for (final BrowserHitRegion region in hitRegions) region.toJson(),
+    ],
+    'quads': <Map<String, Object?>>[
+      for (final BrowserSceneQuad quad in quads) quad.toJson(),
+    ],
   };
 }

@@ -10,11 +10,12 @@ import 'dart:math' as math;
 
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
+import 'browser_compositor_producer.dart';
 import 'browser_focus_hook.dart';
 import 'cdp_client.dart';
 
 /// Callbacks receiving unicast notifications for one subscribed client.
-class BrowserTabSubscriber {
+class BrowserTabSubscriber implements BrowserCompositorSink {
   BrowserTabSubscriber({
     required this.clientId,
     required this.maxWidth,
@@ -27,24 +28,44 @@ class BrowserTabSubscriber {
     required this.onFileChooser,
     required this.onDownload,
     required this.onAgentActivity,
+    this.compositor = false,
+    this.tileSize = kBrowserDefaultTileSize,
+    this.onTile,
+    this.onScene,
   });
 
+  @override
   final String clientId;
   int maxWidth;
   int maxHeight;
+  @override
   int quality;
   int maxFps;
+  @override
+  final bool compositor;
+  @override
+  final int tileSize;
   final void Function(BrowserFrame frame) onFrame;
+  final void Function(BrowserTile tile)? onTile;
+  final void Function(BrowserSceneCommit scene)? onScene;
   final void Function(BrowserInputFocus focus) onInputFocus;
   final void Function(BrowserDialog dialog) onDialog;
   final void Function(BrowserFileChooser chooser) onFileChooser;
   final void Function(BrowserDownload download) onDownload;
   final void Function(BrowserAgentActivity activity) onAgentActivity;
 
+  @override
+  final Set<String> knownTileIds = <String>{};
   BrowserFrame? pendingFrame;
   bool waitingAck = false;
   DateTime lastSentAt = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? paceTimer;
+
+  @override
+  void deliverTile(BrowserTile tile) => onTile?.call(tile);
+
+  @override
+  void deliverScene(BrowserSceneCommit scene) => onScene?.call(scene);
 }
 
 /// Manages one attached CDP page target (`flatten: true`).
@@ -59,7 +80,15 @@ class BrowserTabController {
     this.settleDelay = const Duration(milliseconds: 150),
   }) : _cdp = cdp, // ignore: prefer_initializing_formals
        _tab = initialTab,
-       _windowHeightInset = windowHeightInset ?? _zeroInset;
+       _windowHeightInset = windowHeightInset ?? _zeroInset {
+    _compositor = BrowserCompositorProducer(
+      targetId: targetId,
+      sessionId: sessionId,
+      cdp: _cdp,
+      currentTab: () => _tab,
+      subscribers: () => _subscribers.values,
+    );
+  }
 
   static int _zeroInset() => 0;
 
@@ -69,6 +98,7 @@ class BrowserTabController {
   final void Function(BrowserTab tab) onTabChanged;
   final int Function() _windowHeightInset;
   final Duration settleDelay;
+  late final BrowserCompositorProducer _compositor;
 
   final Map<String, BrowserTabSubscriber> _subscribers =
       <String, BrowserTabSubscriber>{};
@@ -152,6 +182,9 @@ class BrowserTabController {
     for (final BrowserTabSubscriber sub in _subscribers.values) {
       sub.onAgentActivity(activity);
     }
+    _compositor.scheduleVisibleRefresh(
+      delay: const Duration(milliseconds: 140),
+    );
   }
 
   /// Forwards a download event associated with this tab to subscribed clients.
@@ -181,6 +214,7 @@ class BrowserTabController {
         }
         unawaited(_refreshNavigationHistory());
         _scheduleCrispSettle();
+        _compositor.invalidateAll();
       case 'Page.frameNavigated':
         final Object? frame = event.params['frame'];
         if (frame is Map && frame['parentId'] == null) {
@@ -191,6 +225,7 @@ class BrowserTabController {
             onTabChanged(_tab);
           }
           unawaited(_refreshNavigationHistory());
+          _compositor.invalidateAll();
         }
       case 'Page.navigatedWithinDocument':
         final String? url = event.params['url'] as String?;
@@ -199,6 +234,7 @@ class BrowserTabController {
           onTabChanged(_tab);
         }
         unawaited(_refreshNavigationHistory());
+        _compositor.scheduleVisibleRefresh();
       case 'Runtime.bindingCalled':
         if (event.params['name'] == kBrowserFocusBindingName) {
           _handleFocusBinding(event.params['payload'] as String?);
@@ -263,6 +299,9 @@ class BrowserTabController {
       crisp: true,
       excludeClientId: subscriber.clientId,
     );
+    if (subscriber.compositor) {
+      _compositor.onSubscriberAttached(subscriber);
+    }
     return fresh ?? _latestFrame;
   }
 
@@ -294,6 +333,43 @@ class BrowserTabController {
       }
     }
     _tryFlushSubscriber(sub);
+  }
+
+  /// Syncs a compositor client's predicted scroll offset/velocity and optional
+  /// settled pinch scale with Chromium and triggers directional tile prepaint.
+  Future<void> compositorScroll({
+    required int scrollNodeId,
+    required double scrollX,
+    required double scrollY,
+    double velocityX = 0,
+    double velocityY = 0,
+    String phase = 'update',
+    double? pageScale,
+  }) async {
+    await _compositor.handleClientScroll(
+      scrollNodeId: scrollNodeId,
+      scrollX: scrollX,
+      scrollY: scrollY,
+      velocityX: velocityX,
+      velocityY: velocityY,
+      phase: phase,
+      pageScale: pageScale,
+    );
+  }
+
+  /// Records scene acknowledgement and client GPU tile cache evictions.
+  void ackCompositorScene(
+    String clientId, {
+    required int seq,
+    List<String> evictedTileIds = const <String>[],
+  }) {
+    final BrowserTabSubscriber? sub = _subscribers[clientId];
+    if (sub == null) return;
+    _compositor.handleClientAck(
+      sub,
+      seq: seq,
+      evictedTileIds: evictedTileIds,
+    );
   }
 
   /// Resizes the tab's viewport and updates touch emulation.
@@ -338,7 +414,12 @@ class BrowserTabController {
 
     if (_subscribers.isNotEmpty) {
       await _syncScreencast(forceRestart: true);
-      unawaited(captureStillFrame(crisp: true));
+      if (_hasFrameSubscribers) {
+        unawaited(captureStillFrame(crisp: true));
+      }
+      _compositor.invalidateAll();
+    } else {
+      _compositor.invalidateAll(captureImmediately: false);
     }
     return _tab;
   }
@@ -387,6 +468,7 @@ class BrowserTabController {
     }
     await _refreshNavigationHistory();
     _scheduleCrispSettle();
+    _compositor.invalidateAll();
     return _tab;
   }
 
@@ -503,6 +585,9 @@ class BrowserTabController {
         throw DaemonError(-32602, 'Unsupported pointer kind: $kind');
     }
     _scheduleCrispSettle();
+    _compositor.scheduleVisibleRefresh(
+      delay: const Duration(milliseconds: 90),
+    );
   }
 
   /// Dispatches a keyboard event to CDP, serialized with [insertText] so
@@ -532,6 +617,9 @@ class BrowserTabController {
         'modifiers': modifiers,
       }, sessionId);
       _scheduleCrispSettle();
+      _compositor.scheduleVisibleRefresh(
+        delay: const Duration(milliseconds: 90),
+      );
     });
   }
 
@@ -637,6 +725,9 @@ class BrowserTabController {
       }
     }
     _scheduleCrispSettle();
+    _compositor.scheduleVisibleRefresh(
+      delay: const Duration(milliseconds: 90),
+    );
   }
 
   /// Blurs the currently focused element in the page.
@@ -663,6 +754,7 @@ class BrowserTabController {
     }, sessionId);
     _activeDialog = null;
     _scheduleCrispSettle();
+    _compositor.scheduleVisibleRefresh();
   }
 
   /// Supplies uploaded file paths to an intercepted `<input type="file">`.
@@ -675,6 +767,7 @@ class BrowserTabController {
       'files': files,
     }, sessionId);
     _scheduleCrispSettle();
+    _compositor.scheduleVisibleRefresh();
   }
 
   /// Captures a single crisp frame via `Page.captureScreenshot` and fans it
@@ -751,6 +844,7 @@ class BrowserTabController {
     _disposed = true;
     _settleTimer?.cancel();
     _agentActiveTimer?.cancel();
+    _compositor.dispose();
     for (final BrowserTabSubscriber sub in _subscribers.values) {
       sub.paceTimer?.cancel();
     }
@@ -907,6 +1001,12 @@ class BrowserTabController {
     _latestFrame = frame;
     _enqueueFrame(frame);
     _scheduleCrispSettle();
+    if (_compositor.hasCompositorSubscribers &&
+        !_compositor.isClientScrolling) {
+      _compositor.scheduleVisibleRefresh(
+        delay: const Duration(milliseconds: 180),
+      );
+    }
   }
 
   void _scheduleWindowBoundsResync() {
@@ -932,18 +1032,21 @@ class BrowserTabController {
     );
   }
 
+  bool get _hasFrameSubscribers =>
+      _subscribers.values.any((BrowserTabSubscriber s) => !s.compositor);
+
   void _scheduleCrispSettle() {
-    if (_disposed || _subscribers.isEmpty) return;
+    if (_disposed || !_hasFrameSubscribers) return;
     _settleTimer?.cancel();
     _settleTimer = Timer(settleDelay, () {
-      if (_disposed || _subscribers.isEmpty) return;
+      if (_disposed || !_hasFrameSubscribers) return;
       unawaited(captureStillFrame(crisp: true));
     });
   }
 
   void _enqueueFrame(BrowserFrame frame, {String? excludeClientId}) {
     for (final BrowserTabSubscriber sub in _subscribers.values) {
-      if (sub.clientId == excludeClientId) continue;
+      if (sub.clientId == excludeClientId || sub.compositor) continue;
       // Conflated 1-slot mailbox: always retain only the freshest frame.
       sub.pendingFrame = frame;
       _tryFlushSubscriber(sub);

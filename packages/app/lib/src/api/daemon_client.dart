@@ -654,11 +654,30 @@ abstract class DaemonClient {
     required int maxHeight,
     int quality = 70,
     int maxFps = 12,
+    bool compositor = false,
+    int tileSize = kBrowserDefaultTileSize,
   });
 
   Future<void> browserUnsubscribe({String? targetId});
 
   void browserAckFrame(String targetId, int frameId, {int? quality});
+
+  Future<void> browserCompositorScroll(
+    String targetId, {
+    int scrollNodeId = 0,
+    required double scrollX,
+    required double scrollY,
+    double velocityX = 0,
+    double velocityY = 0,
+    String phase = 'update',
+    double? pageScale,
+  });
+
+  void browserCompositorAck(
+    String targetId,
+    int seq, {
+    List<String> evictedTileIds = const <String>[],
+  });
 
   Future<void> browserInputPointer(
     String targetId, {
@@ -710,6 +729,8 @@ abstract class DaemonClient {
 
   Stream<BrowserStatus> get browserStatusUpdates;
   Stream<BrowserFrame> get browserFrames;
+  Stream<BrowserTile> get browserTiles;
+  Stream<BrowserSceneCommit> get browserScenes;
   Stream<BrowserInputFocus> get browserInputFocusUpdates;
   Stream<BrowserDialog> get browserDialogs;
   Stream<BrowserFileChooser> get browserFileChoosers;

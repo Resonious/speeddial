@@ -392,8 +392,11 @@ class RelayConnector {
     if (socket == null || transport == null) return;
     try {
       // Skip wasted zlib CPU on already entropy-coded JPEG/WebP screencast
-      // frames while keeping full zlib compression for JSON-RPC/chat traffic.
-      final bool compress = !textFrame.contains('"method":"browser.frame"');
+      // frames and compositor tiles while keeping full zlib compression for
+      // JSON-RPC/chat traffic.
+      final bool compress =
+          !textFrame.contains('"method":"browser.frame"') &&
+          !textFrame.contains('"method":"browser.tile"');
       final List<Uint8List> packets = transport.encryptTextFrame(
         textFrame,
         compress: compress,

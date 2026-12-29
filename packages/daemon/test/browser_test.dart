@@ -40,6 +40,8 @@ class _FakeCdpServer {
   int screencastStarts = 0;
   int screencastStops = 0;
   int windowHeightInset = 0;
+  bool distinctClipTiles = false;
+  Map<String, Object?>? sceneGeometryOverride;
   bool closed = false;
 
   int get port => _http.port;
@@ -126,7 +128,14 @@ class _FakeCdpServer {
       case 'Page.stopScreencast':
         screencastStops++;
       case 'Page.captureScreenshot':
-        result = <String, Object?>{'data': base64Encode(utf8.encode('CRISP'))};
+        final Object? clip = params['clip'];
+        if (distinctClipTiles && clip is Map) {
+          final String tag =
+              'TILE_${clip['x']}_${clip['y']}_${clip['scale']}';
+          result = <String, Object?>{'data': base64Encode(utf8.encode(tag))};
+        } else {
+          result = <String, Object?>{'data': base64Encode(utf8.encode('CRISP'))};
+        }
       case 'Browser.getWindowForTarget':
         result = <String, Object?>{'windowId': 42};
       case 'Runtime.evaluate':
@@ -135,6 +144,23 @@ class _FakeCdpServer {
           result = <String, Object?>{
             'result': <String, Object?>{'type': 'number', 'value': windowHeightInset},
           };
+        } else if (expr.contains('hitRegions') &&
+            sceneGeometryOverride != null) {
+          result = <String, Object?>{
+            'result': <String, Object?>{
+              'type': 'object',
+              'value': sceneGeometryOverride,
+            },
+          };
+        } else if (expr.startsWith('window.scrollTo(') &&
+            sceneGeometryOverride != null) {
+          final RegExpMatch? m = RegExp(
+            r'left:([\d.]+),top:([\d.]+)',
+          ).firstMatch(expr);
+          if (m != null) {
+            sceneGeometryOverride!['sx'] = double.parse(m.group(1)!);
+            sceneGeometryOverride!['sy'] = double.parse(m.group(2)!);
+          }
         }
     }
 
@@ -965,6 +991,142 @@ void main() {
           .map((c) => c.params['text'] as String)
           .toList();
       expect(otpKeys, equals(<String>['1', '5', '5', '5', '7', '6']));
+    },
+  );
+
+  test(
+    'tiled compositor streams content-addressed tiles, deduplicates, syncs scroll, and re-uploads evicted tiles',
+    () async {
+      fakeCdp.distinctClipTiles = true;
+      fakeCdp.sceneGeometryOverride = <String, Object?>{
+        'vw': 390,
+        'vh': 500,
+        'sx': 0,
+        'sy': 0,
+        'cw': 390,
+        'ch': 1400,
+        'bg': 0xFF0D1117,
+        'hitRegions': <Map<String, Object?>>[
+          <String, Object?>{
+            'x': 20,
+            'y': 100,
+            'width': 200,
+            'height': 150,
+            'scrollNodeId': 0,
+            'passThrough': true,
+          },
+        ],
+      };
+
+      final client = await _connectRpc(server.port);
+      addTearDown(() async {
+        await client.peer.close();
+        await client.ws.close();
+      });
+
+      await client.peer.call('browser.launch');
+      await client.peer.call('browser.setViewport', <String, Object?>{
+        'targetId': 'target-1',
+        'mode': 'mobile',
+        'width': 390,
+        'height': 500,
+        'deviceScaleFactor': 2.0,
+      });
+
+      await client.peer.call('browser.subscribe', <String, Object?>{
+        'targetId': 'target-1',
+        'maxWidth': 480,
+        'maxHeight': 800,
+        'quality': 75,
+        'maxFps': 20,
+        'compositor': true,
+        'tileSize': 256,
+      });
+
+      // Wait for initial visible + prepaint scene commit.
+      for (int i = 0; i < 40; i++) {
+        if (client.notifications.any((n) => n.method == 'browser.scene')) break;
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      final List<BrowserTile> initialTiles = client.notifications
+          .where((n) => n.method == 'browser.tile')
+          .map((n) => BrowserTile.fromJson(n.params))
+          .toList();
+      final List<BrowserSceneCommit> initialScenes = client.notifications
+          .where((n) => n.method == 'browser.scene')
+          .map((n) => BrowserSceneCommit.fromJson(n.params))
+          .toList();
+
+      expect(initialTiles, isNotEmpty);
+      expect(initialScenes, isNotEmpty);
+      // Every uploaded tileId must be unique (deduplicated per client).
+      expect(
+        initialTiles.map((t) => t.tileId).toSet().length,
+        initialTiles.length,
+      );
+      final BrowserSceneCommit firstScene = initialScenes.last;
+      expect(firstScene.backgroundColor, 0xFF0D1117);
+      expect(firstScene.rootScrollNode?.maxScrollY, 900);
+      expect(firstScene.hitRegions, hasLength(1));
+      expect(firstScene.hitRegions.first.passThrough, isTrue);
+
+      // Scroll down via browser.compositor.scroll -> Chromium executes window.scrollTo
+      // and only newly exposed tiles are uploaded (cached tiles are NOT re-sent!).
+      final Set<String> seenIds = initialTiles.map((t) => t.tileId).toSet();
+      client.notifications.clear();
+      await client.peer.call('browser.compositor.scroll', <String, Object?>{
+        'targetId': 'target-1',
+        'scrollNodeId': 0,
+        'scrollX': 0,
+        'scrollY': 600,
+        'velocityY': 800,
+        'phase': 'update',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      expect(
+        fakeCdp.commands.any(
+          (c) =>
+              c.method == 'Runtime.evaluate' &&
+              ((c.params['expression'] as String?) ?? '').contains(
+                'window.scrollTo({left:0.0,top:600.0',
+              ),
+        ),
+        isTrue,
+      );
+      final List<BrowserTile> scrollTiles = client.notifications
+          .where((n) => n.method == 'browser.tile')
+          .map((n) => BrowserTile.fromJson(n.params))
+          .toList();
+      for (final BrowserTile tile in scrollTiles) {
+        expect(seenIds.contains(tile.tileId), isFalse);
+      }
+
+      // Report an evicted tile in browser.compositor.ack -> next scene commit
+      // re-uploads that exact tileId!
+      final String evictedId = initialTiles.first.tileId;
+      client.notifications.clear();
+      await client.peer.call('browser.compositor.ack', <String, Object?>{
+        'targetId': 'target-1',
+        'seq': firstScene.seq,
+        'evictedTileIds': <String>[evictedId],
+      });
+      await client.peer.call('browser.compositor.scroll', <String, Object?>{
+        'targetId': 'target-1',
+        'scrollNodeId': 0,
+        'scrollX': 0,
+        'scrollY': 0,
+        'phase': 'end',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      final List<String> reuploadedIds = client.notifications
+          .where((n) => n.method == 'browser.tile')
+          .map((n) => BrowserTile.fromJson(n.params).tileId)
+          .toList();
+      expect(reuploadedIds, contains(evictedId));
     },
   );
 }

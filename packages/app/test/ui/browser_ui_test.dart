@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
+import 'package:speeddial_app/src/state/browser_store.dart';
 import 'package:speeddial_app/src/theme.dart';
 import 'package:speeddial_app/src/ui/browser/browser_attention_card.dart';
 import 'package:speeddial_app/src/ui/browser/browser_pane.dart';
@@ -64,7 +65,10 @@ void main() {
       await _waitForDecodedFrame(tester, data);
 
       expect(find.byType(BrowserPane), findsOneWidget);
-      expect(find.byType(RawImage), findsOneWidget);
+      expect(
+        find.byKey(const Key('browser-compositor-canvas')),
+        findsOneWidget,
+      );
       // Auto-switched to mobile viewport since no agent was active.
       expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.mobile);
 
@@ -74,10 +78,24 @@ void main() {
       expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.desktop);
 
       // Tap viewport canvas and verify pointer event forwarded.
-      await tester.tap(find.byType(RawImage));
+      await tester.tap(find.byKey(const Key('browser-viewport-gesture')));
       await tester.pump();
       expect(fake.recordedBrowserPointers, isNotEmpty);
       expect(fake.recordedBrowserPointers.last.kind, 'tap');
+
+      // Toggle to classic screencast and back to tiled compositor.
+      await tester.tap(find.byKey(const Key('browser-compositor-toggle')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(find.byKey(const Key('browser-compositor-canvas')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('browser-compositor-toggle')));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(
+        find.byKey(const Key('browser-compositor-canvas')),
+        findsOneWidget,
+      );
 
       // Remote password focus opens native IME bar with obscureText + password hint.
       final String tabId = data.browser.activeTargetId!;
@@ -491,6 +509,161 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 50));
       expect(tester.widget<TextField>(imeFinder).focusNode?.hasFocus, isFalse);
+    },
+  );
+
+  testWidgets(
+    'tiled compositor predicts local 120fps scroll, honors reduced motion and pass-through hit regions, and acks LRU evictions',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(
+        _wrap(data, const BrowserPane(daemonId: 'd1', isMobileLayout: true)),
+      );
+      await tester.runAsync(
+        () => data.browser.openBrowser(
+          'd1',
+          autoMobileFit: true,
+          mobileWidth: 390,
+          mobileHeight: 680,
+        ),
+      );
+      await _waitForDecodedFrame(tester, data);
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        find.byKey(const Key('browser-compositor-canvas')),
+        findsOneWidget,
+      );
+      expect(data.browser.currentScene, isNotNull);
+      expect(fake.recordedBrowserCompositorAcks, isNotEmpty);
+
+      // Fling upward on viewport -> sends browser.compositor.scroll and stops
+      // its momentum ticker cleanly once settled.
+      fake.recordedBrowserCompositorScrolls.clear();
+      await tester.fling(
+        find.byKey(const Key('browser-viewport-gesture')),
+        const Offset(0, -180),
+        900,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.hasRunningAnimations, isFalse);
+      expect(fake.recordedBrowserCompositorScrolls, isNotEmpty);
+      expect(fake.recordedBrowserCompositorScrolls.last.scrollY, greaterThan(0));
+      expect(fake.recordedBrowserCompositorScrolls.last.phase, 'end');
+
+      // Reduced motion: flinging must not start any momentum animation ticker.
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pump();
+
+      await tester.fling(
+        find.byKey(const Key('browser-viewport-gesture')),
+        const Offset(0, -120),
+        1200,
+      );
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+      tester.platformDispatcher.clearAccessibilityFeaturesTestValue();
+      await tester.pump();
+
+      // Inject a scene with a full-viewport pass-through <canvas> hit region ->
+      // dragging must forward raw pointer events instead of local scrolling.
+      final BrowserSceneCommit base = data.browser.currentScene!;
+      fake.emitFakeBrowserScene(
+        BrowserSceneCommit(
+          targetId: base.targetId,
+          seq: base.seq + 1,
+          viewportWidth: base.viewportWidth,
+          viewportHeight: base.viewportHeight,
+          deviceScaleFactor: base.deviceScaleFactor,
+          backgroundColor: base.backgroundColor,
+          scrollNodes: base.scrollNodes,
+          hitRegions: <BrowserHitRegion>[
+            BrowserHitRegion(
+              x: 0,
+              y: 0,
+              width: base.viewportWidth.toDouble(),
+              height: base.viewportHeight.toDouble(),
+              scrollNodeId: 0,
+              passThrough: true,
+            ),
+          ],
+          quads: base.quads,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      fake.recordedBrowserPointers.clear();
+      fake.recordedBrowserCompositorScrolls.clear();
+      await tester.drag(
+        find.byKey(const Key('browser-viewport-gesture')),
+        const Offset(0, -80),
+      );
+      await tester.pump();
+
+      expect(fake.recordedBrowserCompositorScrolls, isEmpty);
+      expect(
+        fake.recordedBrowserPointers.map((p) => p.kind),
+        containsAll(<String>['down', 'move', 'up']),
+      );
+    },
+  );
+
+  testWidgets(
+    'BrowserStore GPU tile cache evicts LRU tiles and reports evictedTileIds in compositor ack',
+    (WidgetTester tester) async {
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+      final BrowserStore smallCacheStore = BrowserStore(
+        clientFor: (_) => fake,
+        maxCachedTiles: 2,
+      );
+      addTearDown(smallCacheStore.dispose);
+
+      await tester.runAsync(() => smallCacheStore.openBrowser('d1'));
+      final String targetId = smallCacheStore.activeTargetId!;
+
+      // Wait for initial fake tiles to decode and trigger LRU evictions (> 2).
+      await tester.runAsync(() async {
+        for (int i = 0; i < 40 && smallCacheStore.tileUploads < 3; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+
+      expect(smallCacheStore.cachedTileCount, lessThanOrEqualTo(2));
+      expect(smallCacheStore.tileUploads, greaterThanOrEqualTo(3));
+
+      // Next scene commit flushes the accumulated evictedTileIds in ack.
+      fake.recordedBrowserCompositorAcks.clear();
+      fake.emitFakeBrowserScene(
+        BrowserSceneCommit(
+          targetId: targetId,
+          seq: 999,
+          viewportWidth: 390,
+          viewportHeight: 680,
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+
+      expect(fake.recordedBrowserCompositorAcks, isNotEmpty);
+      expect(fake.recordedBrowserCompositorAcks.last.seq, 999);
+      expect(
+        fake.recordedBrowserCompositorAcks.last.evictedTileIds,
+        isNotEmpty,
+      );
     },
   );
 }
