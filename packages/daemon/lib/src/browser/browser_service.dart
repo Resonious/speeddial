@@ -53,6 +53,7 @@ class BrowserService {
     String? dataDir,
     this.headless = true,
     this.executableOverride,
+    this.environmentProvider,
     BrowserLauncher? launcher,
     CdpWebSocketConnector? cdpConnector,
     this.settleDelay = const Duration(milliseconds: 150),
@@ -60,7 +61,10 @@ class BrowserService {
   }) : _dataDir = dataDir ?? _defaultBrowserDataDir(),
        _launcher = launcher ?? _launchSystemChromium,
        _cdpConnector = cdpConnector { // ignore: prefer_initializing_formals
-    _executable = _resolveExecutable(executableOverride);
+    _executable = resolveChromiumExecutable(
+      override: executableOverride,
+      extraEnvironment: environmentProvider?.call(),
+    );
     _proxy = CdpLazyProxy(
       ensureChromePort: ensureRunningPort,
       resolveTargetId: _resolveTargetIdForProxy,
@@ -71,6 +75,7 @@ class BrowserService {
   final String _dataDir;
   final bool headless;
   final String? executableOverride;
+  final Map<String, String> Function()? environmentProvider;
   final BrowserLauncher _launcher;
   final CdpWebSocketConnector? _cdpConnector;
   final Duration settleDelay;
@@ -103,21 +108,31 @@ class BrowserService {
   /// [startProxy] has completed).
   String? get cdpProxyUrl => _proxy.url;
 
-  bool get isAvailable => _executable != null;
+  bool get isAvailable {
+    _executable ??= resolveChromiumExecutable(
+      override: executableOverride,
+      extraEnvironment: environmentProvider?.call(),
+    );
+    return _executable != null;
+  }
+
   bool get isRunning => _launched != null && _cdp != null && !_cdp!.isClosed;
 
   /// Current browser status snapshot.
-  BrowserStatus status() => BrowserStatus(
-    available: isAvailable,
-    running: isRunning,
-    executable: _executable,
-    profileId: _profileId,
-    cdpProxyUrl: _proxy.url,
-    tabs: <BrowserTab>[
-      for (final BrowserTabController tab in _tabsByTargetId.values) tab.tab,
-    ],
-    attention: _attentions.isEmpty ? null : _attentions.first.attention,
-  );
+  BrowserStatus status() {
+    final bool available = isAvailable;
+    return BrowserStatus(
+      available: available,
+      running: isRunning,
+      executable: _executable,
+      profileId: _profileId,
+      cdpProxyUrl: _proxy.url,
+      tabs: <BrowserTab>[
+        for (final BrowserTabController tab in _tabsByTargetId.values) tab.tab,
+      ],
+      attention: _attentions.isEmpty ? null : _attentions.first.attention,
+    );
+  }
 
   /// Starts the loopback CDP lazy-proxy (0 MB Chromium overhead until first use).
   Future<void> startProxy() async {
@@ -500,7 +515,10 @@ class BrowserService {
   // -------------------------------------------------------------------------
 
   Future<void> _startBrowserLocked() async {
-    _executable ??= _resolveExecutable(executableOverride);
+    _executable ??= resolveChromiumExecutable(
+      override: executableOverride,
+      extraEnvironment: environmentProvider?.call(),
+    );
     final String? exe = _executable;
     if (exe == null) {
       throw DaemonError(
@@ -774,17 +792,27 @@ class BrowserService {
     }
   }
 
-  static String? _resolveExecutable(String? override) {
-    final String? envOverride =
-        Platform.environment['SPEEDDIAL_BROWSER_EXECUTABLE'];
+  /// Discovers a Chrome/Chromium executable: explicit override, environment
+  /// (`SPEEDDIAL_BROWSER_EXECUTABLE`), PATH, macOS app bundles, and cached
+  /// Playwright / Puppeteer Chromium installs.
+  static String? resolveChromiumExecutable({
+    String? override,
+    Map<String, String>? extraEnvironment,
+    String? homeOverride,
+  }) {
+    final Map<String, String> env = <String, String>{
+      ...Platform.environment,
+      ...?extraEnvironment,
+    };
+    final String? envOverride = env['SPEEDDIAL_BROWSER_EXECUTABLE'];
     for (final String? candidate in <String?>[override, envOverride]) {
       if (candidate != null && candidate.trim().isNotEmpty) {
-        final String resolved = expandTilde(candidate.trim());
-        if (File(resolved).existsSync()) return resolved;
-        final String? onPath = resolveExecutable(
-          resolved,
-          Platform.environment,
+        final String resolved = expandTilde(
+          candidate.trim(),
+          home: homeOverride,
         );
+        if (File(resolved).existsSync()) return resolved;
+        final String? onPath = resolveExecutable(resolved, env);
         if (onPath != null) return onPath;
       }
     }
@@ -798,7 +826,7 @@ class BrowserService {
       'microsoft-edge',
     ];
     for (final String name in pathCandidates) {
-      final String? found = resolveExecutable(name, Platform.environment);
+      final String? found = resolveExecutable(name, env);
       if (found != null) return found;
     }
 
@@ -810,6 +838,84 @@ class BrowserService {
       ];
       for (final String path in macPaths) {
         if (File(path).existsSync()) return path;
+      }
+    }
+
+    final String? home = homeOverride ?? homeDir();
+    if (home != null && home.isNotEmpty) {
+      final String? cached = _findCachedChromium(home);
+      if (cached != null) return cached;
+    }
+    return null;
+  }
+
+  static String? _findCachedChromium(String home) {
+    final List<String> playwrightRoots = <String>[
+      if (Platform.isMacOS) p.join(home, 'Library', 'Caches', 'ms-playwright'),
+      p.join(home, '.cache', 'ms-playwright'),
+    ];
+    for (final String root in playwrightRoots) {
+      final Directory dir = Directory(root);
+      if (!dir.existsSync()) continue;
+      final List<Directory> entries = dir
+          .listSync()
+          .whereType<Directory>()
+          .where((Directory d) => p.basename(d.path).startsWith('chromium-'))
+          .toList()
+        ..sort((Directory a, Directory b) => b.path.compareTo(a.path));
+      for (final Directory entry in entries) {
+        for (final List<String> rel in const <List<String>>[
+          <String>['chrome-linux64', 'chrome'],
+          <String>['chrome-linux', 'chrome'],
+          <String>[
+            'chrome-mac-arm64',
+            'Google Chrome for Testing.app',
+            'Contents',
+            'MacOS',
+            'Google Chrome for Testing',
+          ],
+          <String>[
+            'chrome-mac-arm64',
+            'Chromium.app',
+            'Contents',
+            'MacOS',
+            'Chromium',
+          ],
+          <String>[
+            'chrome-mac',
+            'Chromium.app',
+            'Contents',
+            'MacOS',
+            'Chromium',
+          ],
+          <String>['chrome-win', 'chrome.exe'],
+          <String>['chrome-win64', 'chrome.exe'],
+        ]) {
+          final String candidate = p.joinAll(<String>[entry.path, ...rel]);
+          if (File(candidate).existsSync()) return candidate;
+        }
+      }
+    }
+
+    final Directory puppeteerChrome = Directory(
+      p.join(home, '.cache', 'puppeteer', 'chrome'),
+    );
+    if (puppeteerChrome.existsSync()) {
+      final List<Directory> versions = puppeteerChrome
+          .listSync()
+          .whereType<Directory>()
+          .toList()
+        ..sort((Directory a, Directory b) => b.path.compareTo(a.path));
+      for (final Directory version in versions) {
+        for (final List<String> rel in const <List<String>>[
+          <String>['chrome-linux64', 'chrome'],
+          <String>['chrome-linux', 'chrome'],
+          <String>['chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'],
+          <String>['chrome-win64', 'chrome.exe'],
+        ]) {
+          final String candidate = p.joinAll(<String>[version.path, ...rel]);
+          if (File(candidate).existsSync()) return candidate;
+        }
       }
     }
     return null;

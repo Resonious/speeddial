@@ -726,4 +726,20 @@ void main() {
       isTrue,
     );
   });
+
+  test('resolveChromiumExecutable finds Playwright cached Chromium when absent from PATH', () {
+    final Directory fakeHome = Directory.systemTemp.createTempSync(
+      'speeddial_pw_home_',
+    );
+    addTearDown(() => fakeHome.deleteSync(recursive: true));
+    final File chrome = File(
+      '${fakeHome.path}/.cache/ms-playwright/chromium-1208/chrome-linux64/chrome',
+    )..createSync(recursive: true);
+
+    final String? found = BrowserService.resolveChromiumExecutable(
+      extraEnvironment: const <String, String>{'PATH': ''},
+      homeOverride: fakeHome.path,
+    );
+    expect(found, chrome.path);
+  });
 }

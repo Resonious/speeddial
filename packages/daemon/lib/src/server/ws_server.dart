@@ -261,6 +261,7 @@ class SpeedDialServer {
            BrowserService(
              headless: browserHeadless,
              executableOverride: browserExecutable,
+             environmentProvider: store.daemonEnvironment,
            ),
        _ownsBrowser = browser == null,
        _authToken = authToken, // ignore: prefer_initializing_formals
