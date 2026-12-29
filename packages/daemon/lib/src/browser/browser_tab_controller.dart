@@ -6,6 +6,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:speeddial_protocol/speeddial_protocol.dart';
@@ -516,11 +517,35 @@ class BrowserTabController {
     int modifiers = 0,
   }) {
     final String cdpType = switch (type) {
-      'keyDown' || 'rawKeyDown' => 'rawKeyDown',
+      // CDP `rawKeyDown` ignores `text`; use `keyDown` whenever text is
+      // supplied so printable characters and Enter (`\r`) actually insert.
+      'keyDown' => (text != null && text.isNotEmpty) ? 'keyDown' : 'rawKeyDown',
+      'rawKeyDown' => 'rawKeyDown',
       'keyUp' => 'keyUp',
       'char' => 'char',
       _ => throw DaemonError(-32602, 'Unsupported key type: $type'),
     };
+    // Translate Mac Cmd+A/C/X/Z/Y to Ctrl on Linux/Windows hosts so laptop
+    // editing shortcuts work across OSes.
+    int effectiveModifiers = modifiers;
+    if (!Platform.isMacOS &&
+        (modifiers & 4) != 0 &&
+        (modifiers & 2) == 0 &&
+        key != null &&
+        const <String>{
+          'a',
+          'A',
+          'c',
+          'C',
+          'x',
+          'X',
+          'z',
+          'Z',
+          'y',
+          'Y',
+        }.contains(key)) {
+      effectiveModifiers = (modifiers & ~4) | 2;
+    }
     return _enqueueInput(() async {
       await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
         'type': cdpType,
@@ -529,7 +554,7 @@ class BrowserTabController {
         'text': ?text,
         'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
         'nativeVirtualKeyCode': ?windowsVirtualKeyCode,
-        'modifiers': modifiers,
+        'modifiers': effectiveModifiers,
       }, sessionId);
       _scheduleCrispSettle();
     });

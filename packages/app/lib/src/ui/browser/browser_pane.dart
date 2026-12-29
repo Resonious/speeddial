@@ -560,14 +560,39 @@ class _BrowserPaneState extends State<BrowserPane>
 
     final String? keyName = _cdpKeyName(logical);
     final int? vk = _windowsVirtualKeyCode(logical);
-    final String? char = event is KeyUpEvent ? null : event.character;
+    final String? rawChar = event is KeyUpEvent ? null : event.character;
+    // Strip control chars (e.g. '\x08' Backspace, '\t' Tab) so non-printable
+    // keys dispatch as rawKeyDown, while Enter passes '\r' to insert newlines
+    // in textareas and submit forms.
+    final bool hasShortcutMod = (modifiers & (2 | 4 | 1)) != 0;
+    final bool isEnter =
+        logical == LogicalKeyboardKey.enter ||
+        logical == LogicalKeyboardKey.numpadEnter;
+    String? printableText;
+    if (event is! KeyUpEvent && !hasShortcutMod) {
+      if (isEnter) {
+        printableText = '\r';
+      } else if (rawChar != null &&
+          rawChar.isNotEmpty &&
+          rawChar.codeUnitAt(0) >= 0x20 &&
+          rawChar.codeUnitAt(0) != 0x7F) {
+        printableText = rawChar;
+      }
+    }
 
     unawaited(
       store
           .sendKey(
             type: type,
-            key: keyName ?? (char != null && char.isNotEmpty ? char : null),
-            text: (modifiers & (2 | 4 | 1)) == 0 ? char : null,
+            key:
+                keyName ??
+                (printableText != null && printableText != '\r'
+                    ? printableText
+                    : (logical.keyLabel.length == 1
+                          ? logical.keyLabel
+                          : null)),
+            code: keyName,
+            text: printableText,
             windowsVirtualKeyCode: vk,
             modifiers: modifiers,
           )
@@ -714,10 +739,13 @@ class _BrowserPaneState extends State<BrowserPane>
             .statusOf(widget.daemonId)
             .outOfReach;
         final BrowserAttention? attention = status?.attention;
+        // The bottom IME bar is only needed on mobile touch layouts; desktop /
+        // laptop users type directly into the focused page via hardware keys.
         final bool showImeBar =
-            _manualImeOpen ||
-            (store.inputFocus?.focused ?? false) ||
-            _imeFocus.hasFocus;
+            widget.isMobileLayout &&
+            (_manualImeOpen ||
+                (store.inputFocus?.focused ?? false) ||
+                _imeFocus.hasFocus);
 
         return Material(
           color: scheme.surface,
@@ -1226,6 +1254,13 @@ class _BrowserPaneState extends State<BrowserPane>
                   ..scaleByDouble(_zoomScale, _zoomScale, 1, 1);
 
                 return Listener(
+                  onPointerDown: (_) {
+                    if (offline) return;
+                    if (!_viewportFocus.hasFocus) {
+                      _viewportFocus.requestFocus();
+                    }
+                    _urlFocus.unfocus();
+                  },
                   onPointerSignal: (PointerSignalEvent signal) {
                     if (offline || signal is! PointerScrollEvent) return;
                     final Offset pagePos = screenToPageCoords(

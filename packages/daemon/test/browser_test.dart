@@ -965,6 +965,42 @@ void main() {
           .map((c) => c.params['text'] as String)
           .toList();
       expect(otpKeys, equals(<String>['1', '5', '5', '5', '7', '6']));
+
+      // Desktop hardware typing: keyDown with printable text uses CDP `keyDown`
+      // (so Chrome actually inserts the character), whereas Backspace uses
+      // `rawKeyDown`.
+      fakeCdp.commands.clear();
+      await client.peer.call('browser.input.key', <String, Object?>{
+        'targetId': 'target-1',
+        'type': 'keyDown',
+        'key': 'a',
+        'text': 'a',
+      });
+      await client.peer.call('browser.input.key', <String, Object?>{
+        'targetId': 'target-1',
+        'type': 'keyDown',
+        'key': 'Backspace',
+        'code': 'Backspace',
+        'windowsVirtualKeyCode': 8,
+      });
+      final List<({Object? type, Object? key, Object? text})> keyEvents =
+          fakeCdp.commands
+              .where((c) => c.method == 'Input.dispatchKeyEvent')
+              .map(
+                (c) => (
+                  type: c.params['type'],
+                  key: c.params['key'],
+                  text: c.params['text'],
+                ),
+              )
+              .toList();
+      expect(
+        keyEvents,
+        equals(<({Object? type, Object? key, Object? text})>[
+          (type: 'keyDown', key: 'a', text: 'a'),
+          (type: 'rawKeyDown', key: 'Backspace', text: null),
+        ]),
+      );
     },
   );
 }

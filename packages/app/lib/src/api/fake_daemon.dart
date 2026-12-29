@@ -2979,6 +2979,8 @@ class FakeDaemonClient implements DaemonClient {
   BrowserAttention? _browserAttention;
   final List<({String kind, double x, double y})> recordedBrowserPointers =
       <({String kind, double x, double y})>[];
+  final List<({String type, String? key, String? text})> recordedBrowserKeys =
+      <({String type, String? key, String? text})>[];
   final List<String> recordedBrowserText = <String>[];
 
   @override
@@ -3204,7 +3206,9 @@ class FakeDaemonClient implements DaemonClient {
     String? text,
     int? windowsVirtualKeyCode,
     int modifiers = 0,
-  }) async {}
+  }) async {
+    recordedBrowserKeys.add((type: type, key: key, text: text));
+  }
 
   @override
   Future<void> browserInputInsertText(

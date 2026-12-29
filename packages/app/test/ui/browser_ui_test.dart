@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
 import 'package:speeddial_app/src/scope.dart';
@@ -563,6 +564,41 @@ void main() {
       expect(kinds, contains('move'));
       expect(kinds.last, 'up');
       expect(kinds, isNot(contains('wheel')));
+
+      // Desktop clicking viewport + typing hardware keys forwards keyDown with
+      // printable text directly (without popping the mobile IME bar).
+      final String tabId = data.browser.activeTargetId!;
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'text',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('browser-ime-field')), findsNothing);
+
+      fake.recordedBrowserKeys.clear();
+      await tester.tapAt(center);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+
+      expect(
+        fake.recordedBrowserKeys.any(
+          (k) => k.type == 'keyDown' && k.text == 'a',
+        ),
+        isTrue,
+      );
+      expect(
+        fake.recordedBrowserKeys.any(
+          (k) => k.type == 'keyDown' && k.key == 'Enter' && k.text == '\r',
+        ),
+        isTrue,
+      );
     },
   );
 }
