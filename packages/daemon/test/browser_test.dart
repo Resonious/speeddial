@@ -886,4 +886,67 @@ void main() {
       expect(utf8.decode(base64Decode(receivedAfterGood.first.data)), 'GOOD_PORTRAIT');
     },
   );
+
+  test(
+    'concurrent insertText(replaceAll: true) calls serialize select + insert atomically',
+    () async {
+      final client = await _connectRpc(server.port);
+      addTearDown(() async {
+        await client.peer.close();
+        await client.ws.close();
+      });
+
+      await client.peer.call('browser.launch');
+      fakeCdp.commands.clear();
+
+      // Fire three concurrent replaceAll edits (simulating rapid held backspace).
+      await Future.wait(<Future<Object?>>[
+        client.peer.call('browser.input.insertText', <String, Object?>{
+          'targetId': 'target-1',
+          'text': 'hell',
+          'replaceAll': true,
+        }),
+        client.peer.call('browser.input.insertText', <String, Object?>{
+          'targetId': 'target-1',
+          'text': 'hel',
+          'replaceAll': true,
+        }),
+        client.peer.call('browser.input.insertText', <String, Object?>{
+          'targetId': 'target-1',
+          'text': '',
+          'replaceAll': true,
+        }),
+      ]);
+
+      final List<String> seq = fakeCdp.commands
+          .where(
+            (c) =>
+                (c.method == 'Runtime.evaluate' &&
+                    ((c.params['expression'] as String?) ?? '').contains(
+                      'el.select',
+                    )) ||
+                c.method == 'Input.insertText' ||
+                (c.method == 'Input.dispatchKeyEvent' &&
+                    c.params['type'] == 'rawKeyDown'),
+          )
+          .map((c) {
+            if (c.method == 'Runtime.evaluate') return 'select';
+            if (c.method == 'Input.insertText') {
+              return 'insert:${c.params['text']}';
+            }
+            return 'key:${c.params['key']}';
+          })
+          .toList();
+
+      // Strict alternating select -> write order (never select, select, insert, insert!).
+      expect(seq, equals(<String>[
+        'select',
+        'insert:hell',
+        'select',
+        'insert:hel',
+        'select',
+        'key:Backspace',
+      ]));
+    },
+  );
 }

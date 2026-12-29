@@ -341,4 +341,79 @@ void main() {
       expect(find.byKey(const Key('browser-reset-zoom')), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'IME bar ignores stale remote echoes during rapid held-backspace deletes',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      final String tabId = data.browser.activeTargetId!;
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'text',
+          value: 'hello world',
+          hasValue: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final Finder imeFinder = find.byKey(const Key('browser-ime-field'));
+      expect(imeFinder, findsOneWidget);
+      expect(tester.widget<TextField>(imeFinder).controller?.text, 'hello world');
+
+      // Simulate rapid held-backspace shrinking the string while delayed stale
+      // echoes from earlier edits arrive back from Chrome's focus hook.
+      await tester.enterText(imeFinder, 'hello worl');
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.enterText(imeFinder, 'hello wor');
+      await tester.pump(const Duration(milliseconds: 20));
+
+      // Stale remote echo arrives with the older 'hello worl' value!
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'text',
+          value: 'hello worl',
+          hasValue: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+
+      // Local IME field must keep 'hello wor', NOT revert to 'hello worl'.
+      expect(tester.widget<TextField>(imeFinder).controller?.text, 'hello wor');
+
+      // Delete all the way to empty and verify stale echo still does not undo it.
+      await tester.enterText(imeFinder, '');
+      await tester.pump(const Duration(milliseconds: 20));
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'text',
+          value: 'hello wor',
+          hasValue: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(tester.widget<TextField>(imeFinder).controller?.text, '');
+      expect(fake.recordedBrowserText.last, '');
+    },
+  );
 }

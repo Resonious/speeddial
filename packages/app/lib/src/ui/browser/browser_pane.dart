@@ -46,8 +46,13 @@ class _BrowserPaneState extends State<BrowserPane>
   final TextEditingController _imeController = TextEditingController();
   final FocusNode _imeFocus = FocusNode();
   bool _manualImeOpen = false;
+  bool _wasRemoteFocused = false;
   String? _lastSyncedFocusValue;
   String? _lastSyncedFocusType;
+  String? _lastSyncedFocusPlaceholder;
+  String? _pendingImeText;
+  Future<void>? _imeFlushFuture;
+  DateTime _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _dialogShowing = false;
   String? _handledChooserKey;
@@ -115,6 +120,12 @@ class _BrowserPaneState extends State<BrowserPane>
       _lastActiveTargetId = store.activeTargetId;
       _zoomScale = 1.0;
       _zoomOffset = Offset.zero;
+      _wasRemoteFocused = false;
+      _lastSyncedFocusValue = null;
+      _lastSyncedFocusType = null;
+      _lastSyncedFocusPlaceholder = null;
+      _pendingImeText = null;
+      _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
     }
     final BrowserTab? tab = store.activeTab;
     if (tab != null && !_urlFocus.hasFocus && _urlController.text != tab.url) {
@@ -124,22 +135,40 @@ class _BrowserPaneState extends State<BrowserPane>
     // Sync native IME bar with remote editable focus.
     final BrowserInputFocus? focus = store.inputFocus;
     if (focus != null && focus.focused) {
+      final bool newlyFocused = !_wasRemoteFocused;
+      _wasRemoteFocused = true;
       final bool isPassword = focus.inputType == 'password';
-      if (!isPassword &&
-          (focus.value != _lastSyncedFocusValue ||
-              focus.inputType != _lastSyncedFocusType)) {
+      final bool inputChanged =
+          newlyFocused ||
+          focus.inputType != _lastSyncedFocusType ||
+          focus.placeholder != _lastSyncedFocusPlaceholder;
+      // Never overwrite the local IME field with delayed focus-hook echoes
+      // while the user is actively typing or holding backspace — doing so
+      // undoes deletions and breaks Android key-repeat.
+      final bool recentlyEditedLocally =
+          _imeFlushFuture != null ||
+          _pendingImeText != null ||
+          DateTime.now().difference(_lastLocalImeEditAt) <
+              const Duration(milliseconds: 600);
+
+      if (isPassword) {
+        if (inputChanged) {
+          _lastSyncedFocusType = 'password';
+          _lastSyncedFocusPlaceholder = focus.placeholder;
+          _lastSyncedFocusValue = '';
+          _imeController.clear();
+        }
+      } else if (inputChanged ||
+          (!recentlyEditedLocally && focus.value != _lastSyncedFocusValue)) {
         _lastSyncedFocusValue = focus.value;
         _lastSyncedFocusType = focus.inputType;
+        _lastSyncedFocusPlaceholder = focus.placeholder;
         if (_imeController.text != focus.value) {
           _imeController.value = TextEditingValue(
             text: focus.value,
             selection: TextSelection.collapsed(offset: focus.value.length),
           );
         }
-      } else if (isPassword && _lastSyncedFocusType != 'password') {
-        _lastSyncedFocusType = 'password';
-        _lastSyncedFocusValue = '';
-        _imeController.clear();
       }
       if (widget.isMobileLayout && !_imeFocus.hasFocus && !_urlFocus.hasFocus) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -148,9 +177,14 @@ class _BrowserPaneState extends State<BrowserPane>
           }
         });
       }
-    } else if (!_manualImeOpen) {
-      _lastSyncedFocusValue = null;
-      _lastSyncedFocusType = null;
+    } else {
+      _wasRemoteFocused = false;
+      if (!_manualImeOpen) {
+        _lastSyncedFocusValue = null;
+        _lastSyncedFocusType = null;
+        _lastSyncedFocusPlaceholder = null;
+        _pendingImeText = null;
+      }
     }
 
     // Trigger finite ember click ripple for newly observed agent clicks.
@@ -345,6 +379,39 @@ class _BrowserPaneState extends State<BrowserPane>
           tone: ToastTone.error,
         );
       }
+    }
+  }
+
+  void _queueImeText(BrowserStore store, String text) {
+    final bool isPassword = store.inputFocus?.inputType == 'password';
+    if (!isPassword) {
+      _lastSyncedFocusValue = text;
+    }
+    _lastLocalImeEditAt = DateTime.now();
+    _pendingImeText = text;
+    unawaited(_flushImeQueue(store));
+  }
+
+  Future<void> _flushImeQueue(BrowserStore store) {
+    final Future<void>? existing = _imeFlushFuture;
+    if (existing != null) return existing;
+    final Future<void> run = _drainImeQueue(store);
+    _imeFlushFuture = run;
+    return run;
+  }
+
+  Future<void> _drainImeQueue(BrowserStore store) async {
+    try {
+      while (mounted && _pendingImeText != null) {
+        final String next = _pendingImeText!;
+        _pendingImeText = null;
+        await store.insertText(next, replaceAll: true);
+        _lastLocalImeEditAt = DateTime.now();
+      }
+    } on Object {
+      // Ignore transient send errors; next edit retries cleanly.
+    } finally {
+      _imeFlushFuture = null;
     }
   }
 
@@ -589,50 +656,38 @@ class _BrowserPaneState extends State<BrowserPane>
                     controller: _imeController,
                     focusNode: _imeFocus,
                     inputFocus: store.inputFocus,
-                    onChanged: (String text) {
-                      final bool isPassword =
-                          store.inputFocus?.inputType == 'password';
-                      if (!isPassword) {
-                        _lastSyncedFocusValue = text;
-                      }
-                      unawaited(
-                        store
-                            .insertText(text, replaceAll: true)
-                            .catchError((Object _) {}),
-                      );
-                    },
+                    onChanged: (String text) => _queueImeText(store, text),
                     onSubmit: () {
                       unawaited(
-                        store
-                            .sendKey(
-                              type: 'keyDown',
-                              key: 'Enter',
-                              code: 'Enter',
-                              windowsVirtualKeyCode: 13,
-                            )
-                            .catchError((Object _) {}),
-                      );
-                      unawaited(
-                        store
-                            .sendKey(
-                              type: 'keyUp',
-                              key: 'Enter',
-                              code: 'Enter',
-                              windowsVirtualKeyCode: 13,
-                            )
-                            .catchError((Object _) {}),
+                        _flushImeQueue(store).then((_) async {
+                          await store.sendKey(
+                            type: 'keyDown',
+                            key: 'Enter',
+                            code: 'Enter',
+                            windowsVirtualKeyCode: 13,
+                          );
+                          await store.sendKey(
+                            type: 'keyUp',
+                            key: 'Enter',
+                            code: 'Enter',
+                            windowsVirtualKeyCode: 13,
+                          );
+                        }).catchError((Object _) {}),
                       );
                     },
                     onTab: () {
+                      _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(
+                        0,
+                      );
                       unawaited(
-                        store
-                            .sendKey(
-                              type: 'keyDown',
-                              key: 'Tab',
-                              code: 'Tab',
-                              windowsVirtualKeyCode: 9,
-                            )
-                            .catchError((Object _) {}),
+                        _flushImeQueue(store).then((_) {
+                          return store.sendKey(
+                            type: 'keyDown',
+                            key: 'Tab',
+                            code: 'Tab',
+                            windowsVirtualKeyCode: 9,
+                          );
+                        }).catchError((Object _) {}),
                       );
                     },
                     onPaste: () => _pasteFromClipboard(store),
@@ -1076,6 +1131,11 @@ class _BrowserPaneState extends State<BrowserPane>
                       if (offline) return;
                       _viewportFocus.requestFocus();
                       _urlFocus.unfocus();
+                      // Tapping the page may focus a different input; allow the
+                      // next remote focus event to populate the IME bar.
+                      _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(
+                        0,
+                      );
                       final Offset p = screenToPageCoords(
                         details.localPosition,
                       );

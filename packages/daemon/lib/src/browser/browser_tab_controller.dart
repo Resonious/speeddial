@@ -86,6 +86,7 @@ class BrowserTabController {
   bool _capturingCrisp = false;
   bool _resyncingWindow = false;
   DateTime _lastWindowResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Future<void> _insertTextQueue = Future<void>.value();
   bool _disposed = false;
 
   BrowserTab get tab => _tab;
@@ -530,7 +531,29 @@ class BrowserTabController {
 
   /// Inserts trusted text into the focused element, optionally replacing its
   /// current contents first (used by mobile IME / password autofill).
-  Future<void> insertText(String text, {bool replaceAll = false}) async {
+  ///
+  /// Serialized per tab so rapid `replaceAll: true` edits (such as holding
+  /// backspace on mobile) never interleave `select()` and `insertText()`.
+  Future<void> insertText(String text, {bool replaceAll = false}) {
+    final Completer<void> done = Completer<void>();
+    _insertTextQueue = _insertTextQueue.catchError((Object _) {}).then((
+      _,
+    ) async {
+      if (_disposed) {
+        done.complete();
+        return;
+      }
+      try {
+        await _insertTextLocked(text, replaceAll: replaceAll);
+        done.complete();
+      } on Object catch (error, stackTrace) {
+        done.completeError(error, stackTrace);
+      }
+    });
+    return done.future;
+  }
+
+  Future<void> _insertTextLocked(String text, {bool replaceAll = false}) async {
     if (replaceAll) {
       await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
         'expression': '''
