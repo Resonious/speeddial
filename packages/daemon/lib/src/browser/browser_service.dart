@@ -89,6 +89,7 @@ class BrowserService {
   CdpClient? _cdp;
   StreamSubscription<CdpEvent>? _cdpSub;
   Future<void>? _launching;
+  int? _windowHeightInset;
   bool _disposed = false;
 
   final Map<String, BrowserTabController> _tabsByTargetId =
@@ -209,6 +210,7 @@ class BrowserService {
 
     final LaunchedBrowser? launched = _launched;
     _launched = null;
+    _windowHeightInset = null;
     if (launched != null) {
       try {
         await launched.stop();
@@ -265,6 +267,9 @@ class BrowserService {
       'Target.activateTarget',
       <String, Object?>{'targetId': targetId},
     );
+    if (tab.hasSubscribers) {
+      await tab.syncWindowBounds();
+    }
     return tab.tab;
   }
 
@@ -304,6 +309,14 @@ class BrowserService {
   }) async {
     await ensureRunning();
     final BrowserTabController tab = _requireTab(targetId);
+    try {
+      await _cdp!.call(
+        'Target.activateTarget',
+        <String, Object?>{'targetId': targetId},
+      );
+    } on Object {
+      // Best-effort tab activation before streaming.
+    }
     final BrowserFrame? frame = await tab.subscribe(subscriber);
     return (tab: tab.tab, frame: frame);
   }
@@ -636,6 +649,7 @@ class BrowserService {
       <String, Object?>{'targetId': targetId, 'flatten': true},
     );
     final String sessionId = attached['sessionId']! as String;
+    _windowHeightInset ??= await _measureWindowHeightInset(cdp, sessionId);
     final BrowserTabController controller = BrowserTabController(
       targetId: targetId,
       sessionId: sessionId,
@@ -645,6 +659,7 @@ class BrowserService {
         url: url ?? 'about:blank',
         title: title ?? '',
       ),
+      windowHeightInset: () => _windowHeightInset ?? 0,
       settleDelay: settleDelay,
       onTabChanged: (_) => _emitStatus(),
     );
@@ -652,6 +667,33 @@ class BrowserService {
     _tabsBySessionId[sessionId] = controller;
     await controller.initialize();
     return controller;
+  }
+
+  Future<int> _measureWindowHeightInset(
+    CdpClient cdp,
+    String sessionId,
+  ) async {
+    try {
+      final Map<String, Object?> res = await cdp.call(
+        'Runtime.evaluate',
+        const <String, Object?>{
+          'expression': 'Math.max(0, window.outerHeight - window.innerHeight)',
+          'returnByValue': true,
+          'silent': true,
+        },
+        sessionId,
+      );
+      final Object? resultObj = res['result'];
+      if (resultObj is Map) {
+        final Object? val = resultObj['value'];
+        if (val is num) {
+          return val.round().clamp(0, 300);
+        }
+      }
+    } on Object {
+      // Fake/minimal CDP servers omit Runtime.evaluate results.
+    }
+    return 0;
   }
 
   Future<void> _removeTab(String targetId) async {

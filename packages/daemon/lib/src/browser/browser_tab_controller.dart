@@ -55,14 +55,19 @@ class BrowserTabController {
     required CdpClient cdp,
     required BrowserTab initialTab,
     required this.onTabChanged,
+    int Function()? windowHeightInset,
     this.settleDelay = const Duration(milliseconds: 150),
   }) : _cdp = cdp, // ignore: prefer_initializing_formals
-       _tab = initialTab;
+       _tab = initialTab,
+       _windowHeightInset = windowHeightInset ?? _zeroInset;
+
+  static int _zeroInset() => 0;
 
   final String targetId;
   final String sessionId;
   final CdpClient _cdp;
   final void Function(BrowserTab tab) onTabChanged;
+  final int Function() _windowHeightInset;
   final Duration settleDelay;
 
   final Map<String, BrowserTabSubscriber> _subscribers =
@@ -79,6 +84,8 @@ class BrowserTabController {
   Timer? _settleTimer;
   Timer? _agentActiveTimer;
   bool _capturingCrisp = false;
+  bool _resyncingWindow = false;
+  DateTime _lastWindowResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _disposed = false;
 
   BrowserTab get tab => _tab;
@@ -105,7 +112,15 @@ class BrowserTabController {
       'expression': kBrowserFocusHookScript,
       'silent': true,
     });
-    await _applyViewport(_tab.viewportMode, _tab.width, _tab.height, _tab.deviceScaleFactor);
+    // Do not resize the shared Chromium window when attaching a background tab,
+    // or opening another tab would clobber an active mobile viewer's window.
+    await _applyViewport(
+      _tab.viewportMode,
+      _tab.width,
+      _tab.height,
+      _tab.deviceScaleFactor,
+      syncWindowBounds: false,
+    );
     await _refreshNavigationHistory();
   }
 
@@ -223,6 +238,10 @@ class BrowserTabController {
     existing?.paceTimer?.cancel();
     _subscribers[subscriber.clientId] = subscriber;
 
+    // Sync Chromium's window bounds to this tab's viewport before starting the
+    // screencast so multi-tab switches or reopening an already-mobile tab never
+    // stream a mismatched 1280x800 backing surface.
+    await syncWindowBounds();
     await _syncScreencast();
 
     // Deliver current focus/dialog state if already active.
@@ -298,7 +317,13 @@ class BrowserTabController {
                 (mode == BrowserViewportMode.mobile ? 2.0 : 1.0))
             .clamp(1.0, 3.0);
 
-    await _applyViewport(mode, nextWidth, nextHeight, nextDpr);
+    await _applyViewport(
+      mode,
+      nextWidth,
+      nextHeight,
+      nextDpr,
+      syncWindowBounds: true,
+    );
     _tab = _tab.copyWith(
       viewportMode: mode,
       width: nextWidth,
@@ -660,6 +685,19 @@ class BrowserTabController {
     }
   }
 
+  /// Resizes Chromium's shared window to match this tab's viewport (including
+  /// headless browser chrome height inset) and reapplies device metrics.
+  Future<void> syncWindowBounds() async {
+    if (_disposed) return;
+    await _applyViewport(
+      _tab.viewportMode,
+      _tab.width,
+      _tab.height,
+      _tab.deviceScaleFactor,
+      syncWindowBounds: true,
+    );
+  }
+
   // -------------------------------------------------------------------------
   // Internals
   // -------------------------------------------------------------------------
@@ -668,14 +706,16 @@ class BrowserTabController {
     BrowserViewportMode mode,
     int width,
     int height,
-    double dpr,
-  ) async {
+    double dpr, {
+    required bool syncWindowBounds,
+  }) async {
     final bool isMobile = mode == BrowserViewportMode.mobile;
     // Resize the underlying Chromium window alongside Emulation metrics so
     // Page.screencastFrame always matches the exact emulated portrait/landscape
     // dimensions instead of painting a mobile viewport inside a 1280x800
-    // window backing store.
-    if (!_cdp.isClosed) {
+    // window backing store. Add the measured browser chrome height inset
+    // (~143px in --headless=new) so the inner content area matches [height].
+    if (syncWindowBounds && !_cdp.isClosed) {
       try {
         final Map<String, Object?> win = await _cdp.call(
           'Browser.getWindowForTarget',
@@ -683,9 +723,10 @@ class BrowserTabController {
         );
         final int? windowId = (win['windowId'] as num?)?.toInt();
         if (windowId != null) {
+          final int outerHeight = height + math.max(0, _windowHeightInset());
           await _cdp.call('Browser.setWindowBounds', <String, Object?>{
             'windowId': windowId,
-            'bounds': <String, Object?>{'width': width, 'height': height},
+            'bounds': <String, Object?>{'width': width, 'height': outerHeight},
           });
         }
       } on Object {
@@ -755,6 +796,29 @@ class BrowserTabController {
     }
     final String? data = params['data'] as String?;
     if (data == null || data.isEmpty) return;
+
+    // Guard against Chromium streaming a frame from a mismatched window backing
+    // surface (e.g. 1280x657 landscape when the tab is emulated at 411x720
+    // mobile). Drop the distorted frame, re-sync the window bounds, and keep
+    // the last good frame on screen until the next aligned frame arrives.
+    final Object? rawMeta = params['metadata'];
+    if (rawMeta is Map) {
+      final double? metaW = (rawMeta['deviceWidth'] as num?)?.toDouble();
+      final double? metaH = (rawMeta['deviceHeight'] as num?)?.toDouble();
+      if (metaW != null && metaW > 0 && metaH != null && metaH > 0) {
+        final double expectedAspect = _tab.width / math.max(1, _tab.height);
+        final double actualAspect = metaW / metaH;
+        final double ratio = expectedAspect > actualAspect
+            ? expectedAspect / actualAspect
+            : actualAspect / expectedAspect;
+        if (ratio > 1.15) {
+          _scheduleWindowBoundsResync();
+          _scheduleCrispSettle();
+          return;
+        }
+      }
+    }
+
     final BrowserFrame frame = BrowserFrame(
       targetId: targetId,
       frameId: _nextFrameId++,
@@ -767,6 +831,29 @@ class BrowserTabController {
     _latestFrame = frame;
     _enqueueFrame(frame);
     _scheduleCrispSettle();
+  }
+
+  void _scheduleWindowBoundsResync() {
+    if (_disposed || _resyncingWindow || _subscribers.isEmpty) return;
+    final DateTime now = DateTime.now();
+    if (now.difference(_lastWindowResyncAt) <
+        const Duration(milliseconds: 400)) {
+      return;
+    }
+    _lastWindowResyncAt = now;
+    _resyncingWindow = true;
+    unawaited(
+      Future<void>(() async {
+        try {
+          await syncWindowBounds();
+          if (!_disposed && _subscribers.isNotEmpty) {
+            await _syncScreencast(forceRestart: true);
+          }
+        } finally {
+          _resyncingWindow = false;
+        }
+      }),
+    );
   }
 
   void _scheduleCrispSettle() {

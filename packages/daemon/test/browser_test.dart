@@ -39,6 +39,7 @@ class _FakeCdpServer {
   int _nextSession = 1;
   int screencastStarts = 0;
   int screencastStops = 0;
+  int windowHeightInset = 0;
   bool closed = false;
 
   int get port => _http.port;
@@ -126,6 +127,15 @@ class _FakeCdpServer {
         screencastStops++;
       case 'Page.captureScreenshot':
         result = <String, Object?>{'data': base64Encode(utf8.encode('CRISP'))};
+      case 'Browser.getWindowForTarget':
+        result = <String, Object?>{'windowId': 42};
+      case 'Runtime.evaluate':
+        final String expr = (params['expression'] as String?) ?? '';
+        if (expr.contains('outerHeight - window.innerHeight')) {
+          result = <String, Object?>{
+            'result': <String, Object?>{'type': 'number', 'value': windowHeightInset},
+          };
+        }
     }
 
     if (id != null) {
@@ -614,8 +624,15 @@ void main() {
     );
     await ready.future;
 
-    // Launch + subscribe over the Noise_NK relay.
+    // Launch + switch to mobile viewport + subscribe over the Noise_NK relay.
     await peer.call('browser.launch');
+    await peer.call('browser.setViewport', <String, Object?>{
+      'targetId': 'target-1',
+      'mode': 'mobile',
+      'width': 390,
+      'height': 844,
+      'deviceScaleFactor': 2.0,
+    });
     await peer.call('browser.subscribe', <String, Object?>{
       'targetId': 'target-1',
       'maxWidth': 390,
@@ -765,4 +782,108 @@ void main() {
     );
     expect(found, chrome.path);
   });
+
+  test(
+    'mobile window bounds include chrome inset, ignore background tabs, and drop mismatched screencast frames',
+    () async {
+      fakeCdp.windowHeightInset = 143;
+      final client = await _connectRpc(server.port);
+      addTearDown(() async {
+        await client.peer.close();
+        await client.ws.close();
+      });
+
+      await client.peer.call('browser.launch');
+      await client.peer.call('browser.setViewport', <String, Object?>{
+        'targetId': 'target-1',
+        'mode': 'mobile',
+        'width': 411,
+        'height': 720,
+        'deviceScaleFactor': 2.0,
+      });
+
+      // Verify window bounds included the 143px headless chrome height inset.
+      final boundsCalls = fakeCdp.commands
+          .where((c) => c.method == 'Browser.setWindowBounds')
+          .toList();
+      expect(boundsCalls, isNotEmpty);
+      expect(
+        boundsCalls.last.params['bounds'],
+        equals(<String, Object?>{'width': 411, 'height': 863}),
+      );
+
+      // Creating a second background tab must NOT overwrite the shared window bounds.
+      final int boundsBeforeSecondTab = boundsCalls.length;
+      await client.peer.call('browser.tabs.create', <String, Object?>{
+        'url': 'https://second.example.com',
+      });
+      final int boundsAfterSecondTab = fakeCdp.commands
+          .where((c) => c.method == 'Browser.setWindowBounds')
+          .length;
+      expect(boundsAfterSecondTab, boundsBeforeSecondTab);
+
+      // Subscribe to target-1 and clear initial frame notifications.
+      await client.peer.call('browser.subscribe', <String, Object?>{
+        'targetId': 'target-1',
+        'maxWidth': 480,
+        'maxHeight': 960,
+        'quality': 55,
+        'maxFps': 30,
+      });
+      client.notifications.clear();
+
+      // Emit a bogus landscape screencast frame (1280x657) while target-1 is
+      // mobile (411x720): must be dropped and trigger a window bounds resync.
+      final int boundsBeforeMismatch = fakeCdp.commands
+          .where((c) => c.method == 'Browser.setWindowBounds')
+          .length;
+      fakeCdp.emitEvent(
+        'Page.screencastFrame',
+        <String, Object?>{
+          'sessionId': 1,
+          'data': base64Encode(utf8.encode('BAD_LANDSCAPE')),
+          'metadata': <String, Object?>{
+            'deviceWidth': 1280,
+            'deviceHeight': 657,
+          },
+        },
+        sessionId: 'sid-1',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final List<BrowserFrame> receivedAfterBad = client.notifications
+          .where((n) => n.method == 'browser.frame')
+          .map((n) => BrowserFrame.fromJson(n.params))
+          .where((f) => !f.crisp)
+          .toList();
+      expect(receivedAfterBad, isEmpty);
+      expect(
+        fakeCdp.commands
+            .where((c) => c.method == 'Browser.setWindowBounds')
+            .length,
+        greaterThan(boundsBeforeMismatch),
+      );
+
+      // Emit an aligned portrait frame (411x720): must be forwarded normally.
+      fakeCdp.emitEvent(
+        'Page.screencastFrame',
+        <String, Object?>{
+          'sessionId': 2,
+          'data': base64Encode(utf8.encode('GOOD_PORTRAIT')),
+          'metadata': <String, Object?>{
+            'deviceWidth': 411,
+            'deviceHeight': 720,
+          },
+        },
+        sessionId: 'sid-1',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final List<BrowserFrame> receivedAfterGood = client.notifications
+          .where((n) => n.method == 'browser.frame')
+          .map((n) => BrowserFrame.fromJson(n.params))
+          .where((f) => !f.crisp)
+          .toList();
+      expect(receivedAfterGood, hasLength(1));
+      expect(utf8.decode(base64Decode(receivedAfterGood.first.data)), 'GOOD_PORTRAIT');
+    },
+  );
 }
