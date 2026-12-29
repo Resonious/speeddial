@@ -2049,6 +2049,7 @@ class DaemonStore {
     String sessionId, {
     required int limit,
     int? beforeSeq,
+    int? afterSeq,
     bool transcriptOnly = false,
   }) {
     final String filter = transcriptOnly
@@ -2065,7 +2066,9 @@ class DaemonStore {
           FROM json_each(session_events.json, '$.attachments')
         ))) ELSE json END AS json
       FROM session_events
-      WHERE session_id = ? AND (? IS NULL OR seq < ?)
+      WHERE session_id = ?
+        AND (? IS NULL OR seq < ?)
+        AND (? IS NULL OR seq > ?)
     '''
       '$filter'
       'ORDER BY seq DESC LIMIT ?) '
@@ -2074,7 +2077,15 @@ class DaemonStore {
       'THEN NULL ELSE json END AS json, '
       'length(CAST(json AS BLOB)) AS json_bytes, '
       'substr(json, 1, 64) AS json_prefix FROM history ORDER BY seq DESC',
-      [sessionId, beforeSeq, beforeSeq, limit + 1, _maxHistoryEventBytes],
+      [
+        sessionId,
+        beforeSeq,
+        beforeSeq,
+        afterSeq,
+        afterSeq,
+        limit + 1,
+        _maxHistoryEventBytes,
+      ],
     );
   }
 
@@ -2082,8 +2093,14 @@ class DaemonStore {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) {
-    final rows = _historyRows(sessionId, limit: limit, beforeSeq: beforeSeq);
+    final rows = _historyRows(
+      sessionId,
+      limit: limit,
+      beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
+    );
     final hasMore = rows.length > limit;
     final kept = hasMore ? rows.sublist(0, limit) : rows;
     final events = kept.reversed

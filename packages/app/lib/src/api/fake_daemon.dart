@@ -2359,16 +2359,20 @@ class FakeDaemonClient implements DaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) async {
     _ensureSeeded();
     _requireSession(sessionId);
     final List<SessionEvent> all = List<SessionEvent>.of(
       _history[sessionId] ?? const <SessionEvent>[],
     );
-    // Strictly below beforeSeq (mirrors the daemon's listEvents paging).
-    final List<SessionEvent> filtered = beforeSeq == null
-        ? all
-        : all.where((SessionEvent e) => (e.seq ?? 0) < beforeSeq).toList();
+    // Strictly below beforeSeq and above afterSeq (mirrors daemon listEvents).
+    final List<SessionEvent> filtered = <SessionEvent>[
+      for (final SessionEvent e in all)
+        if ((beforeSeq == null || (e.seq ?? 0) < beforeSeq) &&
+            (afterSeq == null || (e.seq ?? 0) > afterSeq))
+          e,
+    ];
     // The newest `limit` events ascending; hasMore means an older page exists.
     final bool hasMore = filtered.length > limit;
     return (

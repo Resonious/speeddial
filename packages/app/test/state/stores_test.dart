@@ -56,6 +56,7 @@ class _InstrumentedFake extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) {
     historyCalls++;
     if (failHistory) {
@@ -63,7 +64,35 @@ class _InstrumentedFake extends FakeDaemonClient {
         StateError('daemon unreachable'),
       );
     }
-    return super.history(sessionId, limit: limit, beforeSeq: beforeSeq);
+    return super.history(
+      sessionId,
+      limit: limit,
+      beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
+    );
+  }
+}
+
+class _RecordingHistoryFake extends FakeDaemonClient {
+  _RecordingHistoryFake(this.calls)
+    : super(eventDelay: const Duration(milliseconds: 1));
+
+  final List<({int? beforeSeq, int? afterSeq})> calls;
+
+  @override
+  Future<({List<SessionEvent> events, bool hasMore})> history(
+    String sessionId, {
+    int limit = 200,
+    int? beforeSeq,
+    int? afterSeq,
+  }) {
+    calls.add((beforeSeq: beforeSeq, afterSeq: afterSeq));
+    return super.history(
+      sessionId,
+      limit: limit,
+      beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
+    );
   }
 }
 
@@ -75,11 +104,13 @@ class _StalePageFake extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) async {
     final snapshot = await super.history(
       sessionId,
       limit: limit,
       beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
     );
     if (beforeSeq != null) {
       captured.complete();
@@ -219,15 +250,26 @@ class _GatedResyncFake extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) {
     historyCalls++;
     if (!blockHistory) {
-      return super.history(sessionId, limit: limit, beforeSeq: beforeSeq);
+      return super.history(
+        sessionId,
+        limit: limit,
+        beforeSeq: beforeSeq,
+        afterSeq: afterSeq,
+      );
     }
     final Completer<void> gate = Completer<void>();
     _gates.add(gate);
     return gate.future.then(
-      (_) => super.history(sessionId, limit: limit, beforeSeq: beforeSeq),
+      (_) => super.history(
+        sessionId,
+        limit: limit,
+        beforeSeq: beforeSeq,
+        afterSeq: afterSeq,
+      ),
     );
   }
 }
@@ -280,6 +322,7 @@ class _GatedPageFake extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) {
     if (beforeSeq != null) {
       if (failOlderPages) {
@@ -291,11 +334,21 @@ class _GatedPageFake extends FakeDaemonClient {
         _gate ??= Completer<void>();
         final Completer<void> gate = _gate!;
         return gate.future.then(
-          (_) => super.history(sessionId, limit: limit, beforeSeq: beforeSeq),
+          (_) => super.history(
+            sessionId,
+            limit: limit,
+            beforeSeq: beforeSeq,
+            afterSeq: afterSeq,
+          ),
         );
       }
     }
-    return super.history(sessionId, limit: limit, beforeSeq: beforeSeq);
+    return super.history(
+      sessionId,
+      limit: limit,
+      beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
+    );
   }
 }
 
@@ -1668,6 +1721,69 @@ void main() {
         await _flushMicrotasks();
         expect(app.chat.eventsFor(sessionId).first, isA<UserMessageEvent>());
         expect(app.chat.revisionFor(sessionId), fakeRevisions);
+      },
+    );
+
+    test(
+      'resync and retained re-watch fetch incremental afterSeq deltas',
+      () async {
+        final List<({int? beforeSeq, int? afterSeq})> calls =
+            <({int? beforeSeq, int? afterSeq})>[];
+        final _RecordingHistoryFake rec = _RecordingHistoryFake(calls);
+        final ChatStore retainedChat = ChatStore(
+          clientFor: (_) => rec,
+          historyPageSize: 3,
+          retainedSessionLimit: 4,
+        );
+        addTearDown(retainedChat.dispose);
+
+        rec.seedHistory('sess-1', <SessionEvent>[
+          const UserMessageEvent(text: 'one'),
+          const AgentMessageChunkEvent(text: 'reply 1', messageId: 'm1'),
+          const TurnCompleteEvent(stopReason: 'end_turn'),
+        ]);
+
+        retainedChat.watchSession('rec', 'sess-1');
+        await _waitUntil(
+          () => retainedChat.historyStatusFor('sess-1') == HistoryStatus.ready,
+        );
+        expect(calls, hasLength(1));
+        expect(calls.single.afterSeq, isNull);
+        expect(retainedChat.eventsFor('sess-1'), hasLength(3));
+
+        // Reconnect with no missed events sends afterSeq == 3 and receives an
+        // empty delta.
+        rec.triggerResync();
+        await _flushMicrotasks();
+        expect(calls, hasLength(2));
+        expect(calls.last.afterSeq, 3);
+        expect(retainedChat.eventsFor('sess-1'), hasLength(3));
+
+        // Switch away (buffer stays retained) while 5 new events arrive (> 1
+        // page of size 3), then re-watch: resync pages backwards within
+        // (afterSeq: 3, beforeSeq: ...) and appends every new event once.
+        retainedChat.unwatch('sess-1');
+        rec.seedHistory('sess-1', <SessionEvent>[
+          const UserMessageEvent(text: 'two'),
+          const AgentMessageChunkEvent(text: 'a', messageId: 'm2'),
+          const TurnCompleteEvent(stopReason: 'end_turn'),
+          const UserMessageEvent(text: 'three'),
+          const TurnCompleteEvent(stopReason: 'end_turn'),
+        ]);
+        retainedChat.watchSession('rec', 'sess-1');
+        await _waitUntil(
+          () =>
+              !retainedChat.isCatchingUp('sess-1') &&
+              retainedChat.eventsFor('sess-1').length == 8,
+        );
+        expect(calls.sublist(2), <({int? beforeSeq, int? afterSeq})>[
+          (beforeSeq: null, afterSeq: 3),
+          (beforeSeq: 6, afterSeq: 3),
+        ]);
+        expect(
+          retainedChat.eventsFor('sess-1').map((SessionEvent e) => e.seq),
+          <int>[1, 2, 3, 4, 5, 6, 7, 8],
+        );
       },
     );
   });

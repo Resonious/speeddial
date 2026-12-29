@@ -19,14 +19,17 @@ class _FakeNoiseRelayDaemonChannel implements CloseInfoDaemonFrameChannel {
     required this.expectedUri,
     required this.daemonKeyPair,
     required this.onRpcMessage,
+    this.supportCompression = false,
   });
 
   final Uri expectedUri;
   final NoiseKeyPair daemonKeyPair;
   final Map<String, Object?>? Function(Map<String, Object?> request)
   onRpcMessage;
+  final bool supportCompression;
   bool autoPong = true;
   int pingsReceived = 0;
+  int packetsSent = 0;
   int? _closeCode;
   String? _closeReason;
 
@@ -82,8 +85,15 @@ class _FakeNoiseRelayDaemonChannel implements CloseInfoDaemonFrameChannel {
     final NoiseTransport? transport = _transport;
     if (transport == null) {
       try {
-        _responder.readMessage1(data);
-        final reply = _responder.writeMessage2();
+        final Uint8List clientCaps = _responder.readMessage1(data);
+        final bool useZlib =
+            supportCompression &&
+            noiseCompressionSupported &&
+            parseNoiseRelayCapabilities(clientCaps).zlib;
+        final reply = _responder.writeMessage2(
+          encodeNoiseRelayCapabilities(zlib: useZlib),
+        );
+        reply.transport.compressionEnabled = useZlib;
         _transport = reply.transport;
         _toClient.add(reply.message);
       } on NoiseException {
@@ -101,6 +111,7 @@ class _FakeNoiseRelayDaemonChannel implements CloseInfoDaemonFrameChannel {
       for (final Uint8List packet in transport.encryptTextFrame(
         jsonEncode(response),
       )) {
+        packetsSent++;
         _toClient.add(packet);
       }
     }
@@ -355,6 +366,53 @@ void main() {
       expect(store.endpoints.single.isRelay, isTrue);
       expect(store.endpoints.single.displayAddress, addr.displayLabel);
     });
+
+    test(
+      'NoiseRelayFrameChannel negotiates zlib compression with modern daemons',
+      () async {
+        final NoiseKeyPair daemonKeys = NoiseKeyPair.generate();
+        final RelayAddress relayAddr = RelayAddress(
+          publicKey: daemonKeys.publicKey,
+        );
+        late _FakeNoiseRelayDaemonChannel fakeServer;
+
+        final WsDaemonClient client = WsDaemonClient(
+          url: relayAddr.toEndpointUri().toString(),
+          pingInterval: null,
+          channelFactory: (Uri uri) {
+            fakeServer = _FakeNoiseRelayDaemonChannel(
+              expectedUri: relayAddr.clientWebSocketUri(),
+              daemonKeyPair: daemonKeys,
+              supportCompression: true,
+              onRpcMessage: (Map<String, Object?> req) => <String, Object?>{
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': <String, Object?>{
+                  'projects': <Object?>[
+                    <String, Object?>{
+                      'id': 'p1',
+                      'name': 'BigRepo',
+                      'path': '/tmp/${'a' * 140000}',
+                      'addedAt': '2026-01-01T00:00:00Z',
+                      'lastActiveAt': '2026-01-01T00:00:00Z',
+                    },
+                  ],
+                },
+              },
+            );
+            return fakeServer;
+          },
+        );
+        addTearDown(client.dispose);
+
+        await client.connect();
+        final List<Project> projects = await client.listProjects();
+        expect(projects, hasLength(1));
+        expect(projects.single.path.length, 140005);
+        // 140 KB compressible response fits into 1 compressed Noise packet.
+        expect(fakeServer.packetsSent, 1);
+      },
+    );
   });
 
   group('Add daemon relay UI', () {

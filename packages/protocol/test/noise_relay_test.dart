@@ -222,6 +222,152 @@ void main() {
       // Authentic pkt2 succeeds next.
       expect(r2.transport.decryptPacket(pkt2), 'second');
     });
+
+    test('negotiates zlib compression and shrinks large frames', () {
+      expect(noiseCompressionSupported, isTrue);
+      expect(parseNoiseRelayCapabilities(const <int>[]).zlib, isFalse);
+      expect(
+        parseNoiseRelayCapabilities(utf8.encode('unrelated')).zlib,
+        isFalse,
+      );
+      expect(
+        parseNoiseRelayCapabilities(
+          encodeNoiseRelayCapabilities(zlib: true),
+        ).zlib,
+        isTrue,
+      );
+      expect(
+        parseNoiseRelayCapabilities(utf8.encode('sd-caps:future, zlib')).zlib,
+        isTrue,
+      );
+
+      final NoiseKeyPair daemonStatic = NoiseKeyPair.generate();
+      final NoiseNkInitiator initiator = NoiseNkInitiator(
+        remoteStaticPublicKey: daemonStatic.publicKey,
+      );
+      final NoiseNkResponder responder = NoiseNkResponder(
+        localStaticKeyPair: daemonStatic,
+      );
+
+      final Uint8List msg1 = initiator.writeMessage1(
+        encodeNoiseRelayCapabilities(zlib: true),
+      );
+      final Uint8List clientCaps = responder.readMessage1(msg1);
+      final bool useZlib = parseNoiseRelayCapabilities(clientCaps).zlib;
+      expect(useZlib, isTrue);
+
+      final r2 = responder.writeMessage2(
+        encodeNoiseRelayCapabilities(zlib: useZlib),
+      );
+      r2.transport.compressionEnabled = useZlib;
+      final i2 = initiator.readMessage2(r2.message);
+      i2.transport.compressionEnabled =
+          parseNoiseRelayCapabilities(i2.payload).zlib;
+      expect(i2.transport.compressionEnabled, isTrue);
+
+      // Large compressible JSON frame collapses from 4 chunks into 1 small packet.
+      final String hugeJson =
+          '{"events":[${List<String>.filled(2500, '{"type":"agentMessageChunk","text":"hello world ","messageId":"m1"}').join(',')}]}';
+      expect(hugeJson.length, greaterThan(150000));
+      final List<Uint8List> compressedPackets = r2.transport.encryptTextFrame(
+        hugeJson,
+      );
+      expect(compressedPackets, hasLength(1));
+      expect(compressedPackets.single.length, lessThan(4096));
+      expect(i2.transport.decryptPacket(compressedPackets.single), hugeJson);
+
+      // Small frames below kNoiseCompressionMinBytes still round-trip cleanly.
+      final List<Uint8List> smallPackets = i2.transport.encryptTextFrame(
+        '{"ok":true}',
+      );
+      expect(r2.transport.decryptPacket(smallPackets.single), '{"ok":true}');
+
+      // Multi-chunk compressed frame (> 65 KB even after zlib) reassembles cleanly.
+      final StringBuffer highEntropy = StringBuffer();
+      int state = 0x12345678;
+      for (int i = 0; i < 80000; i++) {
+        state = (state * 1664525 + 1013904223) & 0xffffffff;
+        highEntropy.writeCharCode(33 + (state % 90));
+      }
+      final String pseudoRandom = highEntropy.toString();
+      final List<Uint8List> randPackets = i2.transport.encryptTextFrame(
+        pseudoRandom,
+      );
+      expect(randPackets.length, greaterThanOrEqualTo(2));
+      String? decodedRand;
+      for (final Uint8List pkt in randPackets) {
+        decodedRand = r2.transport.decryptPacket(pkt);
+      }
+      expect(decodedRand, pseudoRandom);
+    });
+
+    test('rejects unsolicited compressed frames and oversized decompression', () {
+      final NoiseKeyPair daemonStatic = NoiseKeyPair.generate();
+      final NoiseNkInitiator initiator = NoiseNkInitiator(
+        remoteStaticPublicKey: daemonStatic.publicKey,
+      );
+      final NoiseNkResponder responder = NoiseNkResponder(
+        localStaticKeyPair: daemonStatic,
+      );
+      responder.readMessage1(initiator.writeMessage1());
+      final r2 = responder.writeMessage2();
+      final i2 = initiator.readMessage2(r2.message);
+
+      // Sender enables compression unilaterally; receiver did not negotiate it.
+      i2.transport.compressionEnabled = true;
+      final List<Uint8List> compressed = i2.transport.encryptTextFrame(
+        'A' * 4096,
+      );
+      expect(
+        () => r2.transport.decryptPacket(compressed.single),
+        throwsA(isA<NoiseException>()),
+      );
+
+      // Receiver with tight maxFrameBytes rejects frames that expand past the cap.
+      final NoiseNkInitiator init2 = NoiseNkInitiator(
+        remoteStaticPublicKey: daemonStatic.publicKey,
+      );
+      final NoiseNkResponder resp2 = NoiseNkResponder(
+        localStaticKeyPair: daemonStatic,
+      );
+      resp2.readMessage1(init2.writeMessage1());
+      final r2b = resp2.writeMessage2();
+      final i2b = init2.readMessage2(r2b.message);
+      i2b.transport.compressionEnabled = true;
+      final NoiseTransport tightReceiver = NoiseTransport(
+        sendCipher: NoiseCipherState(),
+        recvCipher: NoiseCipherState(),
+        handshakeHash: r2b.transport.handshakeHash,
+        maxFrameBytes: 2048,
+        compressionEnabled: true,
+      );
+      expect(tightReceiver.maxFrameBytes, 2048);
+
+      // Build a paired tight receiver by matching ciphers directly.
+      final NoiseKeyPair key2 = NoiseKeyPair.generate();
+      final NoiseCipherState sendC = NoiseCipherState(key2.privateKey);
+      final NoiseCipherState recvC = NoiseCipherState(key2.privateKey);
+      final NoiseTransport sender = NoiseTransport(
+        sendCipher: sendC,
+        recvCipher: NoiseCipherState(key2.publicKey),
+        handshakeHash: Uint8List(32),
+        compressionEnabled: true,
+      );
+      final NoiseTransport receiver = NoiseTransport(
+        sendCipher: NoiseCipherState(key2.publicKey),
+        recvCipher: recvC,
+        handshakeHash: Uint8List(32),
+        maxFrameBytes: 1024,
+        compressionEnabled: true,
+      );
+      final List<Uint8List> bomb = sender.encryptTextFrame('Z' * 20000);
+      expect(bomb, hasLength(1));
+      expect(bomb.single.length, lessThan(200));
+      expect(
+        () => receiver.decryptPacket(bomb.single),
+        throwsA(isA<NoiseException>()),
+      );
+    });
   });
 
   group('RelayAddress and RelayPairingLink', () {

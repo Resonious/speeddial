@@ -290,12 +290,14 @@ abstract class DaemonClient {
 
   /// A page of persisted events for a session, ordered by `seq` ascending.
   /// Without [beforeSeq] the latest page (up to [limit]) is returned;
-  /// [hasMore] reports whether an older page exists (callers page backwards
-  /// by passing `beforeSeq = oldestKnownSeq - 1` until it is false).
+  /// [afterSeq] bounds the page strictly above a known sequence for
+  /// incremental catch-up. [hasMore] reports whether an older page exists
+  /// within the requested range.
   Future<({List<SessionEvent> events, bool hasMore})> history(
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   });
 
   /// Resolves a pending permission request; errors `-32002` if unknown/expired.

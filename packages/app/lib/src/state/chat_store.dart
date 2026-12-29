@@ -982,6 +982,7 @@ class ChatStore extends StoreBase {
     final int knownMaxSeq = replaceSaved
         ? (buffer.oldestSeq ?? 0) - 1
         : buffer.maxSeq;
+    final int? afterSeq = !replaceSaved && knownMaxSeq > 0 ? knownMaxSeq : null;
     try {
       final List<List<SessionEvent>> pages = <List<SessionEvent>>[];
       int? beforeSeq;
@@ -996,6 +997,7 @@ class ChatStore extends StoreBase {
                   buffer.sessionId,
                   limit: historyPageSize,
                   beforeSeq: beforeSeq,
+                  afterSeq: afterSeq,
                 ));
         firstPage = null;
         if (client is SavedHistoryClient && !client.isConnected) {

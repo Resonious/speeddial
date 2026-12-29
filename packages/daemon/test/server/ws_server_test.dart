@@ -1419,6 +1419,64 @@ void main() {
           }),
           throwsA(isA<DaemonError>().having((e) => e.code, 'code', -32602)),
         );
+        // Incremental `afterSeq` returns only newer events (empty when caught up).
+        final delta = j(
+          await client.peer.call('sessions.history', <String, Object?>{
+            'sessionId': session.id,
+            'afterSeq': events.length - 3,
+          }),
+        );
+        expect(
+          (delta['events']! as List<Object?>).map((e) => (e! as Map)['seq']),
+          <Object?>[events.length - 2, events.length - 1, events.length],
+        );
+        expect(delta['hasMore'], isFalse);
+        final emptyDelta = j(
+          await client.peer.call('sessions.history', <String, Object?>{
+            'sessionId': session.id,
+            'afterSeq': events.length,
+          }),
+        );
+        expect(emptyDelta['events'], isEmpty);
+        expect(emptyDelta['hasMore'], isFalse);
+        final rangedDelta = j(
+          await client.peer.call('sessions.history', <String, Object?>{
+            'sessionId': session.id,
+            'afterSeq': 4,
+            'beforeSeq': 10,
+            'limit': 3,
+          }),
+        );
+        expect(
+          (rangedDelta['events']! as List<Object?>)
+              .map((e) => (e! as Map)['seq']),
+          <Object?>[7, 8, 9],
+        );
+        expect(rangedDelta['hasMore'], isTrue);
+        // `compact: true` coalesces consecutive chunks while keeping last seq.
+        final compacted = j(
+          await client.peer.call('sessions.history', <String, Object?>{
+            'sessionId': session.id,
+            'compact': true,
+          }),
+        );
+        final compactEvents = compacted['events']! as List<Object?>;
+        expect(compactEvents.length, lessThanOrEqualTo(events.length));
+        expect((compactEvents.last! as Map)['seq'], events.last.seq);
+        await expectLater(
+          client.peer.call('sessions.history', <String, Object?>{
+            'sessionId': session.id,
+            'afterSeq': 'not-an-int',
+          }),
+          throwsA(isA<DaemonError>().having((e) => e.code, 'code', -32602)),
+        );
+        await expectLater(
+          client.peer.call('sessions.history', <String, Object?>{
+            'sessionId': session.id,
+            'compact': 'yes',
+          }),
+          throwsA(isA<DaemonError>().having((e) => e.code, 'code', -32602)),
+        );
         await expectLater(
           client.peer.call('sessions.history', <String, Object?>{
             'sessionId': 'nope',

@@ -472,16 +472,21 @@ class DaemonClient {
   /// `sessions.history` — persisted events of [sessionId] ascending by `seq`.
   ///
   /// Default [limit] is 200 (protocol cap 1000); [beforeSeq] pages further
-  /// back. `hasMore` reports whether an older page exists.
+  /// back and [afterSeq] bounds the page strictly above a known sequence.
+  /// `hasMore` reports whether an older page exists within that range.
   Future<({List<SessionEvent> events, bool hasMore})> history(
     String sessionId, {
     int? limit,
     int? beforeSeq,
+    int? afterSeq,
+    bool compact = false,
   }) async {
     final result = await _peer.call('sessions.history', <String, Object?>{
       'sessionId': sessionId,
       'limit': ?limit,
       'beforeSeq': ?beforeSeq,
+      'afterSeq': ?afterSeq,
+      if (compact) 'compact': true,
     });
     final map = _asMap(result, 'sessions.history');
     final raw = map['events'];

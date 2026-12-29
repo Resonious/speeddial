@@ -2932,6 +2932,16 @@ class SpeedDialServer {
         : 200;
     final rawBefore = params['beforeSeq'];
     final beforeSeq = rawBefore is int ? rawBefore : null;
+    final Object? rawAfter = params['afterSeq'];
+    if (rawAfter != null && rawAfter is! int) {
+      throw DaemonError(_kErrInvalidParams, 'afterSeq must be an integer');
+    }
+    final int? afterSeq = rawAfter as int?;
+    final Object? rawCompact = params['compact'];
+    if (rawCompact != null && rawCompact is! bool) {
+      throw DaemonError(_kErrInvalidParams, 'compact must be a boolean');
+    }
+    final bool compact = rawCompact == true;
     final Object? rawDetail = params['detail'];
     if (rawDetail != null && rawDetail is! String) {
       throw DaemonError(_kErrInvalidParams, 'detail must be a string');
@@ -2949,9 +2959,13 @@ class SpeedDialServer {
       sessionId,
       limit: limit,
       beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
     );
+    final List<SessionEvent> events = compact
+        ? compactHistoryEvents(page.events, preserveFirstSeq: page.hasMore)
+        : page.events;
     return <String, Object?>{
-      'events': page.events
+      'events': events
           .map(
             (event) =>
                 (detail == SessionHistoryDetail.summary

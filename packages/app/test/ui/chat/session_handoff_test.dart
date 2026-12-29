@@ -42,6 +42,7 @@ class _Client extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) async {
     await gates[sessionId]?.future;
     return (

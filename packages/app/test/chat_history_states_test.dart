@@ -44,6 +44,7 @@ class _SavedClient extends FakeDaemonClient implements SavedHistoryClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) {
     historyCalls++;
     return response.future;

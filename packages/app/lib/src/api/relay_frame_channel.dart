@@ -61,8 +61,11 @@ class NoiseRelayFrameChannel implements CloseInfoDaemonFrameChannel {
         onDone: _handleRawDone,
       );
 
-      // Send Noise_NK message 1 (`-> e, es`) as a binary WebSocket frame.
-      final Uint8List msg1 = _initiator.writeMessage1();
+      // Send Noise_NK message 1 (`-> e, es`) as a binary WebSocket frame,
+      // advertising zlib frame compression on runtimes that support it.
+      final Uint8List msg1 = _initiator.writeMessage1(
+        encodeNoiseRelayCapabilities(zlib: noiseCompressionSupported),
+      );
       _raw.add(msg1);
     } on Object catch (error, stackTrace) {
       _fail(error, stackTrace);
@@ -154,6 +157,9 @@ class NoiseRelayFrameChannel implements CloseInfoDaemonFrameChannel {
       try {
         final ({Uint8List payload, NoiseTransport transport}) result =
             _initiator.readMessage2(bytes);
+        result.transport.compressionEnabled =
+            noiseCompressionSupported &&
+            parseNoiseRelayCapabilities(result.payload).zlib;
         _transport = result.transport;
         _startKeepalive();
         if (!_ready.isCompleted) {

@@ -121,6 +121,231 @@ SessionEvent summarizeSessionEvent(SessionEvent event) => switch (event) {
   _ => event,
 };
 
+/// Compacts an ascending `sessions.history` page without changing its logical
+/// timeline or sequence reconciliation invariants.
+///
+/// - Consecutive same-kind (`agentMessageChunk` or `agentThoughtChunk`) deltas
+///   with the same `messageId` coalesce into one event carrying the combined
+///   text and the run's last `seq` and `timestamp`.
+/// - Consecutive `usage` events collapse to the newest one in each run.
+/// - Redundant intermediate snapshots of the same non-legacy tool call
+///   generation (`title.toLowerCase() != "agent"`) or `agentActivity` id are
+///   dropped while keeping the first snapshot (preserving timeline position,
+///   `firstSeq`, and `startedAt`) and the final snapshot (preserving latest
+///   state and `maxSeq`). Immediately adjacent snapshots of the same
+///   `agentActivity` id collapse to the newer snapshot.
+/// - When [preserveFirstSeq] is true (e.g. `hasMore == true`), the first event
+///   in [events] is never merged or dropped so `events.first.seq` remains the
+///   exact `beforeSeq` cursor for loading older pages without duplicates.
+List<SessionEvent> compactHistoryEvents(
+  List<SessionEvent> events, {
+  bool preserveFirstSeq = false,
+}) {
+  if (events.length <= 1) return List<SessionEvent>.of(events);
+
+  // Pass 1: coalesce consecutive same-kind/same-messageId chunks and
+  // consecutive usage ticks.
+  final List<SessionEvent> pass1 = <SessionEvent>[];
+  final int startIndex = preserveFirstSeq ? 1 : 0;
+  if (preserveFirstSeq) pass1.add(events[0]);
+
+  bool? chunkIsMessage;
+  String? chunkMessageId;
+  StringBuffer? chunkText;
+  int? chunkSeq;
+  DateTime? chunkTimestamp;
+
+  void flushChunk() {
+    final StringBuffer? text = chunkText;
+    if (text == null) return;
+    pass1.add(
+      chunkIsMessage!
+          ? AgentMessageChunkEvent(
+              text: text.toString(),
+              messageId: chunkMessageId,
+              seq: chunkSeq,
+              timestamp: chunkTimestamp,
+            )
+          : AgentThoughtChunkEvent(
+              text: text.toString(),
+              messageId: chunkMessageId,
+              seq: chunkSeq,
+              timestamp: chunkTimestamp,
+            ),
+    );
+    chunkIsMessage = null;
+    chunkMessageId = null;
+    chunkText = null;
+    chunkSeq = null;
+    chunkTimestamp = null;
+  }
+
+  for (int i = startIndex; i < events.length; i++) {
+    final SessionEvent event = events[i];
+    switch (event) {
+      case AgentMessageChunkEvent(
+        :final text,
+        :final messageId,
+        :final seq,
+        :final timestamp,
+      ):
+        if (chunkText != null &&
+            chunkIsMessage == true &&
+            chunkMessageId == messageId) {
+          chunkText!.write(text);
+          chunkSeq = seq;
+          chunkTimestamp = timestamp ?? chunkTimestamp;
+        } else {
+          flushChunk();
+          chunkIsMessage = true;
+          chunkMessageId = messageId;
+          chunkText = StringBuffer(text);
+          chunkSeq = seq;
+          chunkTimestamp = timestamp;
+        }
+      case AgentThoughtChunkEvent(
+        :final text,
+        :final messageId,
+        :final seq,
+        :final timestamp,
+      ):
+        if (chunkText != null &&
+            chunkIsMessage == false &&
+            chunkMessageId == messageId) {
+          chunkText!.write(text);
+          chunkSeq = seq;
+          chunkTimestamp = timestamp ?? chunkTimestamp;
+        } else {
+          flushChunk();
+          chunkIsMessage = false;
+          chunkMessageId = messageId;
+          chunkText = StringBuffer(text);
+          chunkSeq = seq;
+          chunkTimestamp = timestamp;
+        }
+      case UsageEvent():
+        flushChunk();
+        if (pass1.isNotEmpty &&
+            pass1.last is UsageEvent &&
+            !(preserveFirstSeq && pass1.length == 1)) {
+          pass1[pass1.length - 1] = event;
+        } else {
+          pass1.add(event);
+        }
+      default:
+        flushChunk();
+        pass1.add(event);
+    }
+  }
+  flushChunk();
+
+  if (pass1.length <= 2) return pass1;
+
+  // Pass 2: drop redundant intermediate toolCall / agentActivity snapshots.
+  final List<bool> keep = List<bool>.filled(pass1.length, true);
+  final Map<String, ({List<int> indices, bool legacy, ToolCallStatus last})>
+  tools = <String, ({List<int> indices, bool legacy, ToolCallStatus last})>{};
+  final Map<String, List<int>> activities = <String, List<int>>{};
+
+  void dropMiddle(List<int> indices, {bool collapseAdjacentPair = false}) {
+    if (indices.length < 2) return;
+    if (collapseAdjacentPair &&
+        indices.length == 2 &&
+        indices[1] == indices[0] + 1 &&
+        !(preserveFirstSeq && indices[0] == 0)) {
+      keep[indices[0]] = false;
+      return;
+    }
+    for (int k = 1; k < indices.length - 1; k++) {
+      final int idx = indices[k];
+      if (preserveFirstSeq && idx == 0) continue;
+      keep[idx] = false;
+    }
+    // After dropping the middle, if first and last were only separated by
+    // dropped middle snapshots of the same activity, check whether any kept
+    // event remains between first and last.
+    if (collapseAdjacentPair &&
+        indices.length > 2 &&
+        !(preserveFirstSeq && indices.first == 0)) {
+      bool hasKeptBetween = false;
+      for (int j = indices.first + 1; j < indices.last; j++) {
+        if (keep[j]) {
+          hasKeptBetween = true;
+          break;
+        }
+      }
+      if (!hasKeptBetween) {
+        keep[indices.first] = false;
+      }
+    }
+  }
+
+  void flushTools() {
+    for (final entry in tools.values) {
+      if (!entry.legacy) dropMiddle(entry.indices);
+    }
+    tools.clear();
+  }
+
+  void flushActivities() {
+    for (final List<int> indices in activities.values) {
+      dropMiddle(indices, collapseAdjacentPair: true);
+    }
+    activities.clear();
+  }
+
+  for (int i = 0; i < pass1.length; i++) {
+    final SessionEvent event = pass1[i];
+    switch (event) {
+      case ToolCallEvent(:final toolCall):
+        final bool isLegacy = toolCall.title.toLowerCase() == 'agent';
+        final existing = tools[toolCall.id];
+        final bool reused =
+            existing != null &&
+            _isTerminalToolStatus(existing.last) &&
+            !_isTerminalToolStatus(toolCall.status);
+        if (existing != null && !reused) {
+          existing.indices.add(i);
+          tools[toolCall.id] = (
+            indices: existing.indices,
+            legacy: existing.legacy || isLegacy,
+            last: toolCall.status,
+          );
+        } else {
+          if (existing != null && !existing.legacy) {
+            dropMiddle(existing.indices);
+          }
+          tools[toolCall.id] = (
+            indices: <int>[i],
+            legacy: isLegacy,
+            last: toolCall.status,
+          );
+        }
+      case AgentActivityEvent(:final activity):
+        (activities[activity.id] ??= <int>[]).add(i);
+      case HistoryRewoundEvent():
+        flushTools();
+        flushActivities();
+      case UserMessageEvent() || TurnCompleteEvent() || SessionErrorEvent():
+        flushTools();
+      default:
+        break;
+    }
+  }
+  flushTools();
+  flushActivities();
+
+  return <SessionEvent>[
+    for (int i = 0; i < pass1.length; i++)
+      if (keep[i]) pass1[i],
+  ];
+}
+
+bool _isTerminalToolStatus(ToolCallStatus status) => switch (status) {
+  ToolCallStatus.pending || ToolCallStatus.running => false,
+  ToolCallStatus.completed || ToolCallStatus.failed => true,
+};
+
 /// A message the user sent to the session.
 class UserMessageEvent extends SessionEvent {
   const UserMessageEvent({

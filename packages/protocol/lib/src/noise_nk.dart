@@ -25,6 +25,10 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:cryptography/dart.dart';
 
+import 'noise_compression.dart';
+
+export 'noise_compression.dart' show noiseCompressionSupported;
+
 /// Noise protocol name (32 ASCII bytes; initializes `h` directly per spec).
 const String kNoiseProtocolName = 'Noise_NK_25519_ChaChaPoly_SHA256';
 
@@ -47,12 +51,59 @@ const int kNoiseMaxChunkPlaintextBytes = 65000;
 /// Maximum reassembled logical text frame size (64 MiB).
 const int kNoiseMaxFrameBytes = 64 * 1024 * 1024;
 
+/// Minimum UTF-8 frame size (bytes) before [NoiseTransport] attempts zlib
+/// compression. Small frames stay uncompressed to avoid header/CPU overhead.
+const int kNoiseCompressionMinBytes = 512;
+
+/// Prefix for SpeedDial relay capability payloads carried inside the Noise_NK
+/// handshake messages. Legacy peers send an empty payload and ignore unknown
+/// payloads, so capability negotiation degrades cleanly to uncompressed frames.
+const String kNoiseRelayCapabilitiesPrefix = 'sd-caps:';
+
+/// Capability token advertising frame-level RFC 1950 zlib compression inside
+/// [NoiseTransport] (signaled by `_kFlagFinalZlib`).
+const String kNoiseRelayCapZlib = 'zlib';
+
+/// Encodes SpeedDial relay transport capabilities for a Noise handshake
+/// payload. Returns an empty buffer when no optional capabilities are enabled
+/// so the handshake matches legacy wire bytes.
+Uint8List encodeNoiseRelayCapabilities({bool zlib = false}) {
+  if (!zlib) return Uint8List(0);
+  return Uint8List.fromList(
+    utf8.encode('$kNoiseRelayCapabilitiesPrefix$kNoiseRelayCapZlib'),
+  );
+}
+
+/// Parses SpeedDial relay transport capabilities from a Noise handshake
+/// payload. Unknown tokens and non-capability payloads are ignored cleanly.
+({bool zlib}) parseNoiseRelayCapabilities(List<int> payload) {
+  if (payload.isEmpty) return (zlib: false);
+  final String decoded;
+  try {
+    decoded = utf8.decode(payload);
+  } on FormatException {
+    return (zlib: false);
+  }
+  if (!decoded.startsWith(kNoiseRelayCapabilitiesPrefix)) {
+    return (zlib: false);
+  }
+  final String rest = decoded.substring(kNoiseRelayCapabilitiesPrefix.length);
+  bool hasZlib = false;
+  for (final String token in rest.split(',')) {
+    if (token.trim() == kNoiseRelayCapZlib) {
+      hasZlib = true;
+    }
+  }
+  return (zlib: hasZlib);
+}
+
 /// Maximum safe nonce value across both 64-bit Dart VM and 53-bit JS numbers.
 const int _kMaxNonce = 0x001fffffffffffff; // 2^53 - 1
 
 const int _kFlagContinuation = 0x00;
 const int _kFlagFinal = 0x01;
 const int _kFlagKeepalive = 0x02;
+const int _kFlagFinalZlib = 0x03;
 
 const DartX25519 _x25519 = DartX25519();
 const DartChacha20 _chachaPoly = DartChacha20.poly1305Aead();
@@ -407,6 +458,7 @@ class NoiseTransport {
     required NoiseCipherState recvCipher,
     required Uint8List handshakeHash,
     this.maxFrameBytes = kNoiseMaxFrameBytes,
+    this.compressionEnabled = false,
   }) : _sendCipher = sendCipher, // ignore: prefer_initializing_formals
        _recvCipher = recvCipher, // ignore: prefer_initializing_formals
        handshakeHash = Uint8List.fromList(handshakeHash);
@@ -420,6 +472,13 @@ class NoiseTransport {
 
   /// Maximum allowed reassembled UTF-8 frame size.
   final int maxFrameBytes;
+
+  /// Whether RFC 1950 zlib compression was negotiated for this transport.
+  /// When true on a runtime with [noiseCompressionSupported], outgoing frames
+  /// >= [kNoiseCompressionMinBytes] that shrink under zlib are compressed
+  /// before chunking and encryption, and inbound `_kFlagFinalZlib` frames are
+  /// accepted.
+  bool compressionEnabled;
 
   final BytesBuilder _reassembly = BytesBuilder(copy: false);
 
@@ -437,17 +496,28 @@ class NoiseTransport {
         _sendCipher.encryptWithAd(_emptyBytes, const <int>[_kFlagFinal]),
       ];
     }
+    Uint8List wireBytes = utf8Bytes;
+    int finalFlag = _kFlagFinal;
+    if (compressionEnabled &&
+        noiseCompressionSupported &&
+        utf8Bytes.length >= kNoiseCompressionMinBytes) {
+      final Uint8List compressed = compressNoisePayload(utf8Bytes);
+      if (compressed.length < utf8Bytes.length) {
+        wireBytes = compressed;
+        finalFlag = _kFlagFinalZlib;
+      }
+    }
     final List<Uint8List> packets = <Uint8List>[];
     int offset = 0;
-    while (offset < utf8Bytes.length) {
+    while (offset < wireBytes.length) {
       final int end = min(
         offset + kNoiseMaxChunkPlaintextBytes,
-        utf8Bytes.length,
+        wireBytes.length,
       );
-      final bool isFinal = end == utf8Bytes.length;
+      final bool isFinal = end == wireBytes.length;
       final Uint8List chunk = Uint8List(1 + (end - offset));
-      chunk[0] = isFinal ? _kFlagFinal : _kFlagContinuation;
-      chunk.setRange(1, chunk.length, utf8Bytes, offset);
+      chunk[0] = isFinal ? finalFlag : _kFlagContinuation;
+      chunk.setRange(1, chunk.length, wireBytes, offset);
       packets.add(_sendCipher.encryptWithAd(_emptyBytes, chunk));
       offset = end;
     }
@@ -473,8 +543,17 @@ class NoiseTransport {
     if (flag == _kFlagKeepalive) {
       return null;
     }
-    if (flag != _kFlagContinuation && flag != _kFlagFinal) {
+    if (flag != _kFlagContinuation &&
+        flag != _kFlagFinal &&
+        flag != _kFlagFinalZlib) {
       throw NoiseException('Unknown transport chunk flag: $flag');
+    }
+    if (flag == _kFlagFinalZlib &&
+        (!compressionEnabled || !noiseCompressionSupported)) {
+      _reassembly.clear();
+      throw const NoiseException(
+        'Compressed transport frame received without negotiated compression',
+      );
     }
     final int payloadLen = plain.length - 1;
     if (_reassembly.length + payloadLen > maxFrameBytes) {
@@ -487,7 +566,14 @@ class NoiseTransport {
     if (flag == _kFlagContinuation) {
       return null;
     }
-    final Uint8List complete = _reassembly.takeBytes();
+    Uint8List complete = _reassembly.takeBytes();
+    if (flag == _kFlagFinalZlib) {
+      try {
+        complete = decompressNoisePayload(complete, maxBytes: maxFrameBytes);
+      } on FormatException catch (error) {
+        throw NoiseException('Invalid compressed frame: ${error.message}');
+      }
+    }
     try {
       return utf8.decode(complete);
     } on FormatException catch (error) {

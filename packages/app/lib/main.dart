@@ -37,6 +37,9 @@ Future<void> main(List<String> args) async {
       connections: connections,
       selection: SelectionStore(),
       embeddedDaemon: embedded,
+      // Retain recently opened session buffers in memory so switching back
+      // catches up via an `afterSeq` delta instead of re-downloading history.
+      chatRetainedSessionLimit: 10,
     );
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       companionSync = CompanionEndpointSync();

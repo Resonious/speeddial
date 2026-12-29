@@ -39,6 +39,7 @@ class _GatedFake extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) async {
     if (failHistory) throw StateError('daemon unreachable');
     if (blockHistory) {
@@ -46,7 +47,12 @@ class _GatedFake extends FakeDaemonClient {
       _gates.add(gate);
       await gate.future;
     }
-    return super.history(sessionId, limit: limit, beforeSeq: beforeSeq);
+    return super.history(
+      sessionId,
+      limit: limit,
+      beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
+    );
   }
 
   void releaseHistory() {

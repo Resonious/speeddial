@@ -334,9 +334,15 @@ class RelayConnector {
     if (transport == null) {
       // Expecting Noise_NK handshake message 1 (`-> e, es`).
       try {
-        session.responder.readMessage1(payload);
+        final Uint8List clientPayload = session.responder.readMessage1(payload);
+        final bool useZlib =
+            noiseCompressionSupported &&
+            parseNoiseRelayCapabilities(clientPayload).zlib;
         final ({Uint8List message, NoiseTransport transport}) reply =
-            session.responder.writeMessage2();
+            session.responder.writeMessage2(
+              encodeNoiseRelayCapabilities(zlib: useZlib),
+            );
+        reply.transport.compressionEnabled = useZlib;
         session.transport = reply.transport;
         _sendRaw(
           socket,

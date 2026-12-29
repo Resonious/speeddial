@@ -290,15 +290,16 @@ class TestDaemonServer {
       final String sessionId = params['sessionId']! as String;
       final int limit = (params['limit'] as int?) ?? 200;
       final int? beforeSeq = params['beforeSeq'] as int?;
+      final int? afterSeq = params['afterSeq'] as int?;
       final List<Map<String, Object?>> all =
           history[sessionId] ?? const <Map<String, Object?>>[];
-      // Strictly below beforeSeq, ascending by seq; newest `limit` kept.
-      final List<Map<String, Object?>> filtered = beforeSeq == null
-          ? all
-          : <Map<String, Object?>>[
-              for (final Map<String, Object?> event in all)
-                if ((event['seq']! as int) < beforeSeq) event,
-            ];
+      // Strictly below beforeSeq and above afterSeq, ascending by seq.
+      final List<Map<String, Object?>> filtered = <Map<String, Object?>>[
+        for (final Map<String, Object?> event in all)
+          if ((beforeSeq == null || (event['seq']! as int) < beforeSeq) &&
+              (afterSeq == null || (event['seq']! as int) > afterSeq))
+            event,
+      ];
       final bool hasMore = filtered.length > limit;
       return <String, Object?>{
         'events': hasMore
@@ -1325,10 +1326,18 @@ void main() {
         .history('sess-paging', limit: 2, beforeSeq: 2);
     expect(page3.hasMore, isFalse);
     expect(page3.events.map((SessionEvent e) => e.seq).toList(), <int>[1]);
+
+    final ({List<SessionEvent> events, bool hasMore}) delta = await client
+        .history('sess-paging', limit: 10, afterSeq: 3);
+    expect(delta.hasMore, isFalse);
+    expect(delta.events.map((SessionEvent e) => e.seq).toList(), <int>[4, 5]);
     expect(
       server.historyRequests,
-      everyElement(containsPair('detail', 'summary')),
+      everyElement(
+        allOf(containsPair('detail', 'summary'), containsPair('compact', true)),
+      ),
     );
+    expect(server.historyRequests.last, containsPair('afterSeq', 3));
   });
 
   test(

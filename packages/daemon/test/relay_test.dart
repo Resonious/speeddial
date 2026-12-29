@@ -163,10 +163,15 @@ class _FakeRelayServer {
         onDone: () {
           _clientsByRoom[roomId]?.remove(connId);
           final WebSocket? currentDaemon = _daemonByRoom[roomId];
-          if (currentDaemon != null) {
-            currentDaemon.add(
-              encodeRelayMuxFrame(RelayMuxType.clientClose, connId),
-            );
+          if (currentDaemon != null &&
+              currentDaemon.readyState == WebSocket.open) {
+            try {
+              currentDaemon.add(
+                encodeRelayMuxFrame(RelayMuxType.clientClose, connId),
+              );
+            } on Object {
+              // Daemon socket already closing.
+            }
           }
         },
       );
@@ -181,13 +186,26 @@ class _FakeRelayServer {
 
 /// Minimal Noise_NK JSON-RPC test client connecting over the relay.
 class _RelayTestRpcClient {
-  _RelayTestRpcClient._(this._socket, this.peer, this._sub);
+  _RelayTestRpcClient._(
+    this._socket,
+    this.peer,
+    this._sub,
+    this.transport,
+    this.bytesReceived,
+    this.packetsReceived,
+  );
 
   final WebSocket _socket;
   final RpcPeer peer;
   final StreamSubscription<Object?> _sub;
+  final NoiseTransport transport;
+  final List<int> bytesReceived;
+  final List<int> packetsReceived;
 
-  static Future<_RelayTestRpcClient> connect(RelayAddress address) async {
+  static Future<_RelayTestRpcClient> connect(
+    RelayAddress address, {
+    bool advertiseZlib = false,
+  }) async {
     final WebSocket socket = await WebSocket.connect(
       address.clientWebSocketUri().toString(),
     );
@@ -196,6 +214,8 @@ class _RelayTestRpcClient {
     );
     final Completer<NoiseTransport> handshakeDone = Completer<NoiseTransport>();
     final StreamController<Object?> incoming = StreamController<Object?>();
+    final List<int> bytesReceived = <int>[0];
+    final List<int> packetsReceived = <int>[0];
     NoiseTransport? transport;
 
     final StreamSubscription<Object?> sub = socket.listen(
@@ -204,6 +224,10 @@ class _RelayTestRpcClient {
         if (transport == null) {
           try {
             final result = initiator.readMessage2(data);
+            result.transport.compressionEnabled =
+                advertiseZlib &&
+                noiseCompressionSupported &&
+                parseNoiseRelayCapabilities(result.payload).zlib;
             transport = result.transport;
             if (!handshakeDone.isCompleted) {
               handshakeDone.complete(transport);
@@ -215,6 +239,8 @@ class _RelayTestRpcClient {
           }
           return;
         }
+        bytesReceived[0] += data.length;
+        packetsReceived[0] += 1;
         final String? text = transport!.decryptPacket(data);
         if (text != null && !incoming.isClosed) {
           incoming.add(jsonDecode(text));
@@ -236,7 +262,11 @@ class _RelayTestRpcClient {
       },
     );
 
-    socket.add(initiator.writeMessage1());
+    socket.add(
+      initiator.writeMessage1(
+        encodeNoiseRelayCapabilities(zlib: advertiseZlib),
+      ),
+    );
     final NoiseTransport readyTransport = await handshakeDone.future.timeout(
       const Duration(seconds: 5),
     );
@@ -250,7 +280,14 @@ class _RelayTestRpcClient {
         }
       },
     );
-    return _RelayTestRpcClient._(socket, peer, sub);
+    return _RelayTestRpcClient._(
+      socket,
+      peer,
+      sub,
+      readyTransport,
+      bytesReceived,
+      packetsReceived,
+    );
   }
 
   Future<void> close() async {
@@ -532,5 +569,102 @@ void main() {
       expect(ansi, contains('\x1b[30;47m'));
       expect(ansi, contains('\x1b[0m'));
     });
+
+    test(
+      'negotiates zlib compression over relay and stays compatible with legacy clients',
+      () async {
+        server = SpeedDialServer(
+          engine: engine,
+          store: store,
+          providers: ProviderRegistry(),
+        );
+        final DateTime now = DateTime.now().toUtc();
+        final Project project = Project(
+          id: 'proj-1',
+          name: 'proj',
+          path: tempDir.path,
+          addedAt: now,
+          lastActiveAt: now,
+        );
+        store.insertProject(project);
+        final Session session = Session(
+          id: 'sess-big',
+          projectId: project.id,
+          providerId: 'fake',
+          title: 'Big history',
+          status: SessionStatus.idle,
+          model: null,
+          cwd: tempDir.path,
+          baseBranch: null,
+          yolo: false,
+          archived: false,
+          createdAt: now,
+          updatedAt: now,
+        );
+        store.insertSession(session);
+        // Seed 150KB+ of repetitive streaming chunks.
+        for (int i = 1; i <= 250; i++) {
+          store.appendEvent(
+            session.id,
+            i,
+            AgentMessageChunkEvent(
+              text: 'repeated history line $i ${'x' * 500}\n',
+              messageId: 'm1',
+            ),
+          );
+        }
+
+        final NoiseKeyPair keyPair = store.getOrCreateRelayKeyPair();
+        final RelayConnector connector = RelayConnector(
+          server: server,
+          keyPair: keyPair,
+          relayUrl: relay.baseWsUri,
+          pingInterval: null,
+        );
+        addTearDown(connector.close);
+        connector.start();
+        await connector.waitUntilConnected().timeout(
+          const Duration(seconds: 5),
+        );
+
+        final _RelayTestRpcClient compressedClient =
+            await _RelayTestRpcClient.connect(
+              connector.address,
+              advertiseZlib: true,
+            );
+        addTearDown(compressedClient.close);
+        expect(compressedClient.transport.compressionEnabled, isTrue);
+
+        final _RelayTestRpcClient legacyClient =
+            await _RelayTestRpcClient.connect(
+              connector.address,
+              advertiseZlib: false,
+            );
+        addTearDown(legacyClient.close);
+        expect(legacyClient.transport.compressionEnabled, isFalse);
+
+        final Object? compressedRes = await compressedClient.peer.call(
+          'sessions.history',
+          <String, Object?>{'sessionId': session.id, 'limit': 500},
+        );
+        final Object? legacyRes = await legacyClient.peer.call(
+          'sessions.history',
+          <String, Object?>{'sessionId': session.id, 'limit': 500},
+        );
+
+        expect(
+          ((compressedRes! as Map)['events'] as List).length,
+          250,
+        );
+        expect(((legacyRes! as Map)['events'] as List).length, 250);
+        // Zlib shrinks the ~150KB history into 1 small packet instead of 3+ chunks.
+        expect(compressedClient.packetsReceived[0], 1);
+        expect(legacyClient.packetsReceived[0], greaterThanOrEqualTo(3));
+        expect(
+          compressedClient.bytesReceived[0] * 10,
+          lessThan(legacyClient.bytesReceived[0]),
+        );
+      },
+    );
   });
 }

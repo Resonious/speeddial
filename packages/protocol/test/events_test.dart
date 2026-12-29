@@ -296,6 +296,164 @@ void main() {
     }
   });
 
+  test('compactHistoryEvents coalesces chunks, usage, tools, and activities', () {
+    final DateTime t1 = DateTime.utc(2026, 12, 29, 10, 0, 1);
+    final DateTime t2 = DateTime.utc(2026, 12, 29, 10, 0, 2);
+    final DateTime t3 = DateTime.utc(2026, 12, 29, 10, 0, 3);
+    final List<SessionEvent> raw = <SessionEvent>[
+      UserMessageEvent(text: 'hi', seq: 1, timestamp: t1),
+      AgentThoughtChunkEvent(text: 'think ', messageId: 'th-1', seq: 2, timestamp: t1),
+      AgentThoughtChunkEvent(text: 'more', messageId: 'th-1', seq: 3, timestamp: t2),
+      AgentMessageChunkEvent(text: 'hel', messageId: 'm-1', seq: 4, timestamp: t1),
+      AgentMessageChunkEvent(text: 'lo', messageId: 'm-1', seq: 5, timestamp: t2),
+      AgentMessageChunkEvent(text: '!', messageId: 'm-2', seq: 6, timestamp: t3),
+      UsageEvent(
+        usage: const UsageInfo(inputTokens: 1, outputTokens: 1, totalTokens: 2),
+        seq: 7,
+        timestamp: t1,
+      ),
+      UsageEvent(
+        usage: const UsageInfo(inputTokens: 2, outputTokens: 3, totalTokens: 5),
+        seq: 8,
+        timestamp: t2,
+      ),
+      ToolCallEvent(
+        toolCall: const ToolCall(
+          id: 'tc-1',
+          title: 'Read',
+          kind: 'read',
+          status: ToolCallStatus.pending,
+          content: <ToolCallContent>[],
+          locations: <String>[],
+        ),
+        seq: 9,
+        timestamp: t1,
+      ),
+      ToolCallEvent(
+        toolCall: const ToolCall(
+          id: 'tc-1',
+          title: 'Read',
+          kind: 'read',
+          status: ToolCallStatus.running,
+          content: <ToolCallContent>[],
+          locations: <String>[],
+        ),
+        seq: 10,
+        timestamp: t2,
+      ),
+      ToolCallEvent(
+        toolCall: const ToolCall(
+          id: 'tc-1',
+          title: 'Read',
+          kind: 'read',
+          status: ToolCallStatus.completed,
+          content: <ToolCallContent>[ToolCallText(text: 'done')],
+          locations: <String>[],
+        ),
+        seq: 11,
+        timestamp: t3,
+      ),
+      // Legacy Ante Agent subagent tool retains every snapshot.
+      ToolCallEvent(
+        toolCall: const ToolCall(
+          id: 'tc-legacy',
+          title: 'Agent',
+          kind: 'other',
+          status: ToolCallStatus.pending,
+          content: <ToolCallContent>[],
+          locations: <String>[],
+        ),
+        seq: 12,
+        timestamp: t1,
+      ),
+      ToolCallEvent(
+        toolCall: const ToolCall(
+          id: 'tc-legacy',
+          title: 'Agent',
+          kind: 'other',
+          status: ToolCallStatus.running,
+          content: <ToolCallContent>[],
+          locations: <String>[],
+        ),
+        seq: 13,
+        timestamp: t2,
+      ),
+      ToolCallEvent(
+        toolCall: const ToolCall(
+          id: 'tc-legacy',
+          title: 'Agent',
+          kind: 'other',
+          status: ToolCallStatus.completed,
+          content: <ToolCallContent>[],
+          locations: <String>[],
+        ),
+        seq: 14,
+        timestamp: t3,
+      ),
+      // Adjacent activity snapshots collapse to the latest one.
+      AgentActivityEvent(
+        activity: const AgentActivity(
+          id: 'act-1',
+          kind: 'info',
+          title: 'Step 1',
+          status: AgentActivityStatus.running,
+        ),
+        seq: 15,
+        timestamp: t1,
+      ),
+      AgentActivityEvent(
+        activity: const AgentActivity(
+          id: 'act-1',
+          kind: 'info',
+          title: 'Step 1',
+          status: AgentActivityStatus.completed,
+        ),
+        seq: 16,
+        timestamp: t2,
+      ),
+      TurnCompleteEvent(stopReason: 'end_turn', seq: 17, timestamp: t3),
+    ];
+
+    final List<SessionEvent> compacted = compactHistoryEvents(raw);
+    expect(compacted.map((SessionEvent e) => e.seq).toList(), <int>[
+      1,
+      3, // merged thought
+      5, // merged message m-1
+      6, // message m-2
+      8, // latest consecutive usage
+      9, // tc-1 first (keeps firstSeq & startedAt)
+      11, // tc-1 final (drops seq 10)
+      12, // legacy Agent kept
+      13, // legacy Agent kept
+      14, // legacy Agent kept
+      16, // adjacent act-1 collapsed to latest
+      17, // turnComplete
+    ]);
+    expect((compacted[1] as AgentThoughtChunkEvent).text, 'think more');
+    expect((compacted[2] as AgentMessageChunkEvent).text, 'hello');
+    expect((compacted[2] as AgentMessageChunkEvent).timestamp, t2);
+    expect((compacted[4] as UsageEvent).usage.totalTokens, 5);
+  });
+
+  test('compactHistoryEvents preserveFirstSeq protects page cursor', () {
+    final List<SessionEvent> page = <SessionEvent>[
+      const AgentMessageChunkEvent(text: 'a', messageId: 'm1', seq: 10),
+      const AgentMessageChunkEvent(text: 'b', messageId: 'm1', seq: 11),
+      const AgentMessageChunkEvent(text: 'c', messageId: 'm1', seq: 12),
+    ];
+    final List<SessionEvent> preserved = compactHistoryEvents(
+      page,
+      preserveFirstSeq: true,
+    );
+    expect(preserved.map((SessionEvent e) => e.seq).toList(), <int>[10, 12]);
+    expect((preserved[0] as AgentMessageChunkEvent).text, 'a');
+    expect((preserved[1] as AgentMessageChunkEvent).text, 'bc');
+
+    final List<SessionEvent> unpreserved = compactHistoryEvents(page);
+    expect(unpreserved.map((SessionEvent e) => e.seq).toList(), <int>[12]);
+    expect((unpreserved[0] as AgentMessageChunkEvent).text, 'abc');
+  });
+
   test('per-variant field checks', () {
     final user = SessionEvent.fromJson(const {
       'type': 'userMessage',

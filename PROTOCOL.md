@@ -986,7 +986,7 @@ Agent task-progress `plan` events remain supported.
   `-32602` when it is not or when the session's provider advertises no thinking-level option. The
   returned session reflects the agent-reported state, which may differ from the requested level
   when the agent clamps it.
-- `sessions.history {sessionId: string, limit?: int, beforeSeq?: int, detail?: "full" | "summary"}` → `{events: SessionEvent[], hasMore: boolean}` — default limit 200, max 1000; without `beforeSeq` returns the latest page. `detail` defaults to `full`; `summary` preserves event kinds, ordering, sequence/timestamp metadata, user/agent messages, and permission data while clearing verbose thought text, tool content/raw input/raw output/locations, plan text, activity details, and explainer scenes (`explainer` keeps only its `title`, with `svg: ""`) for compact clients. Legacy oversized tool snapshots are projected as same-id `history` activities, so clients fold a run of redundant snapshots into one bounded row.
+- `sessions.history {sessionId: string, limit?: int, beforeSeq?: int, afterSeq?: int, detail?: "full" | "summary", compact?: boolean}` → `{events: SessionEvent[], hasMore: boolean}` — default limit 200, max 1000; without `beforeSeq` returns the latest page. When `afterSeq` is set, only events with `seq > afterSeq` are returned (combinable with `beforeSeq` for `afterSeq < seq < beforeSeq`, newest `limit` rows ascending by `seq`, with `hasMore` reporting whether older rows remain within that range). `detail` defaults to `full`; `summary` preserves event kinds, ordering, sequence/timestamp metadata, user/agent messages, and permission data while clearing verbose thought text, tool content/raw input/raw output/locations, plan text, activity details, and explainer scenes (`explainer` keeps only its `title`, with `svg: ""`) for compact clients. `compact` defaults to `false`; when `true`, the daemon coalesces consecutive same-kind/same-`messageId` message and thought chunks (carrying the run's last `seq` and `timestamp`), collapses consecutive `usage` ticks, and drops redundant intermediate snapshots of non-legacy tool calls and activities within the page while preserving the page's newest `seq` (and its oldest `seq` whenever `hasMore` is `true` so `beforeSeq` paging never duplicates rows). Non-integer `afterSeq` or non-boolean `compact` returns `-32602`. Legacy oversized tool snapshots are projected as same-id `history` activities, so clients fold a run of redundant snapshots into one bounded row.
 - `sessions.respondPermission {sessionId: string, requestId: string, optionId: string, answers?: UserQuestionAnswer[]}` → `{}` — errors `-32002` if request unknown/expired
 
 ### Attachments
@@ -1427,9 +1427,13 @@ or `relayUrl`).
   `Noise_NK_25519_ChaChaPoly_SHA256` handshake (prologue `"speeddial-relay-v1"`) directly with the daemon.
   Because `es = DH(e_client, daemonStaticPublicKey)`, a peer without the daemon's static public key fails
   AEAD verification on message 1 and is closed immediately (`4403`).
-- Once established, JSON-RPC 2.0 text frames are UTF-8 encoded, split into chunks `<= 65000` bytes
-  prefixed by a 1-byte flag (`0x00` continuation, `0x01` final, `0x02` keepalive), and encrypted with
-  ChaCha20-Poly1305 so every Noise packet stays within the 65,535-byte Noise maximum.
+- Once established, JSON-RPC 2.0 text frames are UTF-8 encoded, optionally RFC 1950 zlib-compressed
+  when both peers advertise `sd-caps:zlib` in the encrypted Noise handshake payloads and the frame is
+  at least 512 bytes and shrinks under compression, split into chunks `<= 65000` bytes prefixed by a
+  1-byte flag (`0x00` continuation, `0x01` final uncompressed, `0x02` keepalive, `0x03` final zlib),
+  and encrypted with ChaCha20-Poly1305 so every Noise packet stays within the 65,535-byte Noise
+  maximum. Peers that do not advertise `sd-caps:zlib` (legacy daemons/apps or web runtimes) remain
+  uncompressed transparently.
 - Daemon `auth.authenticate` applies identically inside the Noise tunnel whenever a daemon token is
   configured. Internal MCP bridge methods remain strictly loopback-only and are rejected over the relay.
 

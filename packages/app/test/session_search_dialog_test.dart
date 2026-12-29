@@ -57,9 +57,15 @@ class SearchClient extends FakeDaemonClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) {
     historyCalls++;
-    return super.history(sessionId, limit: limit, beforeSeq: beforeSeq);
+    return super.history(
+      sessionId,
+      limit: limit,
+      beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
+    );
   }
 }
 

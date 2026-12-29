@@ -1075,7 +1075,9 @@ WebSocket reachability, port forwarding, or accounts.
 
 - **`packages/protocol`**: `noise_nk.dart` implements `Noise_NK_25519_ChaChaPoly_SHA256` (built on
   `package:cryptography`'s pure-Dart X25519, ChaCha20-Poly1305, SHA-256, and HMAC, compatible with
-  Dart VM and Flutter Web) plus chunked frame transport within Noise's 65,535-byte packet cap.
+  Dart VM and Flutter Web) plus chunked frame transport within Noise's 65,535-byte packet cap and
+  handshake-negotiated RFC 1950 zlib frame compression on native `dart:io` runtimes (falling back
+  transparently to uncompressed frames on web and legacy peers).
   `relay.dart` handles `sd1_<pubkey>` copyable IDs, `speeddial://relay?...` QR pairing URIs,
   `speeddial+relay://v1/<pubkey>` endpoint URIs, `roomId`/`hostSecret` derivation, and the 5-byte
   binary multiplexing codec.

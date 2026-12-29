@@ -1725,6 +1725,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String sessionId, {
     int limit = 200,
     int? beforeSeq,
+    int? afterSeq,
   }) async {
     if (!isConnected) {
       final saved = await savedHistory(
@@ -1732,12 +1733,20 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         limit: limit,
         beforeSeq: beforeSeq,
       );
-      if (saved != null) return (events: saved.events, hasMore: saved.hasMore);
+      if (saved != null) {
+        final List<SessionEvent> filtered = afterSeq == null
+            ? saved.events
+            : saved.events
+                  .where((SessionEvent e) => (e.seq ?? 0) > afterSeq)
+                  .toList();
+        return (events: filtered, hasMore: afterSeq == null && saved.hasMore);
+      }
     }
     final page = await _remoteHistory(
       sessionId,
       limit: limit,
       beforeSeq: beforeSeq,
+      afterSeq: afterSeq,
     );
     // Rewinds invalidate existing saved messages; history text itself is never cached.
     for (final rewind in page.events.whereType<HistoryRewoundEvent>()) {
@@ -1766,6 +1775,7 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     String sessionId, {
     required int limit,
     int? beforeSeq,
+    int? afterSeq,
     SessionHistoryDetail? detail,
   }) async {
     final Object? result = await _requirePeer().call(
@@ -1774,6 +1784,8 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'sessionId': sessionId,
         'limit': limit,
         'beforeSeq': ?beforeSeq,
+        'afterSeq': ?afterSeq,
+        'compact': true,
         if ((detail ?? historyDetail) != SessionHistoryDetail.full)
           'detail': (detail ?? historyDetail).wire,
       },
