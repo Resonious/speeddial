@@ -47,7 +47,10 @@ class _BrowserPaneState extends State<BrowserPane>
   final FocusNode _imeFocus = FocusNode();
   bool _manualImeOpen = false;
   bool _wasRemoteFocused = false;
-  String? _lastSyncedFocusValue;
+  bool _syncNextRemoteFocus = true;
+  bool _requestKeyboardOnNextFocus = false;
+  BrowserInputFocus? _lastVisibleFocus;
+  String _imeBaseline = '';
   String? _lastSyncedFocusType;
   String? _lastSyncedFocusPlaceholder;
   String? _pendingImeText;
@@ -121,7 +124,10 @@ class _BrowserPaneState extends State<BrowserPane>
       _zoomScale = 1.0;
       _zoomOffset = Offset.zero;
       _wasRemoteFocused = false;
-      _lastSyncedFocusValue = null;
+      _syncNextRemoteFocus = true;
+      _requestKeyboardOnNextFocus = false;
+      _lastVisibleFocus = null;
+      _imeBaseline = '';
       _lastSyncedFocusType = null;
       _lastSyncedFocusPlaceholder = null;
       _pendingImeText = null;
@@ -137,14 +143,17 @@ class _BrowserPaneState extends State<BrowserPane>
     if (focus != null && focus.focused) {
       final bool newlyFocused = !_wasRemoteFocused;
       _wasRemoteFocused = true;
+      _lastVisibleFocus = focus;
       final bool isPassword = focus.inputType == 'password';
       final bool inputChanged =
           newlyFocused ||
           focus.inputType != _lastSyncedFocusType ||
           focus.placeholder != _lastSyncedFocusPlaceholder;
+      final bool shouldSyncValue = inputChanged || _syncNextRemoteFocus;
       // Never overwrite the local IME field with delayed focus-hook echoes
-      // while the user is actively typing or holding backspace — doing so
-      // undoes deletions and breaks Android key-repeat.
+      // while the user is actively typing/deleting in the IME bar (including
+      // multi-box OTP inputs where each remote box only holds 1 digit while
+      // the local IME bar holds the full code).
       final bool recentlyEditedLocally =
           _imeFlushFuture != null ||
           _pendingImeText != null ||
@@ -152,17 +161,21 @@ class _BrowserPaneState extends State<BrowserPane>
               const Duration(milliseconds: 600);
 
       if (isPassword) {
-        if (inputChanged) {
+        if (shouldSyncValue) {
+          _syncNextRemoteFocus = false;
           _lastSyncedFocusType = 'password';
           _lastSyncedFocusPlaceholder = focus.placeholder;
-          _lastSyncedFocusValue = '';
+          _imeBaseline = '';
           _imeController.clear();
         }
-      } else if (inputChanged ||
-          (!recentlyEditedLocally && focus.value != _lastSyncedFocusValue)) {
-        _lastSyncedFocusValue = focus.value;
+      } else if (shouldSyncValue ||
+          (!_imeFocus.hasFocus &&
+              !recentlyEditedLocally &&
+              focus.value != _imeBaseline)) {
+        _syncNextRemoteFocus = false;
         _lastSyncedFocusType = focus.inputType;
         _lastSyncedFocusPlaceholder = focus.placeholder;
+        _imeBaseline = focus.value;
         if (_imeController.text != focus.value) {
           _imeController.value = TextEditingValue(
             text: focus.value,
@@ -170,7 +183,14 @@ class _BrowserPaneState extends State<BrowserPane>
           );
         }
       }
-      if (widget.isMobileLayout && !_imeFocus.hasFocus && !_urlFocus.hasFocus) {
+      // Request mobile keyboard ONLY when focus newly lands on a remote input
+      // (or after tapping the viewport) — never re-open on every video frame
+      // after the user taps Done / dismisses the keyboard.
+      if (widget.isMobileLayout &&
+          (newlyFocused || _requestKeyboardOnNextFocus) &&
+          !_imeFocus.hasFocus &&
+          !_urlFocus.hasFocus) {
+        _requestKeyboardOnNextFocus = false;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && !_imeFocus.hasFocus && !_urlFocus.hasFocus) {
             _imeFocus.requestFocus();
@@ -179,8 +199,10 @@ class _BrowserPaneState extends State<BrowserPane>
       }
     } else {
       _wasRemoteFocused = false;
-      if (!_manualImeOpen) {
-        _lastSyncedFocusValue = null;
+      if (!_manualImeOpen && !_imeFocus.hasFocus) {
+        _syncNextRemoteFocus = true;
+        _lastVisibleFocus = null;
+        _imeBaseline = '';
         _lastSyncedFocusType = null;
         _lastSyncedFocusPlaceholder = null;
         _pendingImeText = null;
@@ -383,10 +405,6 @@ class _BrowserPaneState extends State<BrowserPane>
   }
 
   void _queueImeText(BrowserStore store, String text) {
-    final bool isPassword = store.inputFocus?.inputType == 'password';
-    if (!isPassword) {
-      _lastSyncedFocusValue = text;
-    }
     _lastLocalImeEditAt = DateTime.now();
     _pendingImeText = text;
     unawaited(_flushImeQueue(store));
@@ -405,7 +423,54 @@ class _BrowserPaneState extends State<BrowserPane>
       while (mounted && _pendingImeText != null) {
         final String next = _pendingImeText!;
         _pendingImeText = null;
-        await store.insertText(next, replaceAll: true);
+        final String prev = _imeBaseline;
+        if (next == prev) continue;
+
+        int prefix = 0;
+        final int minLen = math.min(prev.length, next.length);
+        while (prefix < minLen && prev.codeUnitAt(prefix) == next.codeUnitAt(prefix)) {
+          prefix++;
+        }
+        final int deletes = prev.length - prefix;
+        final String insert = next.substring(prefix);
+
+        // Large bulk replacement or full clear of long text uses replaceAll
+        // in 1 RPC; normal typing, backspace, autocorrect, and OTP input send
+        // incremental Backspaces + keystrokes so single-char OTP boxes,
+        // keydown-driven React inputs, and passwords all work reliably.
+        final bool isOtpLike =
+            (_lastVisibleFocus?.inputType ?? store.inputFocus?.inputType) ==
+            'one-time-code';
+        if (!isOtpLike &&
+            ((next.isEmpty && deletes > 6) ||
+                (deletes > 12 && insert.isNotEmpty))) {
+          await store.insertText(next, replaceAll: true);
+        } else {
+          final List<Future<void>> ops = <Future<void>>[];
+          for (int i = 0; i < deletes; i++) {
+            ops.add(
+              store.sendKey(
+                type: 'keyDown',
+                key: 'Backspace',
+                code: 'Backspace',
+                windowsVirtualKeyCode: 8,
+              ),
+            );
+            ops.add(
+              store.sendKey(
+                type: 'keyUp',
+                key: 'Backspace',
+                code: 'Backspace',
+                windowsVirtualKeyCode: 8,
+              ),
+            );
+          }
+          if (insert.isNotEmpty) {
+            ops.add(store.insertText(insert, replaceAll: false));
+          }
+          await Future.wait<void>(ops);
+        }
+        _imeBaseline = next;
         _lastLocalImeEditAt = DateTime.now();
       }
     } on Object {
@@ -484,7 +549,17 @@ class _BrowserPaneState extends State<BrowserPane>
   Future<void> _pasteFromClipboard(BrowserStore store) async {
     try {
       final String? text = await Pasteboard.text;
-      if (text != null && text.isNotEmpty) {
+      if (text == null || text.isEmpty) return;
+      if (_manualImeOpen ||
+          _imeFocus.hasFocus ||
+          (store.inputFocus?.focused ?? false)) {
+        final String next = '${_imeController.text}$text';
+        _imeController.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: next.length),
+        );
+        _queueImeText(store, next);
+      } else {
         await store.insertText(text);
       }
     } on Object {
@@ -596,7 +671,11 @@ class _BrowserPaneState extends State<BrowserPane>
     final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
 
     return ListenableBuilder(
-      listenable: Listenable.merge(<Listenable>[store, data.connections]),
+      listenable: Listenable.merge(<Listenable>[
+        store,
+        data.connections,
+        _imeFocus,
+      ]),
       builder: (BuildContext context, Widget? _) {
         _syncFromStore(store, reduceMotion: reduceMotion);
         final BrowserStatus? status = store.statusFor(widget.daemonId);
@@ -606,7 +685,9 @@ class _BrowserPaneState extends State<BrowserPane>
             .outOfReach;
         final BrowserAttention? attention = status?.attention;
         final bool showImeBar =
-            _manualImeOpen || (store.inputFocus?.focused ?? false);
+            _manualImeOpen ||
+            (store.inputFocus?.focused ?? false) ||
+            _imeFocus.hasFocus;
 
         return Material(
           color: scheme.surface,
@@ -655,7 +736,7 @@ class _BrowserPaneState extends State<BrowserPane>
                   _BrowserImeBar(
                     controller: _imeController,
                     focusNode: _imeFocus,
-                    inputFocus: store.inputFocus,
+                    inputFocus: store.inputFocus ?? _lastVisibleFocus,
                     onChanged: (String text) => _queueImeText(store, text),
                     onSubmit: () {
                       unawaited(
@@ -676,6 +757,7 @@ class _BrowserPaneState extends State<BrowserPane>
                       );
                     },
                     onTab: () {
+                      _syncNextRemoteFocus = true;
                       _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(
                         0,
                       );
@@ -694,6 +776,8 @@ class _BrowserPaneState extends State<BrowserPane>
                     onClose: () {
                       setState(() => _manualImeOpen = false);
                       _imeFocus.unfocus();
+                      _syncNextRemoteFocus = true;
+                      _requestKeyboardOnNextFocus = false;
                       unawaited(store.blurInput().catchError((Object _) {}));
                     },
                   ),
@@ -1132,7 +1216,9 @@ class _BrowserPaneState extends State<BrowserPane>
                       _viewportFocus.requestFocus();
                       _urlFocus.unfocus();
                       // Tapping the page may focus a different input; allow the
-                      // next remote focus event to populate the IME bar.
+                      // next remote focus event to populate & open the IME bar.
+                      _syncNextRemoteFocus = true;
+                      _requestKeyboardOnNextFocus = true;
                       _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(
                         0,
                       );

@@ -416,4 +416,81 @@ void main() {
       expect(fake.recordedBrowserText.last, '');
     },
   );
+
+  testWidgets(
+    'IME bar sends incremental OTP diffs and does not bounce keyboard back up after unfocus',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      final String tabId = data.browser.activeTargetId!;
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'one-time-code',
+          placeholder: '0',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final Finder imeFinder = find.byKey(const Key('browser-ime-field'));
+      expect(imeFinder, findsOneWidget);
+      expect(tester.widget<TextField>(imeFinder).focusNode?.hasFocus, isTrue);
+
+      // Simulate typing '1', then '5' while box 2 reports value '' — each step
+      // must send ONLY the newly typed digit (not '15').
+      fake.recordedBrowserText.clear();
+      await tester.enterText(imeFinder, '1');
+      await tester.pump(const Duration(milliseconds: 20));
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'one-time-code',
+          placeholder: '0',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.enterText(imeFinder, '15');
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(fake.recordedBrowserText, equals(<String>['1', '5']));
+
+      // Dismissing keyboard (e.g. Done key) must NOT bounce back up on subsequent frames.
+      tester.widget<TextField>(imeFinder).focusNode?.unfocus();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.widget<TextField>(imeFinder).focusNode?.hasFocus, isFalse);
+
+      // Even after another remote focus/frame update, keyboard stays dismissed.
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'one-time-code',
+          placeholder: '0',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.widget<TextField>(imeFinder).focusNode?.hasFocus, isFalse);
+    },
+  );
 }

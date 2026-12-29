@@ -86,7 +86,7 @@ class BrowserTabController {
   Future<BrowserFrame?>? _inFlightCapture;
   bool _resyncingWindow = false;
   DateTime _lastWindowResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
-  Future<void> _insertTextQueue = Future<void>.value();
+  Future<void> _inputQueue = Future<void>.value();
   bool _disposed = false;
 
   BrowserTab get tab => _tab;
@@ -505,7 +505,8 @@ class BrowserTabController {
     _scheduleCrispSettle();
   }
 
-  /// Dispatches a keyboard event to CDP.
+  /// Dispatches a keyboard event to CDP, serialized with [insertText] so
+  /// pipelined backspace + text diffs execute in strict FIFO order.
   Future<void> dispatchKey({
     required String type,
     String? key,
@@ -513,47 +514,58 @@ class BrowserTabController {
     String? text,
     int? windowsVirtualKeyCode,
     int modifiers = 0,
-  }) async {
+  }) {
     final String cdpType = switch (type) {
       'keyDown' || 'rawKeyDown' => 'rawKeyDown',
       'keyUp' => 'keyUp',
       'char' => 'char',
       _ => throw DaemonError(-32602, 'Unsupported key type: $type'),
     };
-    await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
-      'type': cdpType,
-      'key': ?key,
-      'code': ?code,
-      'text': ?text,
-      'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
-      'nativeVirtualKeyCode': ?windowsVirtualKeyCode,
-      'modifiers': modifiers,
-    }, sessionId);
-    _scheduleCrispSettle();
+    return _enqueueInput(() async {
+      await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+        'type': cdpType,
+        'key': ?key,
+        'code': ?code,
+        'text': ?text,
+        'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
+        'nativeVirtualKeyCode': ?windowsVirtualKeyCode,
+        'modifiers': modifiers,
+      }, sessionId);
+      _scheduleCrispSettle();
+    });
   }
 
   /// Inserts trusted text into the focused element, optionally replacing its
   /// current contents first (used by mobile IME / password autofill).
   ///
-  /// Serialized per tab so rapid `replaceAll: true` edits (such as holding
-  /// backspace on mobile) never interleave `select()` and `insertText()`.
-  Future<void> insertText(String text, {bool replaceAll = false}) {
+  /// Serialized per tab with [dispatchKey] so rapid edits never interleave.
+  Future<void> insertText(String text, {bool replaceAll = false}) =>
+      _enqueueInput(() => _insertTextLocked(text, replaceAll: replaceAll));
+
+  Future<void> _enqueueInput(Future<void> Function() action) {
     final Completer<void> done = Completer<void>();
-    _insertTextQueue = _insertTextQueue.catchError((Object _) {}).then((
-      _,
-    ) async {
+    _inputQueue = _inputQueue.catchError((Object _) {}).then((_) async {
       if (_disposed) {
         done.complete();
         return;
       }
       try {
-        await _insertTextLocked(text, replaceAll: replaceAll);
+        await action();
         done.complete();
       } on Object catch (error, stackTrace) {
         done.completeError(error, stackTrace);
       }
     });
     return done.future;
+  }
+
+  static bool _isShortPrintableAscii(String text) {
+    if (text.isEmpty || text.length > 16) return false;
+    for (int i = 0; i < text.length; i++) {
+      final int cu = text.codeUnitAt(i);
+      if (cu < 0x20 || cu > 0x7E) return false;
+    }
+    return true;
   }
 
   Future<void> _insertTextLocked(String text, {bool replaceAll = false}) async {
@@ -599,11 +611,30 @@ class BrowserTabController {
       }
     }
     if (text.isNotEmpty) {
-      await _cdp.call(
-        'Input.insertText',
-        <String, Object?>{'text': text},
-        sessionId,
-      );
+      if (!replaceAll && _isShortPrintableAscii(text)) {
+        // Dispatching keyDown(text) + keyUp per character fires keydown,
+        // keypress, beforeinput, input, and keyup — making 6-box OTP inputs
+        // (both single-digit typing and 6-digit autofill/paste) and keydown-
+        // driven React components work seamlessly.
+        for (int i = 0; i < text.length; i++) {
+          final String ch = text[i];
+          await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+            'type': 'keyDown',
+            'key': ch,
+            'text': ch,
+          }, sessionId);
+          await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+            'type': 'keyUp',
+            'key': ch,
+          }, sessionId);
+        }
+      } else {
+        await _cdp.call(
+          'Input.insertText',
+          <String, Object?>{'text': text},
+          sessionId,
+        );
+      }
     }
     _scheduleCrispSettle();
   }

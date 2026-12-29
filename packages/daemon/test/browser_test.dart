@@ -947,6 +947,24 @@ void main() {
         'select',
         'key:Backspace',
       ]));
+
+      // Short printable ASCII with replaceAll: false dispatches char-by-char
+      // keyDown/keyUp so 6-box OTP inputs and keydown-driven React fields work.
+      fakeCdp.commands.clear();
+      await client.peer.call('browser.input.insertText', <String, Object?>{
+        'targetId': 'target-1',
+        'text': '155576',
+        'replaceAll': false,
+      });
+      final List<String> otpKeys = fakeCdp.commands
+          .where(
+            (c) =>
+                c.method == 'Input.dispatchKeyEvent' &&
+                c.params['type'] == 'keyDown',
+          )
+          .map((c) => c.params['text'] as String)
+          .toList();
+      expect(otpKeys, equals(<String>['1', '5', '5', '5', '7', '6']));
     },
   );
 }
