@@ -11,6 +11,7 @@ import '../scope.dart';
 import '../state/notes_store.dart';
 import '../state/settings_store.dart';
 import '../theme.dart';
+import 'browser/browser_pane.dart';
 import 'buddy/buddy_call_view.dart';
 import 'buddy/buddy_chat_pane.dart';
 import 'buddy/buddy_right_panel.dart';
@@ -34,6 +35,9 @@ const double _minimumLeftRailWidth = 240;
 const double _maximumLeftRailWidth = 480;
 const double _leftRailHandleWidth = 8;
 const double _rightPanelWidth = 360;
+const double _initialBrowserWidth = 480;
+const double _minimumBrowserWidth = 360;
+const double _maximumBrowserWidth = 900;
 const double _minimumChatWidth = 320;
 
 /// SpeedDial shell: three-column responsive control surface. Wide layouts get
@@ -273,6 +277,9 @@ class _ShellState extends State<_Shell> {
   double _leftRailWidth = _initialLeftRailWidth;
   double? _resizeStartX;
   double? _resizeStartWidth;
+  double _browserWidth = _initialBrowserWidth;
+  double? _browserResizeStartX;
+  double? _browserResizeStartWidth;
   final GlobalKey<ScaffoldState> _narrowScaffoldKey =
       GlobalKey<ScaffoldState>();
   final FocusNode _composerFocusNode = FocusNode();
@@ -427,66 +434,171 @@ class _ShellState extends State<_Shell> {
                       builder:
                           (BuildContext context, BoxConstraints paneBounds) {
                             final double availableWidth = paneBounds.maxWidth;
-                            return Row(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                                if (_leftOpen)
-                                  SizedBox(
-                                    width: _constrainLeftRailWidth(
-                                      _leftRailWidth,
-                                      availableWidth,
-                                    ),
-                                    child: LeftRail(
-                                      onSessionCreated: _onSessionCreated,
-                                    ),
-                                  ),
-                                if (_leftOpen)
-                                  MouseRegion(
-                                    cursor: SystemMouseCursors.resizeColumn,
-                                    child: GestureDetector(
-                                      key: const Key('left-rail-resize-handle'),
-                                      behavior: HitTestBehavior.opaque,
-                                      onHorizontalDragDown:
-                                          (DragDownDetails details) =>
-                                              _startLeftRailResize(
-                                                details,
-                                                availableWidth,
-                                              ),
-                                      onHorizontalDragUpdate:
-                                          (DragUpdateDetails details) =>
-                                              _updateLeftRailResize(
-                                                details,
-                                                availableWidth,
-                                              ),
-                                      onHorizontalDragEnd: (DragEndDetails _) =>
-                                          _endLeftRailResize(),
-                                      onHorizontalDragCancel:
-                                          _endLeftRailResize,
-                                      child: const VerticalDivider(
-                                        width: _leftRailHandleWidth,
+                            final AppData data = AppScope.of(context);
+                            return ListenableBuilder(
+                              listenable: data.browser,
+                              builder: (BuildContext context, Widget? _) {
+                                final String? browserDaemonId =
+                                    data.browser.openDaemonId;
+                                final bool browserOpen =
+                                    browserDaemonId != null;
+                                final bool browserExpanded =
+                                    browserOpen && data.browser.expanded;
+                                return Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: <Widget>[
+                                    if (_leftOpen)
+                                      SizedBox(
+                                        width: _constrainLeftRailWidth(
+                                          _leftRailWidth,
+                                          availableWidth,
+                                        ),
+                                        child: LeftRail(
+                                          onSessionCreated: _onSessionCreated,
+                                        ),
+                                      ),
+                                    if (_leftOpen)
+                                      MouseRegion(
+                                        cursor: SystemMouseCursors.resizeColumn,
+                                        child: GestureDetector(
+                                          key: const Key(
+                                            'left-rail-resize-handle',
+                                          ),
+                                          behavior: HitTestBehavior.opaque,
+                                          onHorizontalDragDown:
+                                              (DragDownDetails details) =>
+                                                  _startLeftRailResize(
+                                                    details,
+                                                    availableWidth,
+                                                  ),
+                                          onHorizontalDragUpdate:
+                                              (DragUpdateDetails details) =>
+                                                  _updateLeftRailResize(
+                                                    details,
+                                                    availableWidth,
+                                                  ),
+                                          onHorizontalDragEnd:
+                                              (DragEndDetails _) =>
+                                                  _endLeftRailResize(),
+                                          onHorizontalDragCancel:
+                                              _endLeftRailResize,
+                                          child: const VerticalDivider(
+                                            width: _leftRailHandleWidth,
+                                            thickness: 1,
+                                          ),
+                                        ),
+                                      ),
+                                    if (browserExpanded)
+                                      Expanded(
+                                        child: BrowserPane(
+                                          key: ValueKey<String>(
+                                            'browser-pane:$browserDaemonId',
+                                          ),
+                                          daemonId: browserDaemonId,
+                                          isMobileLayout: false,
+                                        ),
+                                      )
+                                    else ...<Widget>[
+                                      Expanded(
+                                        child: _CenterPane(
+                                          chatPaneKey: _chatPaneKey,
+                                          composerFocusNode: _composerFocusNode,
+                                          onOpenWatchers: () {
+                                            if (!_rightOpen) {
+                                              setState(() => _rightOpen = true);
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      if (browserOpen) ...<Widget>[
+                                        MouseRegion(
+                                          cursor:
+                                              SystemMouseCursors.resizeColumn,
+                                          child: GestureDetector(
+                                            key: const Key(
+                                              'browser-resize-handle',
+                                            ),
+                                            behavior: HitTestBehavior.opaque,
+                                            onHorizontalDragDown:
+                                                (DragDownDetails details) {
+                                                  _browserResizeStartX = details
+                                                      .globalPosition
+                                                      .dx;
+                                                  _browserResizeStartWidth =
+                                                      _constrainBrowserWidth(
+                                                        _browserWidth,
+                                                        availableWidth,
+                                                      );
+                                                },
+                                            onHorizontalDragUpdate:
+                                                (DragUpdateDetails details) {
+                                                  final double? startX =
+                                                      _browserResizeStartX;
+                                                  final double? startW =
+                                                      _browserResizeStartWidth;
+                                                  if (startX == null ||
+                                                      startW == null) {
+                                                    return;
+                                                  }
+                                                  final double next =
+                                                      _constrainBrowserWidth(
+                                                        startW -
+                                                            (details
+                                                                    .globalPosition
+                                                                    .dx -
+                                                                startX),
+                                                        availableWidth,
+                                                      );
+                                                  if (next != _browserWidth) {
+                                                    setState(
+                                                      () =>
+                                                          _browserWidth = next,
+                                                    );
+                                                  }
+                                                },
+                                            onHorizontalDragEnd: (_) {
+                                              _browserResizeStartX = null;
+                                              _browserResizeStartWidth = null;
+                                            },
+                                            onHorizontalDragCancel: () {
+                                              _browserResizeStartX = null;
+                                              _browserResizeStartWidth = null;
+                                            },
+                                            child: const VerticalDivider(
+                                              width: _leftRailHandleWidth,
+                                              thickness: 1,
+                                            ),
+                                          ),
+                                        ),
+                                        SizedBox(
+                                          width: _constrainBrowserWidth(
+                                            _browserWidth,
+                                            availableWidth,
+                                          ),
+                                          child: BrowserPane(
+                                            key: ValueKey<String>(
+                                              'browser-pane:$browserDaemonId',
+                                            ),
+                                            daemonId: browserDaemonId,
+                                            isMobileLayout: false,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                    if (_rightOpen && !browserExpanded)
+                                      const VerticalDivider(
+                                        width: 1,
                                         thickness: 1,
                                       ),
-                                    ),
-                                  ),
-                                Expanded(
-                                  child: _CenterPane(
-                                    chatPaneKey: _chatPaneKey,
-                                    composerFocusNode: _composerFocusNode,
-                                    onOpenWatchers: () {
-                                      if (!_rightOpen) {
-                                        setState(() => _rightOpen = true);
-                                      }
-                                    },
-                                  ),
-                                ),
-                                if (_rightOpen)
-                                  const VerticalDivider(width: 1, thickness: 1),
-                                if (_rightOpen)
-                                  const SizedBox(
-                                    width: _rightPanelWidth,
-                                    child: _RightPaneSlot(),
-                                  ),
-                              ],
+                                    if (_rightOpen && !browserExpanded)
+                                      const SizedBox(
+                                        width: _rightPanelWidth,
+                                        child: _RightPaneSlot(),
+                                      ),
+                                  ],
+                                );
+                              },
                             );
                           },
                     ),
@@ -516,6 +628,7 @@ class _ShellState extends State<_Shell> {
             drawerEdgeDragWidth: constraints.maxWidth,
             appBar: flutterTopBar
                 ? AppBar(
+                    titleSpacing: 4,
                     leading: IconButton(
                       tooltip: 'Open navigation menu',
                       icon: const Icon(Icons.menu),
@@ -525,10 +638,14 @@ class _ShellState extends State<_Shell> {
                     title: const _TopBarTitle(expandable: true),
                     actions: <Widget>[
                       const _DaemonStatusChip(),
+                      _BrowserButton(
+                        compact: true,
+                        onPressed: () => _openOrToggleBrowser(context),
+                      ),
                       const _ThemeModeButton(),
-                      const SizedBox(width: 4),
                       IconButton(
                         tooltip: 'Open notes',
+                        visualDensity: VisualDensity.compact,
                         icon: const _NotesIcon(),
                         onPressed: () => _openRightSheet(context),
                       ),
@@ -548,21 +665,98 @@ class _ShellState extends State<_Shell> {
                 ),
               ),
             ),
-            body: TouchSlop(
-              slop: chatSlop,
-              child: _CenterPane(
-                chatPaneKey: _chatPaneKey,
-                composerFocusNode: _composerFocusNode,
-                mobileHomeChip: flutterTopBar && !keyboardOpen
-                    ? const MobileHomeChip()
-                    : null,
-                onOpenWatchers: () =>
-                    _openRightSheet(context, initialBuddyTab: 1),
-              ),
+            body: ListenableBuilder(
+              listenable: AppScope.of(context).browser,
+              builder: (BuildContext context, Widget? _) {
+                final AppData data = AppScope.of(context);
+                final String? browserDaemonId = data.browser.openDaemonId;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    TouchSlop(
+                      slop: chatSlop,
+                      child: _CenterPane(
+                        chatPaneKey: _chatPaneKey,
+                        composerFocusNode: _composerFocusNode,
+                        mobileHomeChip: flutterTopBar && !keyboardOpen
+                            ? const MobileHomeChip()
+                            : null,
+                        onOpenWatchers: () =>
+                            _openRightSheet(context, initialBuddyTab: 1),
+                      ),
+                    ),
+                    if (browserDaemonId != null)
+                      PopScope(
+                        canPop: false,
+                        onPopInvokedWithResult: (bool didPop, Object? _) {
+                          if (!didPop) {
+                            unawaited(data.browser.closeBrowser());
+                          }
+                        },
+                        child: BrowserPane(
+                          key: ValueKey<String>(
+                            'mobile-browser:$browserDaemonId',
+                          ),
+                          daemonId: browserDaemonId,
+                          isMobileLayout: true,
+                        ),
+                      ),
+                  ],
+                );
+              },
             ),
           ),
         );
       },
+    );
+  }
+
+  double _constrainBrowserWidth(double desired, double availableWidth) {
+    final double leftSpace = _leftOpen ? _leftRailWidth + _leftRailHandleWidth : 0;
+    final double rightSpace = _rightOpen ? _rightPanelWidth + 1 : 0;
+    final double maxAllowed = math.min(
+      _maximumBrowserWidth,
+      math.max(_minimumBrowserWidth, availableWidth - leftSpace - rightSpace - _minimumChatWidth),
+    );
+    return desired.clamp(_minimumBrowserWidth, maxAllowed).toDouble();
+  }
+
+  void _openOrToggleBrowser(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    if (data.browser.isOpen) {
+      unawaited(data.browser.closeBrowser());
+      return;
+    }
+    final String? daemonId =
+        data.selection.selectedDaemonId ??
+        (data.connections.activeEndpoints.isNotEmpty
+            ? data.connections.activeEndpoints.first.id
+            : null);
+    if (daemonId == null) {
+      showToast(context, 'Connect a daemon to open the browser');
+      return;
+    }
+    final Size size = MediaQuery.sizeOf(context);
+    final bool mobile = size.width < kDesktopBreakpoint;
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
+    unawaited(
+      data.browser
+          .openBrowser(
+            daemonId,
+            autoMobileFit: mobile,
+            mobileWidth: mobile ? size.width.round() : null,
+            mobileHeight: mobile ? math.max(520, (size.height - 110).round()) : null,
+            devicePixelRatio: dpr,
+          )
+          .catchError((Object error) {
+            if (context.mounted) {
+              showToast(
+                context,
+                'Could not open browser: $error',
+                tone: ToastTone.error,
+              );
+            }
+          }),
     );
   }
 
@@ -748,6 +942,12 @@ class _DesktopTopBar extends StatelessWidget {
                 ),
               ),
               const _DaemonStatusChip(),
+              _BrowserButton(
+                onPressed: () =>
+                    context.findAncestorStateOfType<_ShellState>()?._openOrToggleBrowser(
+                      context,
+                    ),
+              ),
               const _ThemeModeButton(),
               const SizedBox(width: 4),
               IconButton(
@@ -1104,6 +1304,65 @@ class _DaemonStatusChip extends StatelessWidget {
                   ],
                 ),
               ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Top-bar button to open/close the daemon's shared browser. Displays an amber
+/// attention dot when an agent/Buddy is waiting on human login/2FA, and tints
+/// with ember while open or while an agent is actively driving a tab.
+class _BrowserButton extends StatelessWidget {
+  const _BrowserButton({required this.onPressed, this.compact = false});
+
+  final VoidCallback onPressed;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[
+        data.browser,
+        data.selection,
+        data.connections,
+      ]),
+      builder: (BuildContext context, Widget? _) {
+        final String? daemonId =
+            data.selection.selectedDaemonId ??
+            (data.connections.activeEndpoints.isNotEmpty
+                ? data.connections.activeEndpoints.first.id
+                : null);
+        final bool offline = daemonId == null
+            ? false
+            : data.connections.statusOf(daemonId).outOfReach;
+        final bool hasAttention =
+            daemonId != null && data.browser.hasAttentionFor(daemonId);
+        final bool agentActive =
+            daemonId != null && data.browser.isAgentActiveFor(daemonId);
+        final bool open = data.browser.isOpen;
+        return IconButton(
+          key: const Key('toggle-browser-button'),
+          visualDensity: compact ? VisualDensity.compact : null,
+          tooltip: hasAttention
+              ? 'Browser needs you'
+              : (open ? 'Close browser' : 'Open shared browser'),
+          onPressed: onPressed,
+          icon: Badge(
+            isLabelVisible: hasAttention && !offline,
+            backgroundColor: sdColors.waitingPermission,
+            smallSize: 8,
+            child: Icon(
+              Icons.public_rounded,
+              size: compact ? 20 : null,
+              color: (open || (agentActive && !offline))
+                  ? scheme.primary
+                  : null,
             ),
           ),
         );

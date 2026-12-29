@@ -5,6 +5,7 @@
 /// fills them in. `toJson` includes them only when non-null.
 library;
 
+import 'browser.dart';
 import 'explainer/explainer.dart';
 import 'models.dart';
 
@@ -52,6 +53,7 @@ sealed class SessionEvent {
         'userMessage' => UserMessageEvent.fromJson(json),
         'image' => ImageEvent.fromJson(json),
         'explainer' => ExplainerEvent.fromJson(json),
+        'browserAttention' => BrowserAttentionEvent.fromJson(json),
         'agentMessageChunk' => AgentMessageChunkEvent.fromJson(json),
         'agentThoughtChunk' => AgentThoughtChunkEvent.fromJson(json),
         'toolCall' => ToolCallEvent.fromJson(json),
@@ -118,6 +120,7 @@ SessionEvent summarizeSessionEvent(SessionEvent event) => switch (event) {
     seq: e.seq,
     timestamp: e.timestamp,
   ),
+  BrowserAttentionEvent e => e,
   _ => event,
 };
 
@@ -789,4 +792,46 @@ class HistoryRewoundEvent extends SessionEvent {
     if (seq != null) 'seq': seq,
     if (timestamp != null) 'timestamp': _formatTimestamp(timestamp!),
   };
+}
+
+/// An agent or Buddy asked the user to intervene in the daemon's shared
+/// browser (login, 2FA, CAPTCHA, or confirmation).
+class BrowserAttentionEvent extends SessionEvent {
+  const BrowserAttentionEvent({
+    required this.attention,
+    this.resolved = false,
+    this.outcome,
+    super.seq,
+    super.timestamp,
+  });
+
+  final BrowserAttention attention;
+  final bool resolved;
+  final String? outcome;
+
+  factory BrowserAttentionEvent.fromJson(Map<String, Object?> json) =>
+      BrowserAttentionEvent(
+        attention: BrowserAttention.fromJson(
+          json['attention']! as Map<String, Object?>,
+        ),
+        resolved: (json['resolved'] as bool?) ?? false,
+        outcome: json['outcome'] as String?,
+        seq: json['seq'] as int?,
+        timestamp: _parseTimestamp(json['timestamp']),
+      );
+
+  @override
+  Map<String, Object?> toJson() {
+    final localSeq = seq;
+    final localTimestamp = timestamp;
+    final localOutcome = outcome;
+    return <String, Object?>{
+      'type': 'browserAttention',
+      'attention': attention.toJson(),
+      if (resolved) 'resolved': true,
+      'outcome': ?localOutcome,
+      'seq': ?localSeq,
+      if (localTimestamp != null) 'timestamp': _formatTimestamp(localTimestamp),
+    };
+  }
 }

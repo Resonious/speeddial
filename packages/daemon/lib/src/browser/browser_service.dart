@@ -1,0 +1,897 @@
+/// Daemon-owned Chromium lifecycle, persistent profile management, tab
+/// coordination, loopback CDP lazy-proxy, and human-in-the-loop attention queue.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+import 'package:uuid/uuid.dart';
+
+import '../executable_lookup.dart';
+import '../paths.dart';
+import 'browser_tab_controller.dart';
+import 'cdp_client.dart';
+import 'cdp_lazy_proxy.dart';
+
+/// Handle returned by a [BrowserLauncher] representing one running Chromium.
+class LaunchedBrowser {
+  const LaunchedBrowser({
+    required this.debugPort,
+    required this.browserWebSocketUrl,
+    required this.stop,
+    this.onExit,
+  });
+
+  final int debugPort;
+  final Uri browserWebSocketUrl;
+  final Future<void> Function() stop;
+  final Future<void>? onExit;
+}
+
+/// Strategy for launching Chromium; overridden in tests to connect to an
+/// in-process fake CDP server without invoking a real browser binary.
+typedef BrowserLauncher = Future<LaunchedBrowser> Function({
+  required String executable,
+  required String userDataDir,
+  required bool headless,
+});
+
+class _PendingAttention {
+  _PendingAttention({required this.attention, this.completer});
+
+  final BrowserAttention attention;
+  final Completer<({String outcome, String? note})>? completer;
+}
+
+/// Manages the daemon's shared Chromium instance and exposes high-level
+/// operations for both `browser.*` RPC handlers and built-in MCP tools.
+class BrowserService {
+  BrowserService({
+    String? dataDir,
+    this.headless = true,
+    this.executableOverride,
+    BrowserLauncher? launcher,
+    CdpWebSocketConnector? cdpConnector,
+    this.settleDelay = const Duration(milliseconds: 150),
+    this.onLog,
+  }) : _dataDir = dataDir ?? _defaultBrowserDataDir(),
+       _launcher = launcher ?? _launchSystemChromium,
+       _cdpConnector = cdpConnector { // ignore: prefer_initializing_formals
+    _executable = _resolveExecutable(executableOverride);
+    _proxy = CdpLazyProxy(
+      ensureChromePort: ensureRunningPort,
+      resolveTargetId: _resolveTargetIdForProxy,
+      onAgentActivity: _handleProxyAgentActivity,
+    );
+  }
+
+  final String _dataDir;
+  final bool headless;
+  final String? executableOverride;
+  final BrowserLauncher _launcher;
+  final CdpWebSocketConnector? _cdpConnector;
+  final Duration settleDelay;
+  final void Function(String message)? onLog;
+  final Uuid _uuid = const Uuid();
+
+  late final CdpLazyProxy _proxy;
+  String? _executable;
+  String _profileId = kBrowserDefaultProfileId;
+  LaunchedBrowser? _launched;
+  CdpClient? _cdp;
+  StreamSubscription<CdpEvent>? _cdpSub;
+  Future<void>? _launching;
+  bool _disposed = false;
+
+  final Map<String, BrowserTabController> _tabsByTargetId =
+      <String, BrowserTabController>{};
+  final Map<String, BrowserTabController> _tabsBySessionId =
+      <String, BrowserTabController>{};
+  final Map<String, ({String targetId, String filename})> _downloadsByGuid =
+      <String, ({String targetId, String filename})>{};
+  final List<_PendingAttention> _attentions = <_PendingAttention>[];
+  final StreamController<BrowserStatus> _statusController =
+      StreamController<BrowserStatus>.broadcast();
+
+  /// Emits whenever browser running state, tab list, or active attention changes.
+  Stream<BrowserStatus> get statusChanges => _statusController.stream;
+
+  /// Stable loopback HTTP URL for `SPEEDDIAL_BROWSER_CDP_URL` (available once
+  /// [startProxy] has completed).
+  String? get cdpProxyUrl => _proxy.url;
+
+  bool get isAvailable => _executable != null;
+  bool get isRunning => _launched != null && _cdp != null && !_cdp!.isClosed;
+
+  /// Current browser status snapshot.
+  BrowserStatus status() => BrowserStatus(
+    available: isAvailable,
+    running: isRunning,
+    executable: _executable,
+    profileId: _profileId,
+    cdpProxyUrl: _proxy.url,
+    tabs: <BrowserTab>[
+      for (final BrowserTabController tab in _tabsByTargetId.values) tab.tab,
+    ],
+    attention: _attentions.isEmpty ? null : _attentions.first.attention,
+  );
+
+  /// Starts the loopback CDP lazy-proxy (0 MB Chromium overhead until first use).
+  Future<void> startProxy() async {
+    if (_disposed) return;
+    await _proxy.start();
+  }
+
+  /// Ensures Chromium is running and returns its local CDP port.
+  Future<int> ensureRunningPort({String? profileId}) async {
+    await ensureRunning(profileId: profileId);
+    final LaunchedBrowser? launched = _launched;
+    if (launched == null) {
+      throw DaemonError(-32010, 'Shared browser failed to start');
+    }
+    return launched.debugPort;
+  }
+
+  /// Lazily launches Chromium (if not already running) and attaches to existing
+  /// page targets.
+  Future<BrowserStatus> ensureRunning({String? profileId}) async {
+    if (_disposed) {
+      throw DaemonError(-32010, 'Browser service is closed');
+    }
+    final String requestedProfile = _sanitizeProfileId(
+      profileId ?? _profileId,
+    );
+    if (isRunning && requestedProfile == _profileId) {
+      return status();
+    }
+    if (isRunning && requestedProfile != _profileId) {
+      await stop();
+    }
+    _profileId = requestedProfile;
+
+    final Future<void>? inFlight = _launching;
+    if (inFlight != null) {
+      await inFlight;
+      return status();
+    }
+
+    final Completer<void> completer = Completer<void>();
+    _launching = completer.future;
+    try {
+      await _startBrowserLocked();
+      completer.complete();
+    } on Object catch (error, stackTrace) {
+      completer.completeError(error, stackTrace);
+      rethrow;
+    } finally {
+      _launching = null;
+    }
+    return status();
+  }
+
+  /// Stops the running Chromium process while preserving the persistent profile.
+  Future<void> stop() async {
+    final CdpClient? cdp = _cdp;
+    _cdp = null;
+    final StreamSubscription<CdpEvent>? sub = _cdpSub;
+    _cdpSub = null;
+    if (sub != null) await sub.cancel();
+
+    final List<BrowserTabController> tabs = _tabsByTargetId.values.toList(
+      growable: false,
+    );
+    _tabsByTargetId.clear();
+    _tabsBySessionId.clear();
+    for (final BrowserTabController tab in tabs) {
+      await tab.dispose();
+    }
+    if (cdp != null) {
+      await cdp.close();
+    }
+
+    final LaunchedBrowser? launched = _launched;
+    _launched = null;
+    if (launched != null) {
+      try {
+        await launched.stop();
+      } on Object {
+        // Best-effort process teardown.
+      }
+    }
+    _emitStatus();
+  }
+
+  /// Creates a new page tab and returns its metadata.
+  Future<BrowserTab> createTab({String? url}) async {
+    await ensureRunning();
+    final String targetUrl =
+        (url == null || url.trim().isEmpty)
+            ? 'about:blank'
+            : normalizeBrowserUrl(url);
+    final Map<String, Object?> result = await _cdp!.call(
+      'Target.createTarget',
+      <String, Object?>{'url': targetUrl},
+    );
+    final String targetId = result['targetId']! as String;
+    final BrowserTabController controller = await _ensureTabAttached(
+      targetId,
+      url: targetUrl,
+    );
+    _emitStatus();
+    return controller.tab;
+  }
+
+  /// Closes a page tab by [targetId].
+  Future<void> closeTab(String targetId) async {
+    if (!isRunning) return;
+    await _cdp!.call(
+      'Target.closeTarget',
+      <String, Object?>{'targetId': targetId},
+    );
+    await _removeTab(targetId);
+  }
+
+  /// Brings [targetId] to front in Chromium.
+  Future<BrowserTab> activateTab(String targetId) async {
+    await ensureRunning();
+    final BrowserTabController tab = _requireTab(targetId);
+    await _cdp!.call(
+      'Target.activateTarget',
+      <String, Object?>{'targetId': targetId},
+    );
+    return tab.tab;
+  }
+
+  /// Navigates [targetId] by URL or history/reload action.
+  Future<BrowserTab> navigate({
+    required String targetId,
+    String? url,
+    String? action,
+  }) async {
+    await ensureRunning();
+    final BrowserTabController tab = _requireTab(targetId);
+    return tab.navigate(url: url, action: action);
+  }
+
+  /// Changes the viewport mode and dimensions for [targetId].
+  Future<BrowserTab> setViewport({
+    required String targetId,
+    required BrowserViewportMode mode,
+    int? width,
+    int? height,
+    double? deviceScaleFactor,
+  }) async {
+    await ensureRunning();
+    final BrowserTabController tab = _requireTab(targetId);
+    return tab.setViewport(
+      mode: mode,
+      width: width,
+      height: height,
+      deviceScaleFactor: deviceScaleFactor,
+    );
+  }
+
+  /// Subscribes [clientId] to frames and interactive events for [targetId].
+  Future<({BrowserTab tab, BrowserFrame? frame})> subscribe({
+    required String targetId,
+    required BrowserTabSubscriber subscriber,
+  }) async {
+    await ensureRunning();
+    final BrowserTabController tab = _requireTab(targetId);
+    final BrowserFrame? frame = await tab.subscribe(subscriber);
+    return (tab: tab.tab, frame: frame);
+  }
+
+  /// Unsubscribes [clientId] from [targetId] (or all tabs if [targetId] is null).
+  Future<void> unsubscribe(String clientId, {String? targetId}) async {
+    if (targetId != null) {
+      await _tabsByTargetId[targetId]?.unsubscribe(clientId);
+      return;
+    }
+    final List<BrowserTabController> tabs = _tabsByTargetId.values.toList(
+      growable: false,
+    );
+    for (final BrowserTabController tab in tabs) {
+      await tab.unsubscribe(clientId);
+    }
+  }
+
+  /// Releases the next conflated frame for [clientId] on [targetId].
+  void ackFrame({
+    required String clientId,
+    required String targetId,
+    required int frameId,
+    int? quality,
+  }) {
+    _tabsByTargetId[targetId]?.ackFrame(clientId, frameId, quality: quality);
+  }
+
+  Future<void> dispatchPointer({
+    required String targetId,
+    required String kind,
+    required double x,
+    required double y,
+    double deltaX = 0,
+    double deltaY = 0,
+    String button = 'left',
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
+    await ensureRunning();
+    await _requireTab(targetId).dispatchPointer(
+      kind: kind,
+      x: x,
+      y: y,
+      deltaX: deltaX,
+      deltaY: deltaY,
+      button: button,
+      clickCount: clickCount,
+      modifiers: modifiers,
+    );
+  }
+
+  Future<void> dispatchKey({
+    required String targetId,
+    required String type,
+    String? key,
+    String? code,
+    String? text,
+    int? windowsVirtualKeyCode,
+    int modifiers = 0,
+  }) async {
+    await ensureRunning();
+    await _requireTab(targetId).dispatchKey(
+      type: type,
+      key: key,
+      code: code,
+      text: text,
+      windowsVirtualKeyCode: windowsVirtualKeyCode,
+      modifiers: modifiers,
+    );
+  }
+
+  Future<void> insertText({
+    required String targetId,
+    required String text,
+    bool replaceAll = false,
+  }) async {
+    await ensureRunning();
+    await _requireTab(targetId).insertText(text, replaceAll: replaceAll);
+  }
+
+  Future<void> blurInput(String targetId) async {
+    if (!isRunning) return;
+    await _tabsByTargetId[targetId]?.blur();
+  }
+
+  Future<void> handleDialog({
+    required String targetId,
+    required bool accept,
+    String? promptText,
+  }) async {
+    await ensureRunning();
+    await _requireTab(targetId).handleDialog(
+      accept: accept,
+      promptText: promptText,
+    );
+  }
+
+  Future<void> respondFileChooser({
+    required String targetId,
+    required int backendNodeId,
+    required List<String> files,
+  }) async {
+    await ensureRunning();
+    await _requireTab(targetId).respondFileChooser(
+      backendNodeId: backendNodeId,
+      files: files,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Human-in-the-loop Attention Queue
+  // -------------------------------------------------------------------------
+
+  /// Creates an attention request and optionally waits until the user resolves
+  /// it via [resolveAttention].
+  Future<({BrowserAttention attention, Future<({String outcome, String? note})>? completion})>
+  requestAttention({
+    required String reason,
+    String? sessionId,
+    String? tabId,
+    String? url,
+    bool blocking = true,
+  }) async {
+    await ensureRunning();
+    BrowserTabController tab;
+    if (tabId != null && _tabsByTargetId.containsKey(tabId)) {
+      tab = _tabsByTargetId[tabId]!;
+      if (url != null && url.trim().isNotEmpty) {
+        await tab.navigate(url: url);
+      }
+    } else if (url != null && url.trim().isNotEmpty) {
+      final BrowserTab created = await createTab(url: url);
+      tab = _tabsByTargetId[created.id]!;
+    } else if (_tabsByTargetId.isNotEmpty) {
+      tab = _tabsByTargetId.values.first;
+    } else {
+      final BrowserTab created = await createTab(url: 'about:blank');
+      tab = _tabsByTargetId[created.id]!;
+    }
+
+    final BrowserAttention attention = BrowserAttention(
+      id: _uuid.v4().replaceAll('-', ''),
+      sessionId: sessionId,
+      tabId: tab.targetId,
+      reason: reason.trim(),
+      url: tab.tab.url.isEmpty ? url : tab.tab.url,
+      createdAt: DateTime.now().toUtc(),
+      blocking: blocking,
+    );
+    final Completer<({String outcome, String? note})>? completer = blocking
+        ? Completer<({String outcome, String? note})>()
+        : null;
+    _attentions.add(
+      _PendingAttention(attention: attention, completer: completer),
+    );
+    _emitStatus();
+    return (attention: attention, completion: completer?.future);
+  }
+
+  /// Resolves an active attention request (called from `browser.attention.resolve`
+  /// or `browser_release_attention`).
+  BrowserAttention? resolveAttention({
+    required String attentionId,
+    required String outcome,
+    String? note,
+  }) {
+    final int idx = _attentions.indexWhere(
+      (_PendingAttention item) => item.attention.id == attentionId,
+    );
+    if (idx < 0) return null;
+    final _PendingAttention removed = _attentions.removeAt(idx);
+    final Completer<({String outcome, String? note})>? completer =
+        removed.completer;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete((outcome: outcome, note: note));
+    }
+    _emitStatus();
+    return removed.attention;
+  }
+
+  /// Cancels any parked attention requests owned by [sessionId] (e.g. on turn
+  /// cancel or session delete).
+  void cancelAttentionForSession(String sessionId) {
+    bool changed = false;
+    _attentions.removeWhere((_PendingAttention item) {
+      if (item.attention.sessionId != sessionId) return false;
+      changed = true;
+      final Completer<({String outcome, String? note})>? c = item.completer;
+      if (c != null && !c.isCompleted) {
+        c.complete((outcome: 'cancel', note: 'Session cancelled'));
+      }
+      return true;
+    });
+    if (changed) _emitStatus();
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    for (final _PendingAttention item in _attentions) {
+      final Completer<({String outcome, String? note})>? c = item.completer;
+      if (c != null && !c.isCompleted) {
+        c.complete((outcome: 'cancel', note: 'Daemon shutting down'));
+      }
+    }
+    _attentions.clear();
+    await stop();
+    await _proxy.close();
+    if (!_statusController.isClosed) {
+      await _statusController.close();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Internals
+  // -------------------------------------------------------------------------
+
+  Future<void> _startBrowserLocked() async {
+    _executable ??= _resolveExecutable(executableOverride);
+    final String? exe = _executable;
+    if (exe == null) {
+      throw DaemonError(
+        -32010,
+        'No Chromium or Google Chrome binary found on this host. '
+        'Install Chrome/Chromium or set SPEEDDIAL_BROWSER_EXECUTABLE.',
+      );
+    }
+
+    final String profileDir = p.join(_dataDir, 'profiles', _profileId);
+    final String downloadDir = p.join(_dataDir, 'downloads');
+    _ensurePrivateDir(profileDir);
+    _ensurePrivateDir(downloadDir);
+
+    final LaunchedBrowser launched = await _launcher(
+      executable: exe,
+      userDataDir: profileDir,
+      headless: headless,
+    );
+    _launched = launched;
+
+    final CdpClient cdp;
+    try {
+      cdp = await CdpClient.connect(
+        launched.browserWebSocketUrl,
+        connector: _cdpConnector,
+      );
+    } on Object {
+      _launched = null;
+      await launched.stop();
+      rethrow;
+    }
+
+    _cdp = cdp;
+    _cdpSub = cdp.events.listen(_handleCdpEvent);
+    unawaited(
+      cdp.done.then((_) {
+        if (identical(_cdp, cdp) && !_disposed) {
+          onLog?.call('Shared Chromium CDP connection closed');
+          unawaited(stop());
+        }
+      }),
+    );
+
+    // Enable download tracking & target discovery at the browser level.
+    try {
+      await cdp.call('Browser.setDownloadBehavior', <String, Object?>{
+        'behavior': 'allowAndName',
+        'downloadPath': downloadDir,
+        'eventsEnabled': true,
+      });
+    } on Object {
+      // Older/fake CDP servers may omit Browser.setDownloadBehavior.
+    }
+    try {
+      await cdp.call('Target.setDiscoverTargets', const <String, Object?>{
+        'discover': true,
+      });
+    } on Object {
+      // Best-effort.
+    }
+
+    // Attach to existing page targets or open an initial blank tab.
+    final Map<String, Object?> targetsRes = await cdp.call('Target.getTargets');
+    final List<Object?> infos =
+        (targetsRes['targetInfos'] as List<Object?>?) ?? const <Object?>[];
+    for (final Object? raw in infos) {
+      if (raw is! Map) continue;
+      if (raw['type'] != 'page') continue;
+      final String? id = raw['targetId'] as String?;
+      if (id == null || id.isEmpty) continue;
+      await _ensureTabAttached(
+        id,
+        url: raw['url'] as String?,
+        title: raw['title'] as String?,
+      );
+    }
+    if (_tabsByTargetId.isEmpty) {
+      final Map<String, Object?> created = await cdp.call(
+        'Target.createTarget',
+        const <String, Object?>{'url': 'about:blank'},
+      );
+      final String? id = created['targetId'] as String?;
+      if (id != null && id.isNotEmpty) {
+        await _ensureTabAttached(id, url: 'about:blank');
+      }
+    }
+    _emitStatus();
+  }
+
+  Future<BrowserTabController> _ensureTabAttached(
+    String targetId, {
+    String? url,
+    String? title,
+  }) async {
+    final BrowserTabController? existing = _tabsByTargetId[targetId];
+    if (existing != null) {
+      existing.updateTargetInfo(url: url, title: title);
+      return existing;
+    }
+    final CdpClient? cdp = _cdp;
+    if (cdp == null || cdp.isClosed) {
+      throw DaemonError(-32010, 'Browser is not running');
+    }
+    final Map<String, Object?> attached = await cdp.call(
+      'Target.attachToTarget',
+      <String, Object?>{'targetId': targetId, 'flatten': true},
+    );
+    final String sessionId = attached['sessionId']! as String;
+    final BrowserTabController controller = BrowserTabController(
+      targetId: targetId,
+      sessionId: sessionId,
+      cdp: cdp,
+      initialTab: BrowserTab(
+        id: targetId,
+        url: url ?? 'about:blank',
+        title: title ?? '',
+      ),
+      settleDelay: settleDelay,
+      onTabChanged: (_) => _emitStatus(),
+    );
+    _tabsByTargetId[targetId] = controller;
+    _tabsBySessionId[sessionId] = controller;
+    await controller.initialize();
+    return controller;
+  }
+
+  Future<void> _removeTab(String targetId) async {
+    final BrowserTabController? removed = _tabsByTargetId.remove(targetId);
+    if (removed == null) return;
+    _tabsBySessionId.remove(removed.sessionId);
+    await removed.dispose();
+    _emitStatus();
+  }
+
+  BrowserTabController _requireTab(String targetId) {
+    final BrowserTabController? tab = _tabsByTargetId[targetId];
+    if (tab == null) {
+      throw DaemonError(-32002, 'Browser tab not found: $targetId');
+    }
+    return tab;
+  }
+
+  void _handleCdpEvent(CdpEvent event) {
+    if (_disposed) return;
+    final String? sid = event.sessionId;
+    if (sid != null) {
+      _tabsBySessionId[sid]?.handleCdpEvent(event);
+      return;
+    }
+    switch (event.method) {
+      case 'Target.targetCreated':
+        final Object? info = event.params['targetInfo'];
+        if (info is Map && info['type'] == 'page') {
+          final String? id = info['targetId'] as String?;
+          if (id != null && !_tabsByTargetId.containsKey(id)) {
+            unawaited(
+              _ensureTabAttached(
+                id,
+                url: info['url'] as String?,
+                title: info['title'] as String?,
+              ).then((_) => _emitStatus()).catchError((Object _) {}),
+            );
+          }
+        }
+      case 'Target.targetInfoChanged':
+        final Object? info = event.params['targetInfo'];
+        if (info is Map && info['type'] == 'page') {
+          final String? id = info['targetId'] as String?;
+          if (id != null) {
+            _tabsByTargetId[id]?.updateTargetInfo(
+              url: info['url'] as String?,
+              title: info['title'] as String?,
+            );
+          }
+        }
+      case 'Target.targetDestroyed':
+        final String? id = event.params['targetId'] as String?;
+        if (id != null) {
+          unawaited(_removeTab(id));
+        }
+      case 'Browser.downloadWillBegin':
+        final String? guid = event.params['guid'] as String?;
+        if (guid != null) {
+          final String filename =
+              (event.params['suggestedFilename'] as String?) ?? guid;
+          final String targetId = _tabsByTargetId.keys.isNotEmpty
+              ? _tabsByTargetId.keys.first
+              : '';
+          _downloadsByGuid[guid] = (targetId: targetId, filename: filename);
+          _tabsByTargetId[targetId]?.notifyDownload(
+            BrowserDownload(
+              guid: guid,
+              targetId: targetId,
+              filename: filename,
+              state: 'inProgress',
+            ),
+          );
+        }
+      case 'Browser.downloadProgress':
+        final String? guid = event.params['guid'] as String?;
+        if (guid == null) return;
+        final ({String targetId, String filename})? meta =
+            _downloadsByGuid[guid];
+        if (meta == null) return;
+        final String state = (event.params['state'] as String?) ?? 'inProgress';
+        final String? path = state == 'completed'
+            ? p.join(_dataDir, 'downloads', guid)
+            : null;
+        final BrowserDownload download = BrowserDownload(
+          guid: guid,
+          targetId: meta.targetId,
+          filename: meta.filename,
+          state: state,
+          path: path,
+          receivedBytes: (event.params['receivedBytes'] as num?)?.toInt() ?? 0,
+          totalBytes: (event.params['totalBytes'] as num?)?.toInt(),
+        );
+        _tabsByTargetId[meta.targetId]?.notifyDownload(download);
+        if (state != 'inProgress') {
+          _downloadsByGuid.remove(guid);
+        }
+    }
+  }
+
+  String? _resolveTargetIdForProxy(String? sessionId, String? pathTargetId) {
+    if (pathTargetId != null && _tabsByTargetId.containsKey(pathTargetId)) {
+      return pathTargetId;
+    }
+    if (sessionId != null) {
+      final BrowserTabController? tab = _tabsBySessionId[sessionId];
+      if (tab != null) return tab.targetId;
+    }
+    return _tabsByTargetId.isNotEmpty ? _tabsByTargetId.keys.first : null;
+  }
+
+  void _handleProxyAgentActivity(BrowserAgentActivity activity) {
+    _tabsByTargetId[activity.targetId]?.notifyAgentActivity(activity);
+  }
+
+  void _emitStatus() {
+    if (_disposed || _statusController.isClosed) return;
+    _statusController.add(status());
+  }
+
+  static String _sanitizeProfileId(String raw) {
+    final String cleaned = raw.trim();
+    if (cleaned.isEmpty ||
+        !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(cleaned)) {
+      return kBrowserDefaultProfileId;
+    }
+    return cleaned;
+  }
+
+  static String _defaultBrowserDataDir() {
+    final String home = homeDir() ?? Directory.current.path;
+    return p.join(home, '.speeddial', 'browser');
+  }
+
+  static void _ensurePrivateDir(String path) {
+    final Directory dir = Directory(path);
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+    if (!Platform.isWindows) {
+      try {
+        Process.runSync('chmod', <String>['0700', dir.path]);
+      } on Object {
+        // Best-effort POSIX permission hardening.
+      }
+    }
+  }
+
+  static String? _resolveExecutable(String? override) {
+    final String? envOverride =
+        Platform.environment['SPEEDDIAL_BROWSER_EXECUTABLE'];
+    for (final String? candidate in <String?>[override, envOverride]) {
+      if (candidate != null && candidate.trim().isNotEmpty) {
+        final String resolved = expandTilde(candidate.trim());
+        if (File(resolved).existsSync()) return resolved;
+        final String? onPath = resolveExecutable(
+          resolved,
+          Platform.environment,
+        );
+        if (onPath != null) return onPath;
+      }
+    }
+
+    const List<String> pathCandidates = <String>[
+      'google-chrome',
+      'google-chrome-stable',
+      'chromium',
+      'chromium-browser',
+      'brave-browser',
+      'microsoft-edge',
+    ];
+    for (final String name in pathCandidates) {
+      final String? found = resolveExecutable(name, Platform.environment);
+      if (found != null) return found;
+    }
+
+    if (Platform.isMacOS) {
+      const List<String> macPaths = <String>[
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      ];
+      for (final String path in macPaths) {
+        if (File(path).existsSync()) return path;
+      }
+    }
+    return null;
+  }
+
+  static Future<LaunchedBrowser> _launchSystemChromium({
+    required String executable,
+    required String userDataDir,
+    required bool headless,
+  }) async {
+    final List<String> args = <String>[
+      if (headless) '--headless=new',
+      '--remote-debugging-port=0',
+      '--remote-debugging-address=127.0.0.1',
+      '--user-data-dir=$userDataDir',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-sync',
+      '--disable-blink-features=AutomationControlled',
+      '--window-size=$kBrowserDefaultDesktopWidth,$kBrowserDefaultDesktopHeight',
+      if (Platform.isLinux) '--password-store=basic',
+      'about:blank',
+    ];
+
+    final Process process = await Process.start(executable, args);
+    final Completer<Uri> wsReady = Completer<Uri>();
+    final StringBuffer stderrTail = StringBuffer();
+    final RegExp wsRegex = RegExp(
+      r'DevTools listening on (ws://(?:127\.0\.0\.1|localhost):(\d+)/\S+)',
+    );
+
+    final StreamSubscription<String> stderrSub = process.stderr
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen((String line) {
+          if (stderrTail.length < 2048) stderrTail.writeln(line);
+          if (!wsReady.isCompleted) {
+            final RegExpMatch? match = wsRegex.firstMatch(line);
+            if (match != null) {
+              wsReady.complete(Uri.parse(match.group(1)!));
+            }
+          }
+        });
+    unawaited(process.stdout.drain<void>());
+    unawaited(
+      process.exitCode.then((int code) {
+        if (!wsReady.isCompleted) {
+          wsReady.completeError(
+            DaemonError(
+              -32010,
+              'Chromium exited with code $code before DevTools became ready: '
+              '${stderrTail.toString().trim()}',
+            ),
+          );
+        }
+      }),
+    );
+
+    final Uri wsUri;
+    try {
+      wsUri = await wsReady.future.timeout(const Duration(seconds: 15));
+    } on Object {
+      await stderrSub.cancel();
+      process.kill();
+      rethrow;
+    }
+
+    return LaunchedBrowser(
+      debugPort: wsUri.port,
+      browserWebSocketUrl: wsUri,
+      onExit: process.exitCode.then((_) {}),
+      stop: () async {
+        await stderrSub.cancel();
+        process.kill(ProcessSignal.sigterm);
+        try {
+          await process.exitCode.timeout(const Duration(seconds: 3));
+        } on TimeoutException {
+          process.kill(ProcessSignal.sigkill);
+        }
+      },
+    );
+  }
+}

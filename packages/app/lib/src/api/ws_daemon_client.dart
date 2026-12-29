@@ -47,8 +47,29 @@ class _DaemonNotifications {
       StreamController.broadcast();
   final StreamController<({String buddyId, List<BuddyWatcher> watchers})>
   buddyWatchers = StreamController.broadcast();
+  final StreamController<BrowserStatus> browserStatus =
+      StreamController<BrowserStatus>.broadcast();
+  final StreamController<BrowserFrame> browserFrames =
+      StreamController<BrowserFrame>.broadcast();
+  final StreamController<BrowserInputFocus> browserInputFocus =
+      StreamController<BrowserInputFocus>.broadcast();
+  final StreamController<BrowserDialog> browserDialogs =
+      StreamController<BrowserDialog>.broadcast();
+  final StreamController<BrowserFileChooser> browserFileChoosers =
+      StreamController<BrowserFileChooser>.broadcast();
+  final StreamController<BrowserDownload> browserDownloads =
+      StreamController<BrowserDownload>.broadcast();
+  final StreamController<BrowserAgentActivity> browserAgentActivities =
+      StreamController<BrowserAgentActivity>.broadcast();
 
   Future<void> close() async {
+    await browserAgentActivities.close();
+    await browserDownloads.close();
+    await browserFileChoosers.close();
+    await browserDialogs.close();
+    await browserInputFocus.close();
+    await browserFrames.close();
+    await browserStatus.close();
     await buddyWatchers.close();
     await buddyMemos.close();
     await buddyEvents.close();
@@ -937,6 +958,82 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
             watchers: watchers,
           ));
         }
+      case 'browser.status':
+        final Object? rawStatus = params['status'];
+        if (rawStatus is Map) {
+          try {
+            _notifications.browserStatus.add(
+              BrowserStatus.fromJson(Map<String, Object?>.from(rawStatus)),
+            );
+          } on Object {
+            // Malformed status: drop.
+          }
+        }
+      case 'browser.frame':
+        try {
+          _notifications.browserFrames.add(BrowserFrame.fromJson(params));
+        } on Object {
+          // Malformed frame: drop.
+        }
+      case 'browser.inputFocus':
+        final Object? rawFocus = params['focus'];
+        if (rawFocus is Map) {
+          try {
+            _notifications.browserInputFocus.add(
+              BrowserInputFocus.fromJson(Map<String, Object?>.from(rawFocus)),
+            );
+          } on Object {
+            // Malformed focus: drop.
+          }
+        }
+      case 'browser.dialog':
+        final Object? rawDialog = params['dialog'];
+        if (rawDialog is Map) {
+          try {
+            _notifications.browserDialogs.add(
+              BrowserDialog.fromJson(Map<String, Object?>.from(rawDialog)),
+            );
+          } on Object {
+            // Malformed dialog: drop.
+          }
+        }
+      case 'browser.fileChooser':
+        final Object? rawChooser = params['chooser'];
+        if (rawChooser is Map) {
+          try {
+            _notifications.browserFileChoosers.add(
+              BrowserFileChooser.fromJson(
+                Map<String, Object?>.from(rawChooser),
+              ),
+            );
+          } on Object {
+            // Malformed file chooser: drop.
+          }
+        }
+      case 'browser.download':
+        final Object? rawDownload = params['download'];
+        if (rawDownload is Map) {
+          try {
+            _notifications.browserDownloads.add(
+              BrowserDownload.fromJson(Map<String, Object?>.from(rawDownload)),
+            );
+          } on Object {
+            // Malformed download: drop.
+          }
+        }
+      case 'browser.agentActivity':
+        final Object? rawActivity = params['activity'];
+        if (rawActivity is Map) {
+          try {
+            _notifications.browserAgentActivities.add(
+              BrowserAgentActivity.fromJson(
+                Map<String, Object?>.from(rawActivity),
+              ),
+            );
+          } on Object {
+            // Malformed agent activity: drop.
+          }
+        }
     }
   }
 
@@ -978,6 +1075,37 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   @override
   Stream<({String buddyId, List<BuddyWatcher> watchers})>
   get buddyWatchersUpdates => _notifications.buddyWatchers.stream;
+
+  @override
+  bool get isRelay => RelayAddress.isRelayEndpointUrl(url);
+
+  @override
+  Stream<BrowserStatus> get browserStatusUpdates =>
+      _notifications.browserStatus.stream;
+
+  @override
+  Stream<BrowserFrame> get browserFrames =>
+      _notifications.browserFrames.stream;
+
+  @override
+  Stream<BrowserInputFocus> get browserInputFocusUpdates =>
+      _notifications.browserInputFocus.stream;
+
+  @override
+  Stream<BrowserDialog> get browserDialogs =>
+      _notifications.browserDialogs.stream;
+
+  @override
+  Stream<BrowserFileChooser> get browserFileChoosers =>
+      _notifications.browserFileChoosers.stream;
+
+  @override
+  Stream<BrowserDownload> get browserDownloads =>
+      _notifications.browserDownloads.stream;
+
+  @override
+  Stream<BrowserAgentActivity> get browserAgentActivities =>
+      _notifications.browserAgentActivities.stream;
 
   @override
   Stream<String> get sessionRemovals => _sessionRemovalsController.stream;
@@ -2509,6 +2637,254 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       },
     );
     return BuddyTurn.fromJson(_resultMap(_resultField(result, 'turn')));
+  }
+
+  // ---------------------------------------------------------------------
+  // Shared Browser (CDP)
+  // ---------------------------------------------------------------------
+
+  @override
+  Future<BrowserStatus> browserStatus() async {
+    final Object? result = await _requirePeer().call('browser.status');
+    return BrowserStatus.fromJson(_resultMap(_resultField(result, 'status')));
+  }
+
+  @override
+  Future<BrowserStatus> browserLaunch({String? profileId}) async {
+    final Object? result = await _requirePeer().call(
+      'browser.launch',
+      <String, Object?>{'profileId': ?profileId},
+    );
+    return BrowserStatus.fromJson(_resultMap(_resultField(result, 'status')));
+  }
+
+  @override
+  Future<void> browserStop() async {
+    await _requirePeer().call('browser.stop');
+  }
+
+  @override
+  Future<BrowserTab> browserCreateTab({String? url}) async {
+    final Object? result = await _requirePeer().call(
+      'browser.tabs.create',
+      <String, Object?>{'url': ?url},
+    );
+    return BrowserTab.fromJson(_resultMap(_resultField(result, 'tab')));
+  }
+
+  @override
+  Future<void> browserCloseTab(String targetId) async {
+    await _requirePeer().call(
+      'browser.tabs.close',
+      <String, Object?>{'targetId': targetId},
+    );
+  }
+
+  @override
+  Future<BrowserTab> browserActivateTab(String targetId) async {
+    final Object? result = await _requirePeer().call(
+      'browser.tabs.activate',
+      <String, Object?>{'targetId': targetId},
+    );
+    return BrowserTab.fromJson(_resultMap(_resultField(result, 'tab')));
+  }
+
+  @override
+  Future<BrowserTab> browserNavigate(
+    String targetId, {
+    String? url,
+    String? action,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'browser.navigate',
+      <String, Object?>{
+        'targetId': targetId,
+        'url': ?url,
+        'action': ?action,
+      },
+    );
+    return BrowserTab.fromJson(_resultMap(_resultField(result, 'tab')));
+  }
+
+  @override
+  Future<BrowserTab> browserSetViewport(
+    String targetId, {
+    required BrowserViewportMode mode,
+    int? width,
+    int? height,
+    double? deviceScaleFactor,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'browser.setViewport',
+      <String, Object?>{
+        'targetId': targetId,
+        'mode': mode.wire,
+        'width': ?width,
+        'height': ?height,
+        'deviceScaleFactor': ?deviceScaleFactor,
+      },
+    );
+    return BrowserTab.fromJson(_resultMap(_resultField(result, 'tab')));
+  }
+
+  @override
+  Future<({BrowserTab tab, BrowserFrame? frame})> browserSubscribe(
+    String targetId, {
+    required int maxWidth,
+    required int maxHeight,
+    int quality = 70,
+    int maxFps = 12,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'browser.subscribe',
+      <String, Object?>{
+        'targetId': targetId,
+        'maxWidth': maxWidth,
+        'maxHeight': maxHeight,
+        'quality': quality,
+        'maxFps': maxFps,
+      },
+    );
+    final Map<String, Object?> map = _resultMap(result);
+    final BrowserTab tab = BrowserTab.fromJson(_resultMap(map['tab']));
+    final Object? rawFrame = map['frame'];
+    final BrowserFrame? frame = rawFrame is Map
+        ? BrowserFrame.fromJson(Map<String, Object?>.from(rawFrame))
+        : null;
+    return (tab: tab, frame: frame);
+  }
+
+  @override
+  Future<void> browserUnsubscribe({String? targetId}) async {
+    final RpcPeer? peer = _peer;
+    if (_disposed ||
+        peer == null ||
+        connState.value != DaemonConnectionState.connected) {
+      return;
+    }
+    await peer.call('browser.unsubscribe', <String, Object?>{
+      'targetId': ?targetId,
+    });
+  }
+
+  @override
+  void browserAckFrame(String targetId, int frameId, {int? quality}) {
+    final RpcPeer? peer = _peer;
+    if (_disposed ||
+        peer == null ||
+        connState.value != DaemonConnectionState.connected) {
+      return;
+    }
+    peer.notify('browser.ackFrame', <String, Object?>{
+      'targetId': targetId,
+      'frameId': frameId,
+      'quality': ?quality,
+    });
+  }
+
+  @override
+  Future<void> browserInputPointer(
+    String targetId, {
+    required String kind,
+    required double x,
+    required double y,
+    double deltaX = 0,
+    double deltaY = 0,
+    String button = 'left',
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
+    await _requirePeer().call('browser.input.pointer', <String, Object?>{
+      'targetId': targetId,
+      'kind': kind,
+      'x': x,
+      'y': y,
+      if (deltaX != 0) 'deltaX': deltaX,
+      if (deltaY != 0) 'deltaY': deltaY,
+      'button': button,
+      'clickCount': clickCount,
+      if (modifiers != 0) 'modifiers': modifiers,
+    });
+  }
+
+  @override
+  Future<void> browserInputKey(
+    String targetId, {
+    required String type,
+    String? key,
+    String? code,
+    String? text,
+    int? windowsVirtualKeyCode,
+    int modifiers = 0,
+  }) async {
+    await _requirePeer().call('browser.input.key', <String, Object?>{
+      'targetId': targetId,
+      'type': type,
+      'key': ?key,
+      'code': ?code,
+      'text': ?text,
+      'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
+      if (modifiers != 0) 'modifiers': modifiers,
+    });
+  }
+
+  @override
+  Future<void> browserInputInsertText(
+    String targetId,
+    String text, {
+    bool replaceAll = false,
+  }) async {
+    await _requirePeer().call('browser.input.insertText', <String, Object?>{
+      'targetId': targetId,
+      'text': text,
+      if (replaceAll) 'replaceAll': true,
+    });
+  }
+
+  @override
+  Future<void> browserInputBlur(String targetId) async {
+    await _requirePeer().call('browser.input.blur', <String, Object?>{
+      'targetId': targetId,
+    });
+  }
+
+  @override
+  Future<void> browserHandleDialog(
+    String targetId, {
+    required bool accept,
+    String? promptText,
+  }) async {
+    await _requirePeer().call('browser.dialog.handle', <String, Object?>{
+      'targetId': targetId,
+      'accept': accept,
+      'promptText': ?promptText,
+    });
+  }
+
+  @override
+  Future<void> browserRespondFileChooser(
+    String targetId, {
+    required int backendNodeId,
+    List<String> uploadIds = const <String>[],
+  }) async {
+    await _requirePeer().call('browser.fileChooser.respond', <String, Object?>{
+      'targetId': targetId,
+      'backendNodeId': backendNodeId,
+      'uploadIds': uploadIds,
+    });
+  }
+
+  @override
+  Future<void> browserResolveAttention(
+    String attentionId, {
+    String outcome = 'done',
+    String? note,
+  }) async {
+    await _requirePeer().call('browser.attention.resolve', <String, Object?>{
+      'attentionId': attentionId,
+      'outcome': outcome,
+      'note': ?note,
+    });
   }
 
   // ---------------------------------------------------------------------

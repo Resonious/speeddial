@@ -1510,6 +1510,28 @@ class SessionEngine {
     _emitForSession(sessionId, ExplainerEvent(explainer: explainer));
   }
 
+  /// Emits a shared-browser human-attention card into the session timeline.
+  Future<void> emitBrowserAttention(
+    String sessionId,
+    BrowserAttention attention, {
+    bool resolved = false,
+    String? outcome,
+  }) async {
+    if (_store.getSession(sessionId) == null) {
+      throw DaemonError(kErrNotFound, 'Unknown session: $sessionId');
+    }
+    final _LiveSession? live = _live[sessionId];
+    if (live != null) _breakSyntheticContent(live);
+    _emitForSession(
+      sessionId,
+      BrowserAttentionEvent(
+        attention: attention,
+        resolved: resolved,
+        outcome: outcome,
+      ),
+    );
+  }
+
   Future<void> displayImage(
     String sessionId, {
     required String name,
@@ -4585,7 +4607,8 @@ class SessionEngine {
           event is PermissionRequestEvent ||
           event is PlanEvent ||
           event is ImageEvent ||
-          event is ExplainerEvent) {
+          event is ExplainerEvent ||
+          event is BrowserAttentionEvent) {
         live.agentResponded = true;
         live.agentWorked = true;
       }

@@ -14,6 +14,8 @@ class DaemonConfig {
     this.pushRelayUrl,
     this.relayEnabled = false,
     this.relayUrl,
+    this.browserHeadless = true,
+    this.browserExecutable,
   });
 
   /// Inactivity timeout in whole hours; zero disables automatic archival.
@@ -35,6 +37,12 @@ class DaemonConfig {
 
   /// Optional override for the anonymous Noise relay WebSocket URL.
   final Uri? relayUrl;
+
+  /// Whether the daemon's shared Chromium runs headless (`--headless=new`).
+  final bool browserHeadless;
+
+  /// Optional explicit Chromium/Chrome executable path override.
+  final String? browserExecutable;
 
   Uri get resolvedPushRelayUrl =>
       pushRelayUrl ?? Uri.parse(kDefaultPushRelayUrl);
@@ -114,6 +122,23 @@ class DaemonConfig {
       }
       relayUrl = parseRelayUrl(rawUrl);
     }
+    final Object? browserHeadlessRaw = json.containsKey('browserHeadless')
+        ? json['browserHeadless']
+        : true;
+    if (browserHeadlessRaw is! bool) {
+      throw const FormatException('browserHeadless must be a boolean.');
+    }
+    String? browserExecutable;
+    if (json.containsKey('browserExecutable') &&
+        json['browserExecutable'] != null) {
+      final Object? rawExe = json['browserExecutable'];
+      if (rawExe is! String || rawExe.trim().isEmpty) {
+        throw const FormatException(
+          'browserExecutable must be a non-empty path string.',
+        );
+      }
+      browserExecutable = rawExe.trim();
+    }
     return DaemonConfig(
       autoArchiveHours: hours,
       autoArchiveKeep: keep,
@@ -121,6 +146,8 @@ class DaemonConfig {
       pushRelayUrl: pushRelayUrl,
       relayEnabled: relayRaw,
       relayUrl: relayUrl,
+      browserHeadless: browserHeadlessRaw,
+      browserExecutable: browserExecutable,
     );
   }
 

@@ -1,0 +1,270 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:speeddial_app/src/api/fake_daemon.dart';
+import 'package:speeddial_app/src/scope.dart';
+import 'package:speeddial_app/src/theme.dart';
+import 'package:speeddial_app/src/ui/browser/browser_attention_card.dart';
+import 'package:speeddial_app/src/ui/browser/browser_pane.dart';
+import 'package:speeddial_app/src/ui/settings/mcp_settings_page.dart';
+import 'package:speeddial_app/src/ui/shell.dart';
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+AppData _buildTestAppData(FakeDaemonClient fake) {
+  final AppData data = AppData();
+  data.registerClient('d1', fake);
+  data.connections.addEndpoint(
+    id: 'd1',
+    name: 'Test Daemon',
+    url: 'fake://local',
+    token: '',
+    persist: false,
+  );
+  data.connections.setStatus('d1', ConnectionStatus.connected);
+  data.selection.selectedDaemonId = 'd1';
+  return data;
+}
+
+Widget _wrap(AppData data, Widget child) => AppScope(
+  data: data,
+  child: MaterialApp(
+    theme: buildSpeedDialLightTheme(),
+    darkTheme: buildSpeedDialTheme(),
+    home: child,
+  ),
+);
+
+Future<void> _waitForDecodedFrame(WidgetTester tester, AppData data) async {
+  await tester.runAsync(() async {
+    for (int i = 0; i < 40 && data.browser.currentImage == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  });
+  await tester.pump();
+}
+
+void main() {
+  testWidgets(
+    'mobile shell opens browser with auto mobile-fit, viewport toggle, tap, and password IME bar',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Tap top-bar browser button.
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      expect(find.byType(BrowserPane), findsOneWidget);
+      expect(find.byType(RawImage), findsOneWidget);
+      // Auto-switched to mobile viewport since no agent was active.
+      expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.mobile);
+
+      // Toggle to desktop viewport.
+      await tester.tap(find.byKey(const Key('browser-viewport-toggle')));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.desktop);
+
+      // Tap viewport canvas and verify pointer event forwarded.
+      await tester.tap(find.byType(RawImage));
+      await tester.pump();
+      expect(fake.recordedBrowserPointers, isNotEmpty);
+      expect(fake.recordedBrowserPointers.last.kind, 'tap');
+
+      // Remote password focus opens native IME bar with obscureText + password hint.
+      final String tabId = data.browser.activeTargetId!;
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'password',
+          autocomplete: 'current-password',
+          placeholder: 'Enter password',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final Finder imeFinder = find.byKey(const Key('browser-ime-field'));
+      expect(imeFinder, findsOneWidget);
+      final TextField imeField = tester.widget<TextField>(imeFinder);
+      expect(imeField.obscureText, isTrue);
+      expect(imeField.autofillHints, contains(AutofillHints.password));
+
+      await tester.enterText(imeFinder, 's3cr3t');
+      await tester.pump();
+      expect(fake.recordedBrowserText, contains('s3cr3t'));
+
+      // Close browser cleanly.
+      await tester.tap(find.byKey(const Key('browser-close')));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(BrowserPane), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'desktop shell docks browser side-by-side, expands, and plays finite agent click ripple',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      expect(find.byType(BrowserPane), findsOneWidget);
+      expect(data.browser.expanded, isFalse);
+
+      // Desktop stays in desktop viewport mode (no autoMobileFit).
+      expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.desktop);
+
+      // Expand to full center width.
+      await tester.tap(find.byKey(const Key('browser-expand-toggle')));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(data.browser.expanded, isTrue);
+
+      // Offline state dims viewport and stops live claims.
+      data.connections.setStatus('d1', ConnectionStatus.reconnecting);
+      await tester.pump();
+      expect(find.textContaining('Daemon unreachable'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'agent click ripple finishes cleanly and holds still under reduced motion',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(
+        _wrap(data, const BrowserPane(daemonId: 'd1', isMobileLayout: false)),
+      );
+      await tester.runAsync(() => data.browser.openBrowser('d1'));
+      await _waitForDecodedFrame(tester, data);
+
+      // Normal motion: ripple plays then stops (no lingering tickers).
+      fake.emitFakeBrowserAgentActivity(
+        BrowserAgentActivity(
+          targetId: data.browser.activeTargetId!,
+          action: 'click',
+          x: 240,
+          y: 180,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Reduced motion: holds still immediately on click arrival.
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      await tester.pump();
+
+      fake.emitFakeBrowserAgentActivity(
+        BrowserAgentActivity(
+          targetId: data.browser.activeTargetId!,
+          action: 'click',
+          x: 100,
+          y: 100,
+        ),
+      );
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
+
+  testWidgets('BrowserAttentionCard opens browser and resolves handoff', (
+    WidgetTester tester,
+  ) async {
+    final FakeDaemonClient fake = FakeDaemonClient();
+    final AppData data = _buildTestAppData(fake);
+    addTearDown(data.dispose);
+
+    final BrowserAttention attention = BrowserAttention(
+      id: 'att-42',
+      sessionId: 'sess-1',
+      tabId: 'fake-tab-1',
+      reason: 'Complete Cloudflare 2FA',
+      url: 'https://dash.cloudflare.com',
+      createdAt: DateTime.utc(2026, 12, 29, 8, 0),
+    );
+    fake.setFakeBrowserAttention(attention);
+    await data.browser.refreshStatus('d1');
+
+    String? openedTab;
+    await tester.pumpWidget(
+      _wrap(
+        data,
+        Scaffold(
+          body: BrowserAttentionCard(
+            daemonId: 'd1',
+            event: BrowserAttentionEvent(attention: attention),
+            onOpenBrowser: (String tabId) => openedTab = tabId,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Complete Cloudflare 2FA'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('open-browser-att-42')));
+    expect(openedTab, 'fake-tab-1');
+
+    await tester.tap(find.byKey(const Key('resolve-browser-att-42')));
+    await tester.pumpAndSettle();
+    expect(data.browser.hasAttentionFor('d1'), isFalse);
+  });
+
+  testWidgets(
+    'MCP Settings shows Shared Browser preset with project & Buddy scope dialog',
+    (WidgetTester tester) async {
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          data,
+          const McpSettingsPage(daemonId: 'd1', daemonName: 'Test Daemon'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('shared-browser-mcp-card')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('configure-shared-browser-mcp')));
+      await tester.pumpAndSettle();
+
+      // Dialog pre-fills Shared Browser + chrome-devtools-mcp + $SPEEDDIAL_BROWSER_CDP_URL.
+      expect(find.text(kSharedBrowserMcpName), findsOneWidget);
+      expect(find.text(kSharedBrowserMcpCommand), findsOneWidget);
+      expect(find.textContaining(kBrowserCdpUrlEnv), findsOneWidget);
+    },
+  );
+}

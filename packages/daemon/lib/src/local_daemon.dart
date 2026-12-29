@@ -166,6 +166,8 @@ class LocalDaemon {
         git: git,
         pr: pr,
         pushNotifier: pushNotifier,
+        browserHeadless: config.browserHeadless,
+        browserExecutable: config.browserExecutable,
       );
     } on Object {
       await buddies.dispose();

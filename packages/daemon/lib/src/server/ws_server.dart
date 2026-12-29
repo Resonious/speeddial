@@ -17,6 +17,8 @@ import 'package:path/path.dart' as p;
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 import 'package:uuid/uuid.dart';
 
+import '../browser/browser_service.dart';
+import '../browser/browser_tab_controller.dart';
 import '../buddy/buddy_engine.dart';
 import '../buddy/buddy_prompt.dart';
 import '../buddy/buddy_voice.dart';
@@ -145,6 +147,24 @@ const List<String> _kProtocolMethods = <String>[
   'buddies.call.appendTranscript',
   'buddies.call.refreshToken',
   'buddies.call.end',
+  'browser.status',
+  'browser.launch',
+  'browser.stop',
+  'browser.tabs.create',
+  'browser.tabs.close',
+  'browser.tabs.activate',
+  'browser.navigate',
+  'browser.setViewport',
+  'browser.subscribe',
+  'browser.unsubscribe',
+  'browser.ackFrame',
+  'browser.input.pointer',
+  'browser.input.key',
+  'browser.input.insertText',
+  'browser.input.blur',
+  'browser.dialog.handle',
+  'browser.fileChooser.respond',
+  'browser.attention.resolve',
 ];
 
 const List<String> _kInternalMcpMethods = <String>[
@@ -162,6 +182,10 @@ const List<String> _kInternalMcpMethods = <String>[
   'internal.mcpSessionContext',
   'internal.mcpDisplayImage',
   'internal.mcpShowExplainer',
+  'internal.mcpBrowserStatus',
+  'internal.mcpBrowserOpenTab',
+  'internal.mcpBrowserRequestAttention',
+  'internal.mcpBrowserReleaseAttention',
 ];
 
 typedef _McpCredential = ({String secret, String projectId, String cwd});
@@ -187,12 +211,14 @@ class _HttpMcpSession {
 /// One connected client: its peer, close callback, and authentication state.
 class _Client {
   _Client({
+    required this.id,
     required this.peer,
     required this.closeTransport,
     required this.authenticated,
     required this.allowInternalMcp,
   });
 
+  final String id;
   final RpcPeer peer;
   final Future<void> Function() closeTransport;
   final bool allowInternalMcp;
@@ -214,6 +240,9 @@ class SpeedDialServer {
     McpUpstreamConnector? mcpConnector,
     HarnessService? harnesses,
     PushNotifier? pushNotifier,
+    BrowserService? browser,
+    bool browserHeadless = true,
+    String? browserExecutable,
     this.gitPollInterval = const Duration(seconds: 15),
     this.gitFetchInterval = const Duration(minutes: 2),
     this.gitPullRequestInterval = const Duration(minutes: 1),
@@ -227,6 +256,13 @@ class SpeedDialServer {
            harnesses ??
            HarnessService(environmentProvider: store.daemonEnvironment),
        _pushNotifier = pushNotifier ?? PushNotifier(store: store),
+       _browser =
+           browser ??
+           BrowserService(
+             headless: browserHeadless,
+             executableOverride: browserExecutable,
+           ),
+       _ownsBrowser = browser == null,
        _authToken = authToken, // ignore: prefer_initializing_formals
        _git = git ?? GitService(),
        _pr = pr ?? PrService(),
@@ -248,6 +284,9 @@ class SpeedDialServer {
     McpUpstreamConnector? mcpConnector,
     HarnessService? harnesses,
     PushNotifier? pushNotifier,
+    BrowserService? browser,
+    bool browserHeadless = true,
+    String? browserExecutable,
     Duration gitPollInterval = const Duration(seconds: 15),
     Duration gitFetchInterval = const Duration(minutes: 2),
     Duration gitPullRequestInterval = const Duration(minutes: 1),
@@ -263,6 +302,9 @@ class SpeedDialServer {
       mcpConnector: mcpConnector,
       harnesses: harnesses,
       pushNotifier: pushNotifier,
+      browser: browser,
+      browserHeadless: browserHeadless,
+      browserExecutable: browserExecutable,
       gitPollInterval: gitPollInterval,
       gitFetchInterval: gitFetchInterval,
       gitPullRequestInterval: gitPullRequestInterval,
@@ -278,6 +320,8 @@ class SpeedDialServer {
   final bool _ownsBuddies;
   final HarnessService _harnesses;
   final PushNotifier _pushNotifier;
+  final BrowserService _browser;
+  final bool _ownsBrowser;
   final String? _authToken;
   final GitService _git;
   final PrService _pr;
@@ -321,6 +365,7 @@ class SpeedDialServer {
   late final StreamSubscription<Session> _changesSub;
   late final StreamSubscription<String> _removalsSub;
   late final StreamSubscription<SessionQueue> _queueSub;
+  late final StreamSubscription<BrowserStatus> _browserStatusSub;
   bool _closed = false;
 
   /// Session ids whose `session.created` broadcast has been sent. The engine
@@ -344,6 +389,7 @@ class SpeedDialServer {
     await _changesSub.cancel();
     await _removalsSub.cancel();
     await _queueSub.cancel();
+    await _browserStatusSub.cancel();
     for (final client in _clients.toList()) {
       await client.mcpProxy?.close();
       client.peer.close();
@@ -431,6 +477,9 @@ class SpeedDialServer {
     if (_ownsBuddies) {
       await _buddies.dispose();
     }
+    if (_ownsBrowser) {
+      await _browser.dispose();
+    }
     await _httpServer?.close(force: true);
   }
 
@@ -488,8 +537,12 @@ class SpeedDialServer {
     _removalsSub = _engine.sessionRemovals.listen((sessionId) {
       _createdBroadcast.remove(sessionId);
       _mcpCredentialsBySession.remove(sessionId);
+      _browser.cancelAttentionForSession(sessionId);
       unawaited(_closeHttpMcpSessionsFor(sessionId));
       _broadcast('session.removed', <String, Object?>{'sessionId': sessionId});
+    });
+    _browserStatusSub = _browser.statusChanges.listen((BrowserStatus status) {
+      _broadcast('browser.status', <String, Object?>{'status': status.toJson()});
     });
 
     _buddies
@@ -574,6 +627,7 @@ class SpeedDialServer {
   }
 
   Future<void> _bind(String host, int port) async {
+    await _browser.startProxy();
     _httpServer = await HttpServer.bind(host, port);
     final String loopbackHost =
         _httpServer!.address.type == InternetAddressType.IPv6
@@ -831,6 +885,7 @@ class SpeedDialServer {
     }
     final incomingDecoded = StreamController<Object?>(sync: true);
     final client = _Client(
+      id: _uuid.v4(),
       closeTransport: close,
       allowInternalMcp: allowInternalMcp,
       peer: RpcPeer(
@@ -890,6 +945,7 @@ class SpeedDialServer {
 
   void _dropClient(_Client client, StreamController<Object?> incoming) {
     _clients.remove(client);
+    unawaited(_browser.unsubscribe(client.id));
     final LiveMcpProxy? proxy = client.mcpProxy;
     client.mcpProxy = null;
     if (proxy != null) unawaited(proxy.close());
@@ -1039,6 +1095,24 @@ class SpeedDialServer {
       'buddies.call.appendTranscript' => _buddiesCallAppendTranscript(params),
       'buddies.call.refreshToken' => _buddiesCallRefreshToken(params),
       'buddies.call.end' => _buddiesCallEnd(params),
+      'browser.status' => _browserStatus(),
+      'browser.launch' => _browserLaunch(params),
+      'browser.stop' => _browserStop(),
+      'browser.tabs.create' => _browserTabsCreate(params),
+      'browser.tabs.close' => _browserTabsClose(params),
+      'browser.tabs.activate' => _browserTabsActivate(params),
+      'browser.navigate' => _browserNavigate(params),
+      'browser.setViewport' => _browserSetViewport(params),
+      'browser.subscribe' => _browserSubscribe(client, params),
+      'browser.unsubscribe' => _browserUnsubscribe(client, params),
+      'browser.ackFrame' => _browserAckFrame(client, params),
+      'browser.input.pointer' => _browserInputPointer(params),
+      'browser.input.key' => _browserInputKey(params),
+      'browser.input.insertText' => _browserInputInsertText(params),
+      'browser.input.blur' => _browserInputBlur(params),
+      'browser.dialog.handle' => _browserDialogHandle(params),
+      'browser.fileChooser.respond' => _browserFileChooserRespond(params),
+      'browser.attention.resolve' => _browserAttentionResolve(params),
       _ => throw DaemonError(
         _kErrInvalidParams,
         'Unknown method: $method', // Unreachable: the peer answers -32601.
@@ -1058,12 +1132,62 @@ class SpeedDialServer {
     }
   }
 
+  List<StoredMcpServer> _enabledMcpServersWithBrowserEnv(
+    List<StoredMcpServer> servers,
+  ) {
+    final String? cdpUrl = _browser.cdpProxyUrl;
+    if (cdpUrl == null) return servers;
+    return <StoredMcpServer>[
+      for (final StoredMcpServer server in servers)
+        if (server.secrets.containsKey(kBrowserCdpUrlEnv) ||
+            !mcpProfileUsesSharedBrowser(
+              command: server.profile.command,
+              args: server.profile.args,
+              url: server.profile.url,
+              secretNames: server.secrets.keys,
+            ))
+          server
+        else
+          (
+            profile: server.profile,
+            secrets: <String, String>{
+              ...server.secrets,
+              kBrowserCdpUrlEnv: cdpUrl,
+            },
+          ),
+    ];
+  }
+
+  bool _sessionHasBrowserAccess(String sessionId) {
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    final List<StoredMcpServer> servers;
+    if (buddyId != null) {
+      servers = _store.listEnabledMcpServersForBuddy(buddyId);
+    } else {
+      final String? projectId =
+          _mcpCredentialsBySession[sessionId]?.projectId ??
+          _store.getSession(sessionId)?.projectId;
+      if (projectId == null) return false;
+      servers = _store.listEnabledMcpServersFor(projectId);
+    }
+    return servers.any(
+      (StoredMcpServer s) => mcpProfileUsesSharedBrowser(
+        command: s.profile.command,
+        args: s.profile.args,
+        url: s.profile.url,
+        secretNames: s.secrets.keys,
+      ),
+    );
+  }
+
   LiveMcpProxy _newMcpProxy(String sessionId, _McpCredential credential) {
     final String? buddyId = _buddyIdFromMcpSession(sessionId);
     return LiveMcpProxy(
-      servers: () => buddyId != null
-          ? _store.listEnabledMcpServersForBuddy(buddyId)
-          : _store.listEnabledMcpServersFor(credential.projectId),
+      servers: () => _enabledMcpServersWithBrowserEnv(
+        buddyId != null
+            ? _store.listEnabledMcpServersForBuddy(buddyId)
+            : _store.listEnabledMcpServersFor(credential.projectId),
+      ),
       cwd: credential.cwd,
       currentCwd: () => buddyId != null
           ? credential.cwd
@@ -1326,6 +1450,16 @@ class SpeedDialServer {
       'internal.mcpSessionContext' => _mcpSessionContext(sessionId),
       'internal.mcpDisplayImage' => _mcpDisplayImage(sessionId, params),
       'internal.mcpShowExplainer' => _mcpShowExplainer(sessionId, params),
+      'internal.mcpBrowserStatus' => _mcpBrowserStatus(sessionId),
+      'internal.mcpBrowserOpenTab' => _mcpBrowserOpenTab(sessionId, params),
+      'internal.mcpBrowserRequestAttention' => _mcpBrowserRequestAttention(
+        sessionId,
+        params,
+      ),
+      'internal.mcpBrowserReleaseAttention' => _mcpBrowserReleaseAttention(
+        sessionId,
+        params,
+      ),
       _ => throw DaemonError(
         kErrUnauthenticated,
         'MCP bridge connections may only call internal MCP methods',
@@ -1382,6 +1516,7 @@ class SpeedDialServer {
     return <String, Object?>{
       'tools': result.tools,
       'warnings': result.warnings,
+      'browserEnabled': _sessionHasBrowserAccess(sessionId),
     };
   }
 
@@ -2817,6 +2952,7 @@ class SpeedDialServer {
 
   Future<Object?> _sessionsCancel(Map<String, Object?> params) async {
     final sessionId = _requiredString(params, 'sessionId');
+    _browser.cancelAttentionForSession(sessionId);
     await _engine.cancel(sessionId);
     return <String, Object?>{};
   }
@@ -3559,7 +3695,9 @@ class SpeedDialServer {
   }
 
   Future<Object?> _buddiesCancel(Map<String, Object?> params) async {
-    await _buddies.cancel(_requiredString(params, 'buddyId'));
+    final String buddyId = _requiredString(params, 'buddyId');
+    _browser.cancelAttentionForSession('$kBuddyMcpSessionPrefix$buddyId');
+    await _buddies.cancel(buddyId);
     return const <String, Object?>{};
   }
 
@@ -3803,6 +3941,430 @@ class SpeedDialServer {
       }
     }
     return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // Built-in MCP shared browser handoff
+  // -------------------------------------------------------------------------
+
+  void _requireBrowserAccessForSession(String sessionId) {
+    if (!_sessionHasBrowserAccess(sessionId)) {
+      throw const DaemonError(
+        kErrUnauthenticated,
+        'Shared browser access is not enabled for this project or Buddy. '
+        'Enable the Shared Browser MCP server for this scope in MCP settings.',
+      );
+    }
+  }
+
+  Object? _mcpBrowserStatus(String sessionId) {
+    _requireBrowserAccessForSession(sessionId);
+    return <String, Object?>{'status': _browser.status().toJson()};
+  }
+
+  Future<Object?> _mcpBrowserOpenTab(
+    String sessionId,
+    Map<String, Object?> params,
+  ) async {
+    _requireBrowserAccessForSession(sessionId);
+    final BrowserTab tab = await _browser.createTab(
+      url: params['url'] as String?,
+    );
+    return <String, Object?>{'tab': tab.toJson()};
+  }
+
+  Future<Object?> _mcpBrowserRequestAttention(
+    String sessionId,
+    Map<String, Object?> params,
+  ) async {
+    _requireBrowserAccessForSession(sessionId);
+    final String reason = _requiredString(params, 'reason');
+    final String? tabId = params['tabId'] as String?;
+    final String? url = params['url'] as String?;
+    final bool blocking = (params['blocking'] as bool?) ?? true;
+    final ({
+      BrowserAttention attention,
+      Future<({String outcome, String? note})>? completion,
+    })
+    request = await _browser.requestAttention(
+      reason: reason,
+      sessionId: sessionId,
+      tabId: tabId,
+      url: url,
+      blocking: blocking,
+    );
+
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    if (buddyId != null) {
+      await _buddies.emitBrowserAttention(buddyId, request.attention);
+      final Buddy? buddy = _buddies.getBuddy(buddyId);
+      unawaited(
+        _pushNotifier.publishBrowserAttention(
+          attention: request.attention,
+          buddy: buddy,
+        ),
+      );
+    } else {
+      await _engine.emitBrowserAttention(sessionId, request.attention);
+      final Session? session = _store.getSession(sessionId);
+      unawaited(
+        _pushNotifier.publishBrowserAttention(
+          attention: request.attention,
+          session: session,
+        ),
+      );
+    }
+
+    if (!blocking || request.completion == null) {
+      return <String, Object?>{
+        'attention': request.attention.toJson(),
+        'status': 'requested',
+      };
+    }
+
+    final ({String outcome, String? note}) resolved = await request.completion!;
+    return <String, Object?>{
+      'attention': request.attention.toJson(),
+      'outcome': resolved.outcome,
+      if (resolved.note != null && resolved.note!.isNotEmpty)
+        'note': resolved.note,
+    };
+  }
+
+  Future<Object?> _mcpBrowserReleaseAttention(
+    String sessionId,
+    Map<String, Object?> params,
+  ) async {
+    _requireBrowserAccessForSession(sessionId);
+    final String attentionId = _requiredString(params, 'attentionId');
+    final BrowserAttention? resolved = _browser.resolveAttention(
+      attentionId: attentionId,
+      outcome: 'done',
+    );
+    if (resolved != null) {
+      await _emitBrowserAttentionResolved(resolved, outcome: 'done');
+    }
+    return <String, Object?>{'ok': true};
+  }
+
+  Future<void> _emitBrowserAttentionResolved(
+    BrowserAttention attention, {
+    required String outcome,
+  }) async {
+    final String? sessionId = attention.sessionId;
+    if (sessionId == null || sessionId.isEmpty) return;
+    final String? buddyId = _buddyIdFromMcpSession(sessionId);
+    try {
+      if (buddyId != null) {
+        await _buddies.emitBrowserAttention(
+          buddyId,
+          attention,
+          resolved: true,
+          outcome: outcome,
+        );
+      } else {
+        await _engine.emitBrowserAttention(
+          sessionId,
+          attention,
+          resolved: true,
+          outcome: outcome,
+        );
+      }
+    } on Object {
+      // Originating session or Buddy may have been deleted.
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // browser.* RPC methods
+  // -------------------------------------------------------------------------
+
+  Object? _browserStatus() => <String, Object?>{
+    'status': _browser.status().toJson(),
+  };
+
+  Future<Object?> _browserLaunch(Map<String, Object?> params) async {
+    final BrowserStatus status = await _browser.ensureRunning(
+      profileId: params['profileId'] as String?,
+    );
+    return <String, Object?>{'status': status.toJson()};
+  }
+
+  Future<Object?> _browserStop() async {
+    await _browser.stop();
+    return <String, Object?>{'ok': true};
+  }
+
+  Future<Object?> _browserTabsCreate(Map<String, Object?> params) async {
+    final BrowserTab tab = await _browser.createTab(
+      url: params['url'] as String?,
+    );
+    return <String, Object?>{'tab': tab.toJson()};
+  }
+
+  Future<Object?> _browserTabsClose(Map<String, Object?> params) async {
+    await _browser.closeTab(_requiredString(params, 'targetId'));
+    return <String, Object?>{'ok': true};
+  }
+
+  Future<Object?> _browserTabsActivate(Map<String, Object?> params) async {
+    final BrowserTab tab = await _browser.activateTab(
+      _requiredString(params, 'targetId'),
+    );
+    return <String, Object?>{'tab': tab.toJson()};
+  }
+
+  Future<Object?> _browserNavigate(Map<String, Object?> params) async {
+    final BrowserTab tab = await _browser.navigate(
+      targetId: _requiredString(params, 'targetId'),
+      url: params['url'] as String?,
+      action: params['action'] as String?,
+    );
+    return <String, Object?>{'tab': tab.toJson()};
+  }
+
+  Future<Object?> _browserSetViewport(Map<String, Object?> params) async {
+    final String rawMode = _requiredString(params, 'mode');
+    final BrowserViewportMode mode;
+    try {
+      mode = BrowserViewportMode.parse(rawMode);
+    } on FormatException {
+      throw DaemonError(_kErrInvalidParams, 'Invalid viewport mode: $rawMode');
+    }
+    final BrowserTab tab = await _browser.setViewport(
+      targetId: _requiredString(params, 'targetId'),
+      mode: mode,
+      width: _optionalInt(params, 'width'),
+      height: _optionalInt(params, 'height'),
+      deviceScaleFactor: (params['deviceScaleFactor'] as num?)?.toDouble(),
+    );
+    return <String, Object?>{'tab': tab.toJson()};
+  }
+
+  Future<Object?> _browserSubscribe(
+    _Client client,
+    Map<String, Object?> params,
+  ) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final int maxWidth = (_optionalInt(params, 'maxWidth') ?? 1280).clamp(
+      320,
+      2560,
+    );
+    final int maxHeight = (_optionalInt(params, 'maxHeight') ?? 800).clamp(
+      320,
+      2560,
+    );
+    final int quality = (_optionalInt(params, 'quality') ?? 70).clamp(25, 95);
+    final int maxFps = (_optionalInt(params, 'maxFps') ?? 12).clamp(1, 30);
+
+    final ({BrowserTab tab, BrowserFrame? frame}) result = await _browser
+        .subscribe(
+          targetId: targetId,
+          subscriber: BrowserTabSubscriber(
+            clientId: client.id,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            quality: quality,
+            maxFps: maxFps,
+            onFrame: (BrowserFrame frame) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.frame', frame.toJson());
+            },
+            onInputFocus: (BrowserInputFocus focus) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.inputFocus', <String, Object?>{
+                'focus': focus.toJson(),
+              });
+            },
+            onDialog: (BrowserDialog dialog) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.dialog', <String, Object?>{
+                'dialog': dialog.toJson(),
+              });
+            },
+            onFileChooser: (BrowserFileChooser chooser) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.fileChooser', <String, Object?>{
+                'chooser': chooser.toJson(),
+              });
+            },
+            onDownload: (BrowserDownload download) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.download', <String, Object?>{
+                'download': download.toJson(),
+              });
+            },
+            onAgentActivity: (BrowserAgentActivity activity) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.agentActivity', <String, Object?>{
+                'activity': activity.toJson(),
+              });
+            },
+          ),
+        );
+    return <String, Object?>{
+      'tab': result.tab.toJson(),
+      if (result.frame != null) 'frame': result.frame!.toJson(),
+    };
+  }
+
+  Future<Object?> _browserUnsubscribe(
+    _Client client,
+    Map<String, Object?> params,
+  ) async {
+    await _browser.unsubscribe(
+      client.id,
+      targetId: params['targetId'] as String?,
+    );
+    return <String, Object?>{'ok': true};
+  }
+
+  Object? _browserAckFrame(_Client client, Map<String, Object?> params) {
+    final String targetId = _requiredString(params, 'targetId');
+    final int? frameId = _optionalInt(params, 'frameId');
+    if (frameId == null) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: frameId',
+      );
+    }
+    _browser.ackFrame(
+      clientId: client.id,
+      targetId: targetId,
+      frameId: frameId,
+      quality: _optionalInt(params, 'quality'),
+    );
+    return <String, Object?>{};
+  }
+
+  Future<Object?> _browserInputPointer(Map<String, Object?> params) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final String kind = _requiredString(params, 'kind');
+    final Object? rawX = params['x'];
+    final Object? rawY = params['y'];
+    if (rawX is! num || rawY is! num) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid pointer coordinates: x, y',
+      );
+    }
+    await _browser.dispatchPointer(
+      targetId: targetId,
+      kind: kind,
+      x: rawX.toDouble(),
+      y: rawY.toDouble(),
+      deltaX: (params['deltaX'] as num?)?.toDouble() ?? 0,
+      deltaY: (params['deltaY'] as num?)?.toDouble() ?? 0,
+      button: (params['button'] as String?) ?? 'left',
+      clickCount: _optionalInt(params, 'clickCount') ?? 1,
+      modifiers: _optionalInt(params, 'modifiers') ?? 0,
+    );
+    return <String, Object?>{};
+  }
+
+  Future<Object?> _browserInputKey(Map<String, Object?> params) async {
+    await _browser.dispatchKey(
+      targetId: _requiredString(params, 'targetId'),
+      type: _requiredString(params, 'type'),
+      key: params['key'] as String?,
+      code: params['code'] as String?,
+      text: params['text'] as String?,
+      windowsVirtualKeyCode: _optionalInt(params, 'windowsVirtualKeyCode'),
+      modifiers: _optionalInt(params, 'modifiers') ?? 0,
+    );
+    return <String, Object?>{};
+  }
+
+  Future<Object?> _browserInputInsertText(Map<String, Object?> params) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final Object? rawText = params['text'];
+    if (rawText is! String) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: text',
+      );
+    }
+    await _browser.insertText(
+      targetId: targetId,
+      text: rawText,
+      replaceAll: (params['replaceAll'] as bool?) ?? false,
+    );
+    return <String, Object?>{};
+  }
+
+  Future<Object?> _browserInputBlur(Map<String, Object?> params) async {
+    await _browser.blurInput(_requiredString(params, 'targetId'));
+    return <String, Object?>{};
+  }
+
+  Future<Object?> _browserDialogHandle(Map<String, Object?> params) async {
+    final Object? accept = params['accept'];
+    if (accept is! bool) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: accept',
+      );
+    }
+    await _browser.handleDialog(
+      targetId: _requiredString(params, 'targetId'),
+      accept: accept,
+      promptText: params['promptText'] as String?,
+    );
+    return <String, Object?>{'ok': true};
+  }
+
+  Future<Object?> _browserFileChooserRespond(
+    Map<String, Object?> params,
+  ) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final int? nodeId = _optionalInt(params, 'backendNodeId');
+    if (nodeId == null) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: backendNodeId',
+      );
+    }
+    final List<String> files = <String>[];
+    final Object? rawUploadIds = params['uploadIds'];
+    if (rawUploadIds is List) {
+      for (final Object? rawId in rawUploadIds) {
+        if (rawId is! String || rawId.isEmpty) {
+          throw const DaemonError(
+            _kErrInvalidParams,
+            'uploadIds must contain non-empty strings',
+          );
+        }
+        final ({String path, int size}) staged = _engine.uploads.take(rawId);
+        files.add(staged.path);
+      }
+    }
+    await _browser.respondFileChooser(
+      targetId: targetId,
+      backendNodeId: nodeId,
+      files: files,
+    );
+    return <String, Object?>{'ok': true};
+  }
+
+  Future<Object?> _browserAttentionResolve(Map<String, Object?> params) async {
+    final String attentionId = _requiredString(params, 'attentionId');
+    final String outcome = (params['outcome'] as String?) ?? 'done';
+    if (outcome != 'done' && outcome != 'cancel') {
+      throw DaemonError(_kErrInvalidParams, 'Invalid outcome: $outcome');
+    }
+    final BrowserAttention? resolved = _browser.resolveAttention(
+      attentionId: attentionId,
+      outcome: outcome,
+      note: params['note'] as String?,
+    );
+    if (resolved == null) {
+      throw DaemonError(
+        kErrNotFound,
+        'Unknown browser attention request: $attentionId',
+      );
+    }
+    await _emitBrowserAttentionResolved(resolved, outcome: outcome);
+    return <String, Object?>{'ok': true};
   }
 
   int? _optionalInt(Map<String, Object?> params, String key) {

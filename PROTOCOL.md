@@ -369,6 +369,8 @@ ToolCall = {
 ToolCallContent =
   | { type: "text", text: string }
   | { type: "image", attachment: Attachment }          // payload fetched through attachments.read
+  | { type: "explainer", explainer: ExplainerSpec }    // interactive SVG explainer
+  | { type: "browserAttention", attention: BrowserAttention, resolved?: boolean, outcome?: "done" | "cancel" }
   | { type: "diff", path: string, oldText: string | null, newText: string }
   | { type: "patch", path: string, diff: string }       // provider-native unified diff for one file
   | { type: "terminal", terminalId: string, output: string }
@@ -1337,7 +1339,41 @@ When a turn finishes (completes, cancels, or errors) on a Buddy-started session,
 - `buddies.call.refreshToken {buddyId: string, callId: string, newInteraction?: boolean}` → `{token: BuddyVoiceTokenRefresh}` — mints a fresh ephemeral token for the active interaction (for `interaction.requires_reconnection` or Wi-Fi↔cellular handoffs); when `newInteraction: true`, creates a replacement interaction seeded with the transcript accumulated so far.
 - `buddies.call.end {buddyId: string, callId?: string, reason?: string, segments?: BuddyVoiceTranscriptSegment[]}` → `{turn: BuddyTurn}` — closes the active call (matching `callId` when provided, or whichever call is currently active on `buddyId` when omitted so clients can recover an orphaned or remote call), coalesces and persists the speaker-labeled transcript into `buddy.db`'s `messages` (FTS-indexed, `role: "buddy"`, `source: "voice_call"`), `turns`, and visible timeline `events`, disposes any warm Buddy harness client so the next harness turn rotates fresh and sees the call, and resumes queued proactive work.
 
+### Shared Browser (CDP)
+
+All shared-browser RPCs and notifications travel over the existing JSON-RPC WebSocket / Noise_NK
+relay tunnel (no extra HTTP endpoints, zero relay-server changes). `browser.frame` notifications
+skip Noise zlib compression (`compress: false`) so JPEG/WebP image frames avoid wasted compression
+CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
+
+- `browser.status {}` → `{status: BrowserStatus}`
+- `browser.launch {profileId?: string}` → `{status: BrowserStatus}` — lazily launches headless Chromium (`--headless=new`, persistent `~/.speeddial/browser/profiles/<profileId>`)
+- `browser.stop {}` → `{ok: true}` — stops Chromium while keeping persistent profiles on disk
+- `browser.tabs.create {url?: string}` → `{tab: BrowserTab}`
+- `browser.tabs.close {targetId: string}` → `{ok: true}`
+- `browser.tabs.activate {targetId: string}` → `{tab: BrowserTab}`
+- `browser.navigate {targetId: string, url?: string, action?: "back" | "forward" | "reload" | "stop"}` → `{tab: BrowserTab}`
+- `browser.setViewport {targetId: string, mode: "desktop" | "mobile" | "fit", width?: int, height?: int, deviceScaleFactor?: number}` → `{tab: BrowserTab}`
+- `browser.subscribe {targetId: string, maxWidth?: int, maxHeight?: int, quality?: int, maxFps?: int}` → `{tab: BrowserTab, frame?: BrowserFrame}` — starts unicast `Page.startScreencast` + post-motion crisp still captures for this client
+- `browser.unsubscribe {targetId?: string}` → `{ok: true}`
+- `browser.ackFrame {targetId: string, frameId: int, quality?: int}` → `{}` — releases the next conflated frame for this client and optionally updates adaptive quality
+- `browser.input.pointer {targetId: string, kind: "tap" | "down" | "move" | "up" | "wheel" | "contextMenu", x: number, y: number, deltaX?: number, deltaY?: number, button?: string, clickCount?: int, modifiers?: int}` → `{}`
+- `browser.input.key {targetId: string, type: "keyDown" | "keyUp" | "char", key?: string, code?: string, text?: string, windowsVirtualKeyCode?: int, modifiers?: int}` → `{}`
+- `browser.input.insertText {targetId: string, text: string, replaceAll?: boolean}` → `{}`
+- `browser.input.blur {targetId: string}` → `{}`
+- `browser.dialog.handle {targetId: string, accept: boolean, promptText?: string}` → `{ok: true}`
+- `browser.fileChooser.respond {targetId: string, backendNodeId: int, uploadIds?: string[]}` → `{ok: true}` — consumes chunked `uploads.*` files
+- `browser.attention.resolve {attentionId: string, outcome?: "done" | "cancel", note?: string}` → `{ok: true}` — resolves an active agent/Buddy handoff request and unblocks a parked `browser_request_attention` MCP call
+
 ## Notifications (daemon → all authenticated clients)
+
+- `browser.status {status: BrowserStatus}` (broadcast to all authenticated clients)
+- `browser.frame {targetId, frameId, format, width, height, data, crisp}` (unicast to subscribed clients; skips Noise zlib)
+- `browser.inputFocus {focus: BrowserInputFocus}` (unicast to subscribed clients; password values never echoed)
+- `browser.dialog {dialog: BrowserDialog}` (unicast to subscribed clients)
+- `browser.fileChooser {chooser: BrowserFileChooser}` (unicast to subscribed clients)
+- `browser.download {download: BrowserDownload}` (unicast to subscribed clients)
+- `browser.agentActivity {activity: BrowserAgentActivity}` (unicast to subscribed clients; observed passively on loopback CDP proxy)
 
 - `buddy.created {buddy: Buddy}`
 - `buddy.updated {buddy: Buddy}`

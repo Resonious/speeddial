@@ -286,6 +286,15 @@ List<_WearTimelineItem> _deriveWearTimeline(List<SessionEvent> events) {
                 icon: Icons.slideshow_outlined,
               ),
             );
+          case BrowserAttentionEvent(:final attention, :final resolved):
+            result.add(
+              _WearActivityItem(
+                text: resolved
+                    ? 'Browser handed back'
+                    : 'Browser needs you: ${attention.reason}',
+                icon: Icons.public_rounded,
+              ),
+            );
           case SessionErrorEvent(:final message):
             result.add(_WearErrorItem(message));
           case PermissionRequestEvent() ||

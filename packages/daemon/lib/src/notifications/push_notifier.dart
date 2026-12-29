@@ -123,6 +123,34 @@ class PushNotifier {
     );
   }
 
+  /// Notifies registered mobile devices that an agent or Buddy needs human
+  /// intervention in the daemon's shared browser (login, 2FA, CAPTCHA, etc.).
+  Future<void> publishBrowserAttention({
+    required BrowserAttention attention,
+    Session? session,
+    Buddy? buddy,
+  }) {
+    final String body = 'Browser needs you: ${attention.reason}';
+    if (buddy != null) {
+      return _publish(
+        event: 'permission_request',
+        title: buddy.name,
+        body: body,
+        buddyId: buddy.id,
+        buddyColor: buddy.color,
+        senderName: buddy.name,
+      );
+    }
+    return _publish(
+      event: 'permission_request',
+      title: session?.title ?? 'Shared Browser',
+      body: body,
+      sessionId: session?.id,
+      projectId: session?.projectId,
+      senderName: session == null ? 'Browser' : _providerLabel(session.providerId),
+    );
+  }
+
   /// Sends a test notification to [deviceId] (or all registered devices when
   /// null), ignoring the per-daemon `mobilePushEnabled` toggle so users can
   /// verify setup directly.

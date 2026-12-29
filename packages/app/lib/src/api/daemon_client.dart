@@ -614,6 +614,108 @@ abstract class DaemonClient {
   Stream<({String buddyId, List<BuddyWatcher> watchers})>
   get buddyWatchersUpdates;
 
+  // ---------------------------------------------------------------------
+  // Shared Browser (CDP)
+  // ---------------------------------------------------------------------
+
+  /// True when this client tunnels through SpeedDial's Noise relay (used by
+  /// [BrowserStore] to pick relay-friendly default FPS/quality).
+  bool get isRelay => false;
+
+  Future<BrowserStatus> browserStatus();
+
+  Future<BrowserStatus> browserLaunch({String? profileId});
+
+  Future<void> browserStop();
+
+  Future<BrowserTab> browserCreateTab({String? url});
+
+  Future<void> browserCloseTab(String targetId);
+
+  Future<BrowserTab> browserActivateTab(String targetId);
+
+  Future<BrowserTab> browserNavigate(
+    String targetId, {
+    String? url,
+    String? action,
+  });
+
+  Future<BrowserTab> browserSetViewport(
+    String targetId, {
+    required BrowserViewportMode mode,
+    int? width,
+    int? height,
+    double? deviceScaleFactor,
+  });
+
+  Future<({BrowserTab tab, BrowserFrame? frame})> browserSubscribe(
+    String targetId, {
+    required int maxWidth,
+    required int maxHeight,
+    int quality = 70,
+    int maxFps = 12,
+  });
+
+  Future<void> browserUnsubscribe({String? targetId});
+
+  void browserAckFrame(String targetId, int frameId, {int? quality});
+
+  Future<void> browserInputPointer(
+    String targetId, {
+    required String kind,
+    required double x,
+    required double y,
+    double deltaX = 0,
+    double deltaY = 0,
+    String button = 'left',
+    int clickCount = 1,
+    int modifiers = 0,
+  });
+
+  Future<void> browserInputKey(
+    String targetId, {
+    required String type,
+    String? key,
+    String? code,
+    String? text,
+    int? windowsVirtualKeyCode,
+    int modifiers = 0,
+  });
+
+  Future<void> browserInputInsertText(
+    String targetId,
+    String text, {
+    bool replaceAll = false,
+  });
+
+  Future<void> browserInputBlur(String targetId);
+
+  Future<void> browserHandleDialog(
+    String targetId, {
+    required bool accept,
+    String? promptText,
+  });
+
+  Future<void> browserRespondFileChooser(
+    String targetId, {
+    required int backendNodeId,
+    List<String> uploadIds = const <String>[],
+  });
+
+  Future<void> browserResolveAttention(
+    String attentionId, {
+    String outcome = 'done',
+    String? note,
+  });
+
+  Stream<BrowserStatus> get browserStatusUpdates;
+  Stream<BrowserFrame> get browserFrames;
+  Stream<BrowserInputFocus> get browserInputFocusUpdates;
+  Stream<BrowserDialog> get browserDialogs;
+  Stream<BrowserFileChooser> get browserFileChoosers;
+  Stream<BrowserDownload> get browserDownloads;
+  Stream<BrowserAgentActivity> get browserAgentActivities;
+
   /// Emits after every successful reconnect, once the client is authenticated
   /// again. Store-side consumers (e.g. ChatStore) refetch persisted history
   /// on this to backfill events missed while the socket was down. Never emits

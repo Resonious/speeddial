@@ -484,7 +484,10 @@ class NoiseTransport {
 
   /// Encrypts one UTF-8 JSON-RPC text frame into one or more Noise transport
   /// packets, each <= [kNoiseMaxMessageBytes].
-  List<Uint8List> encryptTextFrame(String text) {
+  ///
+  /// Pass [compress] = `false` for payloads that are already entropy-coded
+  /// (such as base64 JPEG/WebP screencast frames) to skip wasted zlib CPU.
+  List<Uint8List> encryptTextFrame(String text, {bool compress = true}) {
     final Uint8List utf8Bytes = Uint8List.fromList(utf8.encode(text));
     if (utf8Bytes.length > maxFrameBytes) {
       throw NoiseException(
@@ -498,7 +501,8 @@ class NoiseTransport {
     }
     Uint8List wireBytes = utf8Bytes;
     int finalFlag = _kFlagFinal;
-    if (compressionEnabled &&
+    if (compress &&
+        compressionEnabled &&
         noiseCompressionSupported &&
         utf8Bytes.length >= kNoiseCompressionMinBytes) {
       final Uint8List compressed = compressNoisePayload(utf8Bytes);

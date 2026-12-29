@@ -4,6 +4,7 @@ library;
 
 export 'src/errors.dart';
 export 'src/archive.dart';
+export 'src/browser.dart';
 export 'src/buddy.dart';
 export 'src/models.dart';
 export 'src/noise_nk.dart';

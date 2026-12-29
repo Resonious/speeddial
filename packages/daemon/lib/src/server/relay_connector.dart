@@ -391,7 +391,13 @@ class RelayConnector {
     final NoiseTransport? transport = session.transport;
     if (socket == null || transport == null) return;
     try {
-      final List<Uint8List> packets = transport.encryptTextFrame(textFrame);
+      // Skip wasted zlib CPU on already entropy-coded JPEG/WebP screencast
+      // frames while keeping full zlib compression for JSON-RPC/chat traffic.
+      final bool compress = !textFrame.contains('"method":"browser.frame"');
+      final List<Uint8List> packets = transport.encryptTextFrame(
+        textFrame,
+        compress: compress,
+      );
       for (final Uint8List packet in packets) {
         _sendRaw(
           socket,

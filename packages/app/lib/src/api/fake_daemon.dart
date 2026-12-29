@@ -2949,6 +2949,301 @@ class FakeDaemonClient implements DaemonClient {
     return _buddyWatchersController.stream;
   }
 
+  // ---------------------------------------------------------------------
+  // Shared Browser (CDP) — in-memory fake for tests & --demo mode
+  // ---------------------------------------------------------------------
+
+  // Valid 1x1 dark-slate PNG (base64) so Flutter decodeImageFromList succeeds.
+  static const String _kFakeBrowserPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  final StreamController<BrowserStatus> _browserStatusController =
+      StreamController<BrowserStatus>.broadcast();
+  final StreamController<BrowserFrame> _browserFramesController =
+      StreamController<BrowserFrame>.broadcast();
+  final StreamController<BrowserInputFocus> _browserFocusController =
+      StreamController<BrowserInputFocus>.broadcast();
+  final StreamController<BrowserDialog> _browserDialogController =
+      StreamController<BrowserDialog>.broadcast();
+  final StreamController<BrowserFileChooser> _browserChooserController =
+      StreamController<BrowserFileChooser>.broadcast();
+  final StreamController<BrowserDownload> _browserDownloadController =
+      StreamController<BrowserDownload>.broadcast();
+  final StreamController<BrowserAgentActivity> _browserActivityController =
+      StreamController<BrowserAgentActivity>.broadcast();
+
+  bool _browserRunning = false;
+  int _browserTabCounter = 1;
+  int _browserFrameCounter = 1;
+  final List<BrowserTab> _browserTabs = <BrowserTab>[];
+  BrowserAttention? _browserAttention;
+  final List<({String kind, double x, double y})> recordedBrowserPointers =
+      <({String kind, double x, double y})>[];
+  final List<String> recordedBrowserText = <String>[];
+
+  @override
+  bool get isRelay => false;
+
+  @override
+  Stream<BrowserStatus> get browserStatusUpdates =>
+      _browserStatusController.stream;
+
+  @override
+  Stream<BrowserFrame> get browserFrames => _browserFramesController.stream;
+
+  @override
+  Stream<BrowserInputFocus> get browserInputFocusUpdates =>
+      _browserFocusController.stream;
+
+  @override
+  Stream<BrowserDialog> get browserDialogs => _browserDialogController.stream;
+
+  @override
+  Stream<BrowserFileChooser> get browserFileChoosers =>
+      _browserChooserController.stream;
+
+  @override
+  Stream<BrowserDownload> get browserDownloads =>
+      _browserDownloadController.stream;
+
+  @override
+  Stream<BrowserAgentActivity> get browserAgentActivities =>
+      _browserActivityController.stream;
+
+  BrowserStatus _currentBrowserStatus() => BrowserStatus(
+    available: true,
+    running: _browserRunning,
+    executable: '/usr/bin/chromium',
+    profileId: kBrowserDefaultProfileId,
+    cdpProxyUrl: 'http://127.0.0.1:49222',
+    tabs: List<BrowserTab>.unmodifiable(_browserTabs),
+    attention: _browserAttention,
+  );
+
+  void _emitBrowserStatus() {
+    if (!_browserStatusController.isClosed) {
+      _browserStatusController.add(_currentBrowserStatus());
+    }
+  }
+
+  /// Test helper: injects a focus notification into [browserInputFocusUpdates].
+  void emitFakeBrowserFocus(BrowserInputFocus focus) {
+    if (!_browserFocusController.isClosed) {
+      _browserFocusController.add(focus);
+    }
+  }
+
+  /// Test helper: injects an agent activity ripple.
+  void emitFakeBrowserAgentActivity(BrowserAgentActivity activity) {
+    if (!_browserActivityController.isClosed) {
+      _browserActivityController.add(activity);
+    }
+  }
+
+  /// Test helper: raises a human-attention request and broadcasts status.
+  void setFakeBrowserAttention(BrowserAttention? attention) {
+    _browserAttention = attention;
+    _emitBrowserStatus();
+  }
+
+  @override
+  Future<BrowserStatus> browserStatus() async => _currentBrowserStatus();
+
+  @override
+  Future<BrowserStatus> browserLaunch({String? profileId}) async {
+    _browserRunning = true;
+    if (_browserTabs.isEmpty) {
+      _browserTabs.add(
+        BrowserTab(
+          id: 'fake-tab-${_browserTabCounter++}',
+          url: 'https://dash.cloudflare.com',
+          title: 'Cloudflare Dashboard',
+          canGoBack: false,
+          canGoForward: false,
+        ),
+      );
+    }
+    _emitBrowserStatus();
+    return _currentBrowserStatus();
+  }
+
+  @override
+  Future<void> browserStop() async {
+    _browserRunning = false;
+    _browserTabs.clear();
+    _browserAttention = null;
+    _emitBrowserStatus();
+  }
+
+  @override
+  Future<BrowserTab> browserCreateTab({String? url}) async {
+    _browserRunning = true;
+    final String resolved =
+        (url == null || url.trim().isEmpty) ? 'about:blank' : url.trim();
+    final BrowserTab tab = BrowserTab(
+      id: 'fake-tab-${_browserTabCounter++}',
+      url: resolved,
+      title: resolved == 'about:blank' ? 'New Tab' : resolved,
+    );
+    _browserTabs.add(tab);
+    _emitBrowserStatus();
+    return tab;
+  }
+
+  @override
+  Future<void> browserCloseTab(String targetId) async {
+    _browserTabs.removeWhere((BrowserTab t) => t.id == targetId);
+    _emitBrowserStatus();
+  }
+
+  @override
+  Future<BrowserTab> browserActivateTab(String targetId) async {
+    return _browserTabs.firstWhere((BrowserTab t) => t.id == targetId);
+  }
+
+  @override
+  Future<BrowserTab> browserNavigate(
+    String targetId, {
+    String? url,
+    String? action,
+  }) async {
+    final int idx = _browserTabs.indexWhere((BrowserTab t) => t.id == targetId);
+    if (idx < 0) throw DaemonError(kErrNotFound, 'Tab not found: $targetId');
+    BrowserTab tab = _browserTabs[idx];
+    if (url != null && url.trim().isNotEmpty) {
+      final String normalized =
+          url.contains('://') || url.startsWith('about:')
+              ? url.trim()
+              : 'https://${url.trim()}';
+      tab = tab.copyWith(url: normalized, title: normalized, canGoBack: true);
+      _browserTabs[idx] = tab;
+    }
+    _emitBrowserStatus();
+    return tab;
+  }
+
+  @override
+  Future<BrowserTab> browserSetViewport(
+    String targetId, {
+    required BrowserViewportMode mode,
+    int? width,
+    int? height,
+    double? deviceScaleFactor,
+  }) async {
+    final int idx = _browserTabs.indexWhere((BrowserTab t) => t.id == targetId);
+    if (idx < 0) throw DaemonError(kErrNotFound, 'Tab not found: $targetId');
+    final BrowserTab next = _browserTabs[idx].copyWith(
+      viewportMode: mode,
+      width: width ??
+          (mode == BrowserViewportMode.desktop
+              ? kBrowserDefaultDesktopWidth
+              : _browserTabs[idx].width),
+      height: height ??
+          (mode == BrowserViewportMode.desktop
+              ? kBrowserDefaultDesktopHeight
+              : _browserTabs[idx].height),
+      deviceScaleFactor: deviceScaleFactor ??
+          (mode == BrowserViewportMode.mobile ? 2.0 : 1.0),
+    );
+    _browserTabs[idx] = next;
+    _emitBrowserStatus();
+    return next;
+  }
+
+  @override
+  Future<({BrowserTab tab, BrowserFrame? frame})> browserSubscribe(
+    String targetId, {
+    required int maxWidth,
+    required int maxHeight,
+    int quality = 70,
+    int maxFps = 12,
+  }) async {
+    final BrowserTab tab = _browserTabs.firstWhere(
+      (BrowserTab t) => t.id == targetId,
+      orElse: () => throw DaemonError(kErrNotFound, 'Tab not found: $targetId'),
+    );
+    final BrowserFrame frame = BrowserFrame(
+      targetId: targetId,
+      frameId: _browserFrameCounter++,
+      format: 'png',
+      width: tab.width,
+      height: tab.height,
+      data: _kFakeBrowserPngBase64,
+      crisp: true,
+    );
+    return (tab: tab, frame: frame);
+  }
+
+  @override
+  Future<void> browserUnsubscribe({String? targetId}) async {}
+
+  @override
+  void browserAckFrame(String targetId, int frameId, {int? quality}) {}
+
+  @override
+  Future<void> browserInputPointer(
+    String targetId, {
+    required String kind,
+    required double x,
+    required double y,
+    double deltaX = 0,
+    double deltaY = 0,
+    String button = 'left',
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
+    recordedBrowserPointers.add((kind: kind, x: x, y: y));
+  }
+
+  @override
+  Future<void> browserInputKey(
+    String targetId, {
+    required String type,
+    String? key,
+    String? code,
+    String? text,
+    int? windowsVirtualKeyCode,
+    int modifiers = 0,
+  }) async {}
+
+  @override
+  Future<void> browserInputInsertText(
+    String targetId,
+    String text, {
+    bool replaceAll = false,
+  }) async {
+    recordedBrowserText.add(text);
+  }
+
+  @override
+  Future<void> browserInputBlur(String targetId) async {}
+
+  @override
+  Future<void> browserHandleDialog(
+    String targetId, {
+    required bool accept,
+    String? promptText,
+  }) async {}
+
+  @override
+  Future<void> browserRespondFileChooser(
+    String targetId, {
+    required int backendNodeId,
+    List<String> uploadIds = const <String>[],
+  }) async {}
+
+  @override
+  Future<void> browserResolveAttention(
+    String attentionId, {
+    String outcome = 'done',
+    String? note,
+  }) async {
+    if (_browserAttention?.id == attentionId) {
+      _browserAttention = null;
+      _emitBrowserStatus();
+    }
+  }
+
   Buddy _recountBuddy(Buddy buddy) {
     final List<BuddyMemo> memos = _buddyMemos[buddy.id] ?? const <BuddyMemo>[];
     final List<BuddyWatcher> watchers =
@@ -4145,6 +4440,13 @@ class FakeDaemonClient implements DaemonClient {
         ),
         ExplainerEvent e => ExplainerEvent(
           explainer: e.explainer,
+          seq: seq,
+          timestamp: timestamp,
+        ),
+        BrowserAttentionEvent e => BrowserAttentionEvent(
+          attention: e.attention,
+          resolved: e.resolved,
+          outcome: e.outcome,
           seq: seq,
           timestamp: timestamp,
         ),

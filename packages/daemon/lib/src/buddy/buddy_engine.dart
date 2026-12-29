@@ -1045,6 +1045,30 @@ class BuddyEngine {
     onBuddyEvent?.call(buddyId, persisted.seq, true, persisted.event);
   }
 
+  Future<void> emitBrowserAttention(
+    String buddyId,
+    BrowserAttention attention, {
+    bool resolved = false,
+    String? outcome,
+  }) async {
+    final _BuddyRuntime runtime = _requireRuntime(buddyId);
+    final String turnId =
+        runtime.activeTurnId ?? 'mcp-${_uuid.v4().substring(0, 8)}';
+    runtime.activeTurnSpoke = true;
+    final ({int seq, DateTime timestamp, SessionEvent event}) persisted =
+        runtime.store.appendEvent(
+          turnId,
+          BrowserAttentionEvent(
+            attention: attention,
+            resolved: resolved,
+            outcome: outcome,
+          ),
+          visible: true,
+          timestamp: _now(),
+        );
+    onBuddyEvent?.call(buddyId, persisted.seq, true, persisted.event);
+  }
+
   AttachmentData? readAttachment(String buddyId, String attachmentId) {
     final _BuddyRuntime? runtime = _runtimes[buddyId];
     if (runtime == null) return null;

@@ -11,6 +11,7 @@ import 'api/local_history.dart';
 import 'api/ws_daemon_client.dart';
 import 'local_daemon/local_daemon.dart';
 import 'push/push_platform.dart';
+import 'state/browser_store.dart';
 import 'state/buddies_store.dart';
 import 'state/buddy_voice_store.dart';
 import 'state/chat_store.dart';
@@ -481,6 +482,7 @@ class AppData {
        embeddedDaemon = embeddedDaemon ?? EmbeddedDaemonStore(),
        _fallbackClientFor = clientFor {
     projects = ProjectsStore(clientFor: this.clientFor);
+    browser = BrowserStore(clientFor: this.clientFor);
     buddies = BuddiesStore(clientFor: this.clientFor);
     buddyVoice = BuddyVoiceStore(
       clientFor: this.clientFor,
@@ -531,6 +533,7 @@ class AppData {
   final EmbeddedDaemonStore embeddedDaemon;
 
   late final ProjectsStore projects;
+  late final BrowserStore browser;
   late final BuddiesStore buddies;
   late final BuddyVoiceStore buddyVoice;
   late final SessionsStore sessions;
@@ -682,12 +685,14 @@ class AppData {
   }
 
   void _onNotesConnectionsChanged() {
-    notes.retainDaemons(<String>{
+    final Set<String> activeIds = <String>{
       for (final DaemonEndpoint endpoint in connections.activeEndpoints)
         endpoint.id,
       for (final String id in _clients.keys)
         if (!connections.isDisabled(id)) id,
-    });
+    };
+    notes.retainDaemons(activeIds);
+    browser.retainDaemons(activeIds);
     notes.onConnectionChanged();
   }
 
@@ -945,6 +950,7 @@ class AppData {
     connections.dispose();
     selection.dispose();
     projects.dispose();
+    browser.dispose();
     buddyVoice.dispose();
     buddies.dispose();
     sessions.dispose();

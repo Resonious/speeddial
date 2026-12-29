@@ -1,0 +1,1475 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:pasteboard/pasteboard.dart';
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+import '../../api/daemon_client.dart';
+import '../../scope.dart';
+import '../../state/browser_store.dart';
+import '../../theme.dart';
+import '../flame.dart';
+import '../toast.dart';
+
+/// Shared remote browser surface driven by CDP over direct WS or Noise relay.
+///
+/// Used both as a resizable docked / expanded pane on desktop and as a
+/// full-screen route on mobile.
+class BrowserPane extends StatefulWidget {
+  const BrowserPane({
+    super.key,
+    required this.daemonId,
+    required this.isMobileLayout,
+    this.onClose,
+  });
+
+  final String daemonId;
+  final bool isMobileLayout;
+  final VoidCallback? onClose;
+
+  @override
+  State<BrowserPane> createState() => _BrowserPaneState();
+}
+
+class _BrowserPaneState extends State<BrowserPane>
+    with TickerProviderStateMixin {
+  final TextEditingController _urlController = TextEditingController();
+  final FocusNode _urlFocus = FocusNode();
+  final FocusNode _viewportFocus = FocusNode();
+  final TransformationController _transformController =
+      TransformationController();
+
+  final TextEditingController _imeController = TextEditingController();
+  final FocusNode _imeFocus = FocusNode();
+  bool _manualImeOpen = false;
+  String? _lastSyncedFocusValue;
+  String? _lastSyncedFocusType;
+
+  bool _dialogShowing = false;
+  String? _handledChooserKey;
+  String? _announcedDownloadGuid;
+  double _currentScale = 1.0;
+
+  // Coalesce touch/drag scroll deltas to avoid flooding relay connections.
+  double _pendingScrollDx = 0;
+  double _pendingScrollDy = 0;
+  Offset _lastScrollPagePos = Offset.zero;
+  Timer? _scrollFlushTimer;
+
+  // Finite 450ms ember ripple animation for observed agent CDP clicks.
+  late final AnimationController _rippleController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 450),
+  );
+  int _lastSeenRippleId = 0;
+  Offset? _ripplePagePoint;
+
+  @override
+  void initState() {
+    super.initState();
+    _transformController.addListener(_onTransformChanged);
+  }
+
+  @override
+  void dispose() {
+    _scrollFlushTimer?.cancel();
+    _transformController.removeListener(_onTransformChanged);
+    _transformController.dispose();
+    _rippleController.dispose();
+    _urlController.dispose();
+    _urlFocus.dispose();
+    _viewportFocus.dispose();
+    _imeController.dispose();
+    _imeFocus.dispose();
+    super.dispose();
+  }
+
+  void _onTransformChanged() {
+    final double scale = _transformController.value.getMaxScaleOnAxis();
+    if ((scale - _currentScale).abs() > 0.02) {
+      setState(() => _currentScale = scale);
+    }
+  }
+
+  void _syncFromStore(BrowserStore store, {required bool reduceMotion}) {
+    final BrowserTab? tab = store.activeTab;
+    if (tab != null && !_urlFocus.hasFocus && _urlController.text != tab.url) {
+      _urlController.text = tab.url;
+    }
+
+    // Sync native IME bar with remote editable focus.
+    final BrowserInputFocus? focus = store.inputFocus;
+    if (focus != null && focus.focused) {
+      final bool isPassword = focus.inputType == 'password';
+      if (!isPassword &&
+          (focus.value != _lastSyncedFocusValue ||
+              focus.inputType != _lastSyncedFocusType)) {
+        _lastSyncedFocusValue = focus.value;
+        _lastSyncedFocusType = focus.inputType;
+        if (_imeController.text != focus.value) {
+          _imeController.value = TextEditingValue(
+            text: focus.value,
+            selection: TextSelection.collapsed(offset: focus.value.length),
+          );
+        }
+      } else if (isPassword && _lastSyncedFocusType != 'password') {
+        _lastSyncedFocusType = 'password';
+        _lastSyncedFocusValue = '';
+        _imeController.clear();
+      }
+      if (widget.isMobileLayout && !_imeFocus.hasFocus && !_urlFocus.hasFocus) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_imeFocus.hasFocus && !_urlFocus.hasFocus) {
+            _imeFocus.requestFocus();
+          }
+        });
+      }
+    } else if (!_manualImeOpen) {
+      _lastSyncedFocusValue = null;
+      _lastSyncedFocusType = null;
+    }
+
+    // Trigger finite ember click ripple for newly observed agent clicks.
+    final List<BrowserRippleEvent> ripples = store.ripples;
+    if (ripples.isNotEmpty && ripples.last.id != _lastSeenRippleId) {
+      final BrowserRippleEvent latest = ripples.last;
+      _lastSeenRippleId = latest.id;
+      if (latest.activity.action == 'click' &&
+          latest.activity.x != null &&
+          latest.activity.y != null) {
+        _ripplePagePoint = Offset(latest.activity.x!, latest.activity.y!);
+        if (reduceMotion) {
+          _rippleController.value = 1.0;
+        } else {
+          _rippleController.forward(from: 0);
+        }
+      }
+    }
+
+    // Native JS dialog prompt.
+    final BrowserDialog? dialog = store.pendingDialog;
+    if (dialog != null && !_dialogShowing) {
+      _dialogShowing = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_showJsDialog(store, dialog));
+      });
+    }
+
+    // Intercepted file chooser.
+    final BrowserFileChooser? chooser = store.pendingFileChooser;
+    if (chooser != null) {
+      final String key = '${chooser.targetId}:${chooser.backendNodeId}';
+      if (_handledChooserKey != key) {
+        _handledChooserKey = key;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_handleFileChooser(store, chooser));
+        });
+      }
+    } else {
+      _handledChooserKey = null;
+    }
+
+    // Download completion toast.
+    final BrowserDownload? dl = store.latestDownload;
+    if (dl != null &&
+        dl.state == 'completed' &&
+        dl.guid != _announcedDownloadGuid) {
+      _announcedDownloadGuid = dl.guid;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          showToast(
+            context,
+            'Downloaded ${dl.filename} on daemon host',
+            tone: ToastTone.success,
+          );
+        }
+      });
+    }
+  }
+
+  Future<void> _showJsDialog(BrowserStore store, BrowserDialog dialog) async {
+    final TextEditingController promptController = TextEditingController(
+      text: dialog.defaultPrompt ?? '',
+    );
+    try {
+      final bool? accepted = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (BuildContext ctx) => AlertDialog(
+          title: Text(switch (dialog.type) {
+            'confirm' => 'Confirm',
+            'prompt' => 'Input required',
+            'beforeunload' => 'Leave page?',
+            _ => 'Page says',
+          }),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(dialog.message),
+              if (dialog.type == 'prompt') ...<Widget>[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: promptController,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: <Widget>[
+            if (dialog.type != 'alert')
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      await store.handleDialog(
+        accept: accepted ?? false,
+        promptText: dialog.type == 'prompt' ? promptController.text : null,
+      );
+    } on Object catch (error) {
+      if (mounted) {
+        showToast(context, 'Dialog failed: $error', tone: ToastTone.error);
+      }
+    } finally {
+      promptController.dispose();
+      _dialogShowing = false;
+    }
+  }
+
+  Future<void> _handleFileChooser(
+    BrowserStore store,
+    BrowserFileChooser chooser,
+  ) async {
+    try {
+      final FilePickerResult? picked = await FilePicker.platform.pickFiles(
+        allowMultiple: chooser.multiple,
+        withData: true,
+      );
+      if (!mounted) return;
+      if (picked == null || picked.files.isEmpty) {
+        store.dismissFileChooser();
+        return;
+      }
+      final DaemonClient client = AppScope.of(
+        context,
+      ).clientFor(widget.daemonId);
+      final List<String> uploadIds = <String>[];
+      for (final PlatformFile file in picked.files) {
+        final Uint8List? bytes = file.bytes;
+        if (bytes == null) continue;
+        final String uploadId = await client.beginUpload(bytes.length);
+        int offset = 0;
+        while (offset < bytes.length) {
+          final int end = math.min(offset + kMaxUploadChunkBytes, bytes.length);
+          await client.appendUpload(
+            uploadId,
+            offset,
+            Uint8List.sublistView(bytes, offset, end),
+          );
+          offset = end;
+        }
+        uploadIds.add(uploadId);
+      }
+      await store.respondFileChooser(uploadIds);
+    } on Object catch (error) {
+      store.dismissFileChooser();
+      if (mounted) {
+        showToast(context, 'File upload failed: $error', tone: ToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _toggleViewportMode(BrowserStore store, BrowserTab tab) async {
+    final bool toMobile = tab.viewportMode != BrowserViewportMode.mobile;
+    _transformController.value = Matrix4.identity();
+    try {
+      if (toMobile) {
+        final Size size = MediaQuery.sizeOf(context);
+        final double dpr = MediaQuery.devicePixelRatioOf(context);
+        final int w = size.width.round().clamp(360, 460);
+        final int h = math.max(560, (size.height - 110).round()).clamp(560, 960);
+        await store.setViewport(
+          mode: BrowserViewportMode.mobile,
+          width: w,
+          height: h,
+          deviceScaleFactor: dpr.clamp(1.0, 2.5),
+        );
+      } else {
+        await store.setViewport(
+          mode: BrowserViewportMode.desktop,
+          width: kBrowserDefaultDesktopWidth,
+          height: kBrowserDefaultDesktopHeight,
+          deviceScaleFactor: 1.0,
+        );
+      }
+    } on Object catch (error) {
+      if (mounted) {
+        showToast(
+          context,
+          'Could not switch viewport: $error',
+          tone: ToastTone.error,
+        );
+      }
+    }
+  }
+
+  void _queueScroll(BrowserStore store, Offset pagePos, double dx, double dy) {
+    _lastScrollPagePos = pagePos;
+    _pendingScrollDx += dx;
+    _pendingScrollDy += dy;
+    _scrollFlushTimer ??= Timer(const Duration(milliseconds: 45), () {
+      _scrollFlushTimer = null;
+      final double sx = _pendingScrollDx;
+      final double sy = _pendingScrollDy;
+      _pendingScrollDx = 0;
+      _pendingScrollDy = 0;
+      if (sx == 0 && sy == 0) return;
+      unawaited(
+        store
+            .sendPointer(
+              kind: 'wheel',
+              x: _lastScrollPagePos.dx,
+              y: _lastScrollPagePos.dy,
+              deltaX: sx,
+              deltaY: sy,
+            )
+            .catchError((Object _) {}),
+      );
+    });
+  }
+
+  KeyEventResult _handleHardwareKey(BrowserStore store, KeyEvent event) {
+    if (_urlFocus.hasFocus || _imeFocus.hasFocus) {
+      return KeyEventResult.ignored;
+    }
+    final int modifiers = _hardwareModifiers();
+    final LogicalKeyboardKey logical = event.logicalKey;
+
+    // Handle desktop Cmd/Ctrl+V paste via Pasteboard -> insertText.
+    if (event is KeyDownEvent &&
+        logical == LogicalKeyboardKey.keyV &&
+        ((modifiers & 2) != 0 || (modifiers & 4) != 0)) {
+      unawaited(_pasteFromClipboard(store));
+      return KeyEventResult.handled;
+    }
+
+    final String? type = switch (event) {
+      KeyDownEvent() => 'keyDown',
+      KeyRepeatEvent() => 'keyDown',
+      KeyUpEvent() => 'keyUp',
+      _ => null,
+    };
+    if (type == null) return KeyEventResult.ignored;
+
+    final String? keyName = _cdpKeyName(logical);
+    final int? vk = _windowsVirtualKeyCode(logical);
+    final String? char = event is KeyUpEvent ? null : event.character;
+
+    unawaited(
+      store
+          .sendKey(
+            type: type,
+            key: keyName ?? (char != null && char.isNotEmpty ? char : null),
+            text: (modifiers & (2 | 4 | 1)) == 0 ? char : null,
+            windowsVirtualKeyCode: vk,
+            modifiers: modifiers,
+          )
+          .catchError((Object _) {}),
+    );
+    return KeyEventResult.handled;
+  }
+
+  Future<void> _pasteFromClipboard(BrowserStore store) async {
+    try {
+      final String? text = await Pasteboard.text;
+      if (text != null && text.isNotEmpty) {
+        await store.insertText(text);
+      }
+    } on Object {
+      // Ignore clipboard access failures.
+    }
+  }
+
+  void _openTabSheet(BrowserStore store, BrowserStatus status) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext ctx) {
+        return SafeArea(
+          child: ListenableBuilder(
+            listenable: store,
+            builder: (BuildContext context, Widget? _) {
+              final List<BrowserTab> tabs =
+                  store.statusFor(widget.daemonId)?.tabs ?? status.tabs;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
+                    child: Row(
+                      children: <Widget>[
+                        Text(
+                          'Browser tabs (${tabs.length})',
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                        const Spacer(),
+                        FilledButton.tonalIcon(
+                          key: const Key('browser-new-tab'),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            unawaited(
+                              store.createTab().catchError((Object error) {
+                                if (mounted) {
+                                  showToast(
+                                    this.context,
+                                    'Could not open tab: $error',
+                                    tone: ToastTone.error,
+                                  );
+                                }
+                              }),
+                            );
+                          },
+                          icon: const Icon(Icons.add, size: 18),
+                          label: const Text('New tab'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: tabs.length,
+                      itemBuilder: (BuildContext context, int index) {
+                        final BrowserTab tab = tabs[index];
+                        final bool selected = tab.id == store.activeTargetId;
+                        return ListTile(
+                          selected: selected,
+                          leading: tab.agentActive
+                              ? const Flame(size: 16)
+                              : const Icon(Icons.public, size: 18),
+                          title: Text(
+                            tab.title.isEmpty ? tab.url : tab.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            tab.url,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: IconButton(
+                            tooltip: 'Close tab',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              unawaited(
+                                store.closeTab(tab.id).catchError((Object _) {}),
+                              );
+                            },
+                          ),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            unawaited(
+                              store.selectTab(tab.id).catchError((Object _) {}),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppData data = AppScope.of(context);
+    final BrowserStore store = data.browser;
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
+
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[store, data.connections]),
+      builder: (BuildContext context, Widget? _) {
+        _syncFromStore(store, reduceMotion: reduceMotion);
+        final BrowserStatus? status = store.statusFor(widget.daemonId);
+        final BrowserTab? tab = store.activeTab;
+        final bool offline = data.connections
+            .statusOf(widget.daemonId)
+            .outOfReach;
+        final BrowserAttention? attention = status?.attention;
+        final bool showImeBar =
+            _manualImeOpen || (store.inputFocus?.focused ?? false);
+
+        return Material(
+          color: scheme.surface,
+          child: SafeArea(
+            top: widget.isMobileLayout,
+            bottom: false,
+            child: Column(
+              children: <Widget>[
+                _buildToolbar(
+                  context,
+                  store: store,
+                  status: status,
+                  tab: tab,
+                  offline: offline,
+                  reduceMotion: reduceMotion,
+                ),
+                if (attention != null)
+                  _AttentionBanner(
+                    attention: attention,
+                    offline: offline,
+                    onDone: () => _resolveAttention(store, attention, 'done'),
+                    onCancel: () =>
+                        _resolveAttention(store, attention, 'cancel'),
+                  ),
+                Expanded(
+                  child: Container(
+                    decoration: attention != null && !offline
+                        ? BoxDecoration(
+                            border: Border.all(
+                              color: sdColors.waitingPermission,
+                              width: 2,
+                            ),
+                          )
+                        : null,
+                    child: _buildViewportBody(
+                      context,
+                      store: store,
+                      status: status,
+                      tab: tab,
+                      offline: offline,
+                      reduceMotion: reduceMotion,
+                    ),
+                  ),
+                ),
+                if (showImeBar)
+                  _BrowserImeBar(
+                    controller: _imeController,
+                    focusNode: _imeFocus,
+                    inputFocus: store.inputFocus,
+                    onChanged: (String text) {
+                      final bool isPassword =
+                          store.inputFocus?.inputType == 'password';
+                      if (!isPassword) {
+                        _lastSyncedFocusValue = text;
+                      }
+                      unawaited(
+                        store
+                            .insertText(text, replaceAll: true)
+                            .catchError((Object _) {}),
+                      );
+                    },
+                    onSubmit: () {
+                      unawaited(
+                        store
+                            .sendKey(
+                              type: 'keyDown',
+                              key: 'Enter',
+                              code: 'Enter',
+                              windowsVirtualKeyCode: 13,
+                            )
+                            .catchError((Object _) {}),
+                      );
+                      unawaited(
+                        store
+                            .sendKey(
+                              type: 'keyUp',
+                              key: 'Enter',
+                              code: 'Enter',
+                              windowsVirtualKeyCode: 13,
+                            )
+                            .catchError((Object _) {}),
+                      );
+                    },
+                    onTab: () {
+                      unawaited(
+                        store
+                            .sendKey(
+                              type: 'keyDown',
+                              key: 'Tab',
+                              code: 'Tab',
+                              windowsVirtualKeyCode: 9,
+                            )
+                            .catchError((Object _) {}),
+                      );
+                    },
+                    onPaste: () => _pasteFromClipboard(store),
+                    onClose: () {
+                      setState(() => _manualImeOpen = false);
+                      _imeFocus.unfocus();
+                      unawaited(store.blurInput().catchError((Object _) {}));
+                    },
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _resolveAttention(
+    BrowserStore store,
+    BrowserAttention attention,
+    String outcome,
+  ) async {
+    try {
+      await store.resolveAttention(
+        widget.daemonId,
+        attention.id,
+        outcome: outcome,
+      );
+      if (mounted) {
+        showToast(
+          context,
+          outcome == 'done' ? 'Handed back to agent' : 'Attention cancelled',
+          tone: outcome == 'done' ? ToastTone.success : ToastTone.info,
+        );
+      }
+    } on Object catch (error) {
+      if (mounted) {
+        showToast(context, 'Failed to resolve: $error', tone: ToastTone.error);
+      }
+    }
+  }
+
+  Widget _buildToolbar(
+    BuildContext context, {
+    required BrowserStore store,
+    required BrowserStatus? status,
+    required BrowserTab? tab,
+    required bool offline,
+    required bool reduceMotion,
+  }) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
+    final bool isMobileViewport =
+        tab?.viewportMode == BrowserViewportMode.mobile;
+    final int tabCount = status?.tabs.length ?? 0;
+
+    return Container(
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        border: Border(bottom: BorderSide(color: sdColors.border)),
+      ),
+      child: Row(
+        children: <Widget>[
+          IconButton(
+            key: const Key('browser-back'),
+            tooltip: 'Back',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.arrow_back_rounded, size: 18),
+            onPressed: (tab?.canGoBack ?? false) && !offline
+                ? () => unawaited(
+                    store
+                        .navigate(action: 'back')
+                        .catchError((Object _) {}),
+                  )
+                : null,
+          ),
+          if (!widget.isMobileLayout)
+            IconButton(
+              key: const Key('browser-forward'),
+              tooltip: 'Forward',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+              onPressed: (tab?.canGoForward ?? false) && !offline
+                  ? () => unawaited(
+                      store
+                          .navigate(action: 'forward')
+                          .catchError((Object _) {}),
+                    )
+                  : null,
+            ),
+          IconButton(
+            key: const Key('browser-reload'),
+            tooltip: (tab?.loading ?? false) ? 'Stop' : 'Reload',
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              (tab?.loading ?? false)
+                  ? Icons.close_rounded
+                  : Icons.refresh_rounded,
+              size: 18,
+            ),
+            onPressed: tab != null && !offline
+                ? () => unawaited(
+                    store
+                        .navigate(
+                          action: tab.loading ? 'stop' : 'reload',
+                        )
+                        .catchError((Object _) {}),
+                  )
+                : null,
+          ),
+          const SizedBox(width: 4),
+          Expanded(
+            child: SizedBox(
+              height: 32,
+              child: TextField(
+                key: const Key('browser-url-field'),
+                controller: _urlController,
+                focusNode: _urlFocus,
+                enabled: tab != null && !offline,
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.go,
+                style: Theme.of(context).textTheme.bodySmall,
+                decoration: InputDecoration(
+                  hintText: 'Enter URL…',
+                  isDense: true,
+                  filled: true,
+                  fillColor: scheme.surface,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: sdColors.border),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: sdColors.border),
+                  ),
+                ),
+                onSubmitted: (String value) {
+                  _urlFocus.unfocus();
+                  if (value.trim().isEmpty) return;
+                  unawaited(
+                    store.navigate(url: value.trim()).catchError((Object err) {
+                      if (mounted) {
+                        showToast(
+                          this.context,
+                          'Navigation failed: $err',
+                          tone: ToastTone.error,
+                        );
+                      }
+                    }),
+                  );
+                },
+              ),
+            ),
+          ),
+          if (tab?.agentActive ?? false) ...<Widget>[
+            const SizedBox(width: 6),
+            Tooltip(
+              message: offline
+                  ? 'Daemon unreachable'
+                  : 'Agent is driving this tab',
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                decoration: BoxDecoration(
+                  color: offline
+                      ? scheme.surfaceContainerHighest
+                      : scheme.primary.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Flame(
+                      size: 13,
+                      dormant: offline,
+                      steady: reduceMotion || offline,
+                    ),
+                    if (!widget.isMobileLayout) ...<Widget>[
+                      const SizedBox(width: 4),
+                      Text(
+                        'Agent',
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+          if (tab != null)
+            IconButton(
+              key: const Key('browser-viewport-toggle'),
+              tooltip: isMobileViewport
+                  ? 'Switch to Desktop (1280×800)'
+                  : 'Switch to Mobile fit',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                isMobileViewport
+                    ? Icons.smartphone_rounded
+                    : Icons.desktop_windows_rounded,
+                size: 18,
+                color: isMobileViewport ? scheme.primary : null,
+              ),
+              onPressed: offline
+                  ? null
+                  : () => unawaited(_toggleViewportMode(store, tab)),
+            ),
+          if (widget.isMobileLayout)
+            IconButton(
+              key: const Key('browser-keyboard-toggle'),
+              tooltip: 'Toggle keyboard bar',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                Icons.keyboard_rounded,
+                size: 18,
+                color: _manualImeOpen ? scheme.primary : null,
+              ),
+              onPressed: offline
+                  ? null
+                  : () {
+                      setState(() => _manualImeOpen = !_manualImeOpen);
+                      if (_manualImeOpen) {
+                        _imeFocus.requestFocus();
+                      } else {
+                        _imeFocus.unfocus();
+                      }
+                    },
+            ),
+          if (status != null)
+            InkWell(
+              key: const Key('browser-tabs-button'),
+              borderRadius: BorderRadius.circular(6),
+              onTap: offline ? null : () => _openTabSheet(store, status),
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  border: Border.all(color: sdColors.border),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  '$tabCount',
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ),
+            ),
+          if (!widget.isMobileLayout)
+            IconButton(
+              key: const Key('browser-expand-toggle'),
+              tooltip: store.expanded ? 'Dock side-by-side' : 'Expand browser',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                store.expanded
+                    ? Icons.close_fullscreen_rounded
+                    : Icons.open_in_full_rounded,
+                size: 17,
+              ),
+              onPressed: () => store.setExpanded(!store.expanded),
+            ),
+          IconButton(
+            key: const Key('browser-close'),
+            tooltip: 'Close browser',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.close_rounded, size: 18),
+            onPressed: () {
+              unawaited(store.closeBrowser());
+              widget.onClose?.call();
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildViewportBody(
+    BuildContext context, {
+    required BrowserStore store,
+    required BrowserStatus? status,
+    required BrowserTab? tab,
+    required bool offline,
+    required bool reduceMotion,
+  }) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Object? error = store.errorFor(widget.daemonId);
+
+    if (status != null && !status.available) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.public_off_rounded,
+                size: 36,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No Chromium or Chrome binary found on this daemon host.',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Install Google Chrome or Chromium on the daemon machine '
+                '(or set SPEEDDIAL_BROWSER_EXECUTABLE) to use the shared browser.',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final ui.Image? image = store.currentImage;
+    if (image == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (error != null) ...<Widget>[
+                Icon(Icons.error_outline_rounded, color: scheme.error),
+                const SizedBox(height: 8),
+                Text(
+                  error.toString(),
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                FilledButton.tonal(
+                  onPressed: () => unawaited(
+                    store
+                        .openBrowser(
+                          widget.daemonId,
+                          autoMobileFit: widget.isMobileLayout,
+                        )
+                        .catchError((Object _) {}),
+                  ),
+                  child: const Text('Retry'),
+                ),
+              ] else ...<Widget>[
+                Flame(
+                  size: 28,
+                  intensity: FlameIntensity.pilot,
+                  dormant: offline,
+                  steady: reduceMotion || offline,
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  offline
+                      ? 'Daemon unreachable'
+                      : (store.loading
+                            ? 'Starting shared browser…'
+                            : 'Waiting for browser frame…'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    final double aspect = store.frameWidth / math.max(1, store.frameHeight);
+    final bool allowPinchZoom =
+        widget.isMobileLayout &&
+        (tab?.viewportMode ?? BrowserViewportMode.desktop) !=
+            BrowserViewportMode.mobile;
+
+    return Focus(
+      focusNode: _viewportFocus,
+      onKeyEvent: (FocusNode node, KeyEvent event) =>
+          _handleHardwareKey(store, event),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Container(
+            color: scheme.surfaceContainerLowest,
+            child: LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                final Size fitted = _fitSize(
+                  Size(constraints.maxWidth, constraints.maxHeight),
+                  aspect,
+                );
+                Offset toPageCoords(Offset local) {
+                  final double px =
+                      (local.dx / math.max(1, fitted.width)) * store.frameWidth;
+                  final double py =
+                      (local.dy / math.max(1, fitted.height)) *
+                      store.frameHeight;
+                  return Offset(
+                    px.clamp(0, store.frameWidth.toDouble()),
+                    py.clamp(0, store.frameHeight.toDouble()),
+                  );
+                }
+
+                Widget surface = Center(
+                  child: SizedBox(
+                    width: fitted.width,
+                    height: fitted.height,
+                    child: Listener(
+                      onPointerSignal: (PointerSignalEvent signal) {
+                        if (offline || signal is! PointerScrollEvent) return;
+                        final Offset pagePos = toPageCoords(
+                          signal.localPosition,
+                        );
+                        _queueScroll(
+                          store,
+                          pagePos,
+                          signal.scrollDelta.dx,
+                          signal.scrollDelta.dy,
+                        );
+                      },
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTapUp: (TapUpDetails details) {
+                          if (offline) return;
+                          _viewportFocus.requestFocus();
+                          _urlFocus.unfocus();
+                          final Offset p = toPageCoords(details.localPosition);
+                          unawaited(
+                            store
+                                .sendPointer(kind: 'tap', x: p.dx, y: p.dy)
+                                .catchError((Object _) {}),
+                          );
+                        },
+                        onLongPressStart: (LongPressStartDetails details) {
+                          if (offline) return;
+                          final Offset p = toPageCoords(details.localPosition);
+                          unawaited(
+                            store
+                                .sendPointer(
+                                  kind: 'contextMenu',
+                                  x: p.dx,
+                                  y: p.dy,
+                                )
+                                .catchError((Object _) {}),
+                          );
+                        },
+                        onPanUpdate:
+                            (!allowPinchZoom || _currentScale <= 1.05)
+                            ? (DragUpdateDetails details) {
+                                if (offline) return;
+                                final Offset p = toPageCoords(
+                                  details.localPosition,
+                                );
+                                // Natural touch scroll direction: drag up scrolls down.
+                                _queueScroll(
+                                  store,
+                                  p,
+                                  -details.delta.dx * 1.4,
+                                  -details.delta.dy * 1.4,
+                                );
+                              }
+                            : null,
+                        child: RepaintBoundary(
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: <Widget>[
+                              RawImage(
+                                image: image,
+                                fit: BoxFit.fill,
+                                filterQuality: FilterQuality.medium,
+                              ),
+                              if (_ripplePagePoint != null && !offline)
+                                CustomPaint(
+                                  painter: _AgentRipplePainter(
+                                    progress: _rippleController,
+                                    pagePoint: _ripplePagePoint!,
+                                    pageSize: Size(
+                                      store.frameWidth.toDouble(),
+                                      store.frameHeight.toDouble(),
+                                    ),
+                                    color: scheme.primary,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+
+                if (allowPinchZoom) {
+                  surface = InteractiveViewer(
+                    transformationController: _transformController,
+                    minScale: 1.0,
+                    maxScale: 4.0,
+                    panEnabled: _currentScale > 1.05,
+                    child: surface,
+                  );
+                }
+
+                return surface;
+              },
+            ),
+          ),
+          if (allowPinchZoom && _currentScale > 1.05)
+            Positioned(
+              right: 12,
+              bottom: 12,
+              child: FilledButton.tonal(
+                key: const Key('browser-reset-zoom'),
+                onPressed: () {
+                  _transformController.value = Matrix4.identity();
+                },
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                ),
+                child: Text('${_currentScale.toStringAsFixed(1)}× · Reset'),
+              ),
+            ),
+          if (offline)
+            Positioned.fill(
+              child: ColoredBox(
+                color: scheme.scrim.withValues(alpha: 0.35),
+                child: Center(
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Flame(size: 16, dormant: true, steady: true),
+                          const SizedBox(width: 8),
+                          Text(
+                            'Daemon unreachable · Reconnecting…',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  static Size _fitSize(Size bounds, double aspect) {
+    if (bounds.width <= 0 || bounds.height <= 0) return Size.zero;
+    final double boundsAspect = bounds.width / bounds.height;
+    if (boundsAspect > aspect) {
+      return Size(bounds.height * aspect, bounds.height);
+    }
+    return Size(bounds.width, bounds.width / aspect);
+  }
+}
+
+class _AttentionBanner extends StatelessWidget {
+  const _AttentionBanner({
+    required this.attention,
+    required this.offline,
+    required this.onDone,
+    required this.onCancel,
+  });
+
+  final BrowserAttention attention;
+  final bool offline;
+  final VoidCallback onDone;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Color accent = offline
+        ? scheme.onSurfaceVariant
+        : sdColors.waitingPermission;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.12),
+        border: Border(bottom: BorderSide(color: accent.withValues(alpha: 0.4))),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.pan_tool_alt_rounded, size: 18, color: accent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              attention.reason,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: offline ? null : onCancel,
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+            child: const Text('Cancel'),
+          ),
+          const SizedBox(width: 4),
+          FilledButton(
+            key: const Key('browser-attention-done'),
+            onPressed: offline ? null : onDone,
+            style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+            child: const Text('Done — Hand back'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BrowserImeBar extends StatelessWidget {
+  const _BrowserImeBar({
+    required this.controller,
+    required this.focusNode,
+    required this.inputFocus,
+    required this.onChanged,
+    required this.onSubmit,
+    required this.onTab,
+    required this.onPaste,
+    required this.onClose,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final BrowserInputFocus? inputFocus;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onSubmit;
+  final VoidCallback onTab;
+  final VoidCallback onPaste;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
+    final String type = inputFocus?.inputType ?? 'text';
+    final bool isPassword = type == 'password';
+    final TextInputType keyboardType = switch (type) {
+      'email' => TextInputType.emailAddress,
+      'number' || 'one-time-code' => TextInputType.number,
+      'tel' => TextInputType.phone,
+      'url' => TextInputType.url,
+      'textarea' => TextInputType.multiline,
+      _ => TextInputType.text,
+    };
+    final Iterable<String>? autofillHints = switch (type) {
+      'email' => const <String>[AutofillHints.email, AutofillHints.username],
+      'password' => const <String>[AutofillHints.password],
+      'one-time-code' => const <String>[AutofillHints.oneTimeCode],
+      'tel' => const <String>[AutofillHints.telephoneNumber],
+      'url' => const <String>[AutofillHints.url],
+      _ => switch (inputFocus?.autocomplete?.toLowerCase()) {
+        'username' => const <String>[AutofillHints.username],
+        'email' => const <String>[AutofillHints.email],
+        'current-password' => const <String>[AutofillHints.password],
+        'new-password' => const <String>[AutofillHints.newPassword],
+        'one-time-code' => const <String>[AutofillHints.oneTimeCode],
+        _ => null,
+      },
+    };
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainer,
+          border: Border(top: BorderSide(color: sdColors.border)),
+        ),
+        child: AutofillGroup(
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  key: const Key('browser-ime-field'),
+                  controller: controller,
+                  focusNode: focusNode,
+                  obscureText: isPassword,
+                  autocorrect: !isPassword && type != 'url' && type != 'email',
+                  enableSuggestions: !isPassword,
+                  keyboardType: keyboardType,
+                  autofillHints: autofillHints,
+                  textInputAction: TextInputAction.done,
+                  maxLines: type == 'textarea' ? 3 : 1,
+                  minLines: 1,
+                  decoration: InputDecoration(
+                    hintText:
+                        inputFocus?.placeholder ??
+                        (isPassword ? 'Password…' : 'Type into page…'),
+                    isDense: true,
+                    filled: true,
+                    fillColor: scheme.surface,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  onChanged: onChanged,
+                  onSubmitted: (_) => onSubmit(),
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                tooltip: 'Tab',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.keyboard_tab_rounded, size: 18),
+                onPressed: onTab,
+              ),
+              IconButton(
+                tooltip: 'Paste',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.content_paste_rounded, size: 18),
+                onPressed: onPaste,
+              ),
+              IconButton(
+                tooltip: 'Submit (Enter)',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.keyboard_return_rounded, size: 18),
+                onPressed: onSubmit,
+              ),
+              IconButton(
+                tooltip: 'Hide keyboard bar',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.keyboard_hide_rounded, size: 18),
+                onPressed: onClose,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AgentRipplePainter extends CustomPainter {
+  _AgentRipplePainter({
+    required this.progress,
+    required this.pagePoint,
+    required this.pageSize,
+    required this.color,
+  }) : super(repaint: progress);
+
+  final Animation<double> progress;
+  final Offset pagePoint;
+  final Size pageSize;
+  final Color color;
+
+  final Paint _strokePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 2.0;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double t = progress.value;
+    if (t <= 0 || t >= 1 || pageSize.width <= 0 || pageSize.height <= 0) {
+      return;
+    }
+    final double eased = Curves.easeOut.transform(t);
+    final Offset center = Offset(
+      (pagePoint.dx / pageSize.width) * size.width,
+      (pagePoint.dy / pageSize.height) * size.height,
+    );
+    _strokePaint.color = color.withValues(alpha: (1 - eased) * 0.85);
+    canvas.drawCircle(center, 6 + eased * 22, _strokePaint);
+  }
+
+  @override
+  bool shouldRepaint(_AgentRipplePainter oldDelegate) =>
+      oldDelegate.pagePoint != pagePoint ||
+      oldDelegate.pageSize != pageSize ||
+      oldDelegate.color != color;
+}
+
+int _hardwareModifiers() {
+  final Set<LogicalKeyboardKey> pressed =
+      HardwareKeyboard.instance.logicalKeysPressed;
+  int mods = 0;
+  if (pressed.contains(LogicalKeyboardKey.altLeft) ||
+      pressed.contains(LogicalKeyboardKey.altRight)) {
+    mods |= 1;
+  }
+  if (pressed.contains(LogicalKeyboardKey.controlLeft) ||
+      pressed.contains(LogicalKeyboardKey.controlRight)) {
+    mods |= 2;
+  }
+  if (pressed.contains(LogicalKeyboardKey.metaLeft) ||
+      pressed.contains(LogicalKeyboardKey.metaRight)) {
+    mods |= 4;
+  }
+  if (pressed.contains(LogicalKeyboardKey.shiftLeft) ||
+      pressed.contains(LogicalKeyboardKey.shiftRight)) {
+    mods |= 8;
+  }
+  return mods;
+}
+
+String? _cdpKeyName(LogicalKeyboardKey key) {
+  if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+    return 'Enter';
+  }
+  if (key == LogicalKeyboardKey.backspace) return 'Backspace';
+  if (key == LogicalKeyboardKey.tab) return 'Tab';
+  if (key == LogicalKeyboardKey.escape) return 'Escape';
+  if (key == LogicalKeyboardKey.delete) return 'Delete';
+  if (key == LogicalKeyboardKey.arrowUp) return 'ArrowUp';
+  if (key == LogicalKeyboardKey.arrowDown) return 'ArrowDown';
+  if (key == LogicalKeyboardKey.arrowLeft) return 'ArrowLeft';
+  if (key == LogicalKeyboardKey.arrowRight) return 'ArrowRight';
+  if (key == LogicalKeyboardKey.home) return 'Home';
+  if (key == LogicalKeyboardKey.end) return 'End';
+  if (key == LogicalKeyboardKey.pageUp) return 'PageUp';
+  if (key == LogicalKeyboardKey.pageDown) return 'PageDown';
+  return null;
+}
+
+int? _windowsVirtualKeyCode(LogicalKeyboardKey key) {
+  if (key == LogicalKeyboardKey.backspace) return 8;
+  if (key == LogicalKeyboardKey.tab) return 9;
+  if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+    return 13;
+  }
+  if (key == LogicalKeyboardKey.escape) return 27;
+  if (key == LogicalKeyboardKey.pageUp) return 33;
+  if (key == LogicalKeyboardKey.pageDown) return 34;
+  if (key == LogicalKeyboardKey.end) return 35;
+  if (key == LogicalKeyboardKey.home) return 36;
+  if (key == LogicalKeyboardKey.arrowLeft) return 37;
+  if (key == LogicalKeyboardKey.arrowUp) return 38;
+  if (key == LogicalKeyboardKey.arrowRight) return 39;
+  if (key == LogicalKeyboardKey.arrowDown) return 40;
+  if (key == LogicalKeyboardKey.delete) return 46;
+  return null;
+}

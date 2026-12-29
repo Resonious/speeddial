@@ -66,7 +66,10 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
     showToast(context, error.toString(), tone: ToastTone.error);
   }
 
-  Future<void> _openEditor([McpServerProfile? existing]) async {
+  Future<void> _openEditor([
+    McpServerProfile? existing,
+    _McpServerPreset? preset,
+  ]) async {
     final AppData scope = AppScope.of(context);
     await showDialog<void>(
       context: context,
@@ -76,6 +79,7 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
         projects: scope.projects.projectsFor(widget.daemonId),
         buddies: scope.buddies.buddiesFor(widget.daemonId),
         existing: existing,
+        preset: preset,
       ),
     );
   }
@@ -245,6 +249,19 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
           final List<McpServerProfile> servers = store.serversFor(
             widget.daemonId,
           );
+          final McpServerProfile? browserProfile = servers
+              .cast<McpServerProfile?>()
+              .firstWhere(
+                (McpServerProfile? s) =>
+                    s != null &&
+                    mcpProfileUsesSharedBrowser(
+                      command: s.command,
+                      args: s.args,
+                      url: s.url,
+                      secretNames: s.secretNames,
+                    ),
+                orElse: () => null,
+              );
           return RefreshIndicator(
             onRefresh: _refresh,
             child: ListView(
@@ -265,7 +282,33 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 16),
+                _SharedBrowserMcpCard(
+                  profile: browserProfile,
+                  scopeLabel: browserProfile == null
+                      ? null
+                      : _scopeLabel(
+                          browserProfile,
+                          projectNames: projectNames,
+                          buddyNames: buddyNames,
+                        ),
+                  onConfigure: () {
+                    if (browserProfile != null) {
+                      _openEditor(browserProfile);
+                    } else {
+                      _openEditor(
+                        null,
+                        const _McpServerPreset(
+                          name: kSharedBrowserMcpName,
+                          transport: McpTransport.stdio,
+                          command: kSharedBrowserMcpCommand,
+                          args: kSharedBrowserMcpArgs,
+                        ),
+                      );
+                    }
+                  },
+                ),
+                const SizedBox(height: 16),
                 if (store.isLoading(widget.daemonId) && servers.isEmpty)
                   const Center(child: CircularProgressIndicator())
                 else if (servers.isEmpty)
@@ -580,6 +623,91 @@ class _SecretDraft {
   }
 }
 
+class _McpServerPreset {
+  const _McpServerPreset({
+    required this.name,
+    required this.transport,
+    required this.command,
+    required this.args,
+  });
+
+  final String name;
+  final McpTransport transport;
+  final String command;
+  final List<String> args;
+}
+
+class _SharedBrowserMcpCard extends StatelessWidget {
+  const _SharedBrowserMcpCard({
+    required this.profile,
+    required this.scopeLabel,
+    required this.onConfigure,
+  });
+
+  final McpServerProfile? profile;
+  final String? scopeLabel;
+  final VoidCallback onConfigure;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final bool configured = profile != null;
+    final bool enabled = profile?.enabled ?? false;
+    return Card(
+      key: const Key('shared-browser-mcp-card'),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Icon(
+              Icons.public_rounded,
+              color: enabled ? scheme.primary : scheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    'Shared Browser (chrome-devtools-mcp)',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    configured
+                        ? '${enabled ? 'Enabled' : 'Disabled'} · $scopeLabel'
+                        : 'Let selected projects and Buddies drive this daemon’s '
+                              'persistent Chromium instance and hand off logins/2FA '
+                              'to your phone or desktop.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    key: const Key('configure-shared-browser-mcp'),
+                    onPressed: onConfigure,
+                    icon: Icon(
+                      configured ? Icons.tune_rounded : Icons.add_rounded,
+                      size: 16,
+                    ),
+                    label: Text(
+                      configured
+                          ? 'Choose projects & Buddies'
+                          : 'Enable Shared Browser MCP',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _McpServerDialog extends StatefulWidget {
   const _McpServerDialog({
     required this.daemonId,
@@ -587,6 +715,7 @@ class _McpServerDialog extends StatefulWidget {
     required this.projects,
     required this.buddies,
     this.existing,
+    this.preset,
   });
 
   final String daemonId;
@@ -594,6 +723,7 @@ class _McpServerDialog extends StatefulWidget {
   final List<Buddy> buddies;
   final McpStore store;
   final McpServerProfile? existing;
+  final _McpServerPreset? preset;
 
   @override
   State<_McpServerDialog> createState() => _McpServerDialogState();
@@ -622,19 +752,24 @@ class _McpServerDialogState extends State<_McpServerDialog> {
   void initState() {
     super.initState();
     final McpServerProfile? existing = widget.existing;
-    _transport = existing?.transport ?? McpTransport.stdio;
+    final _McpServerPreset? preset = widget.preset;
+    _transport = existing?.transport ?? preset?.transport ?? McpTransport.stdio;
     _enabled = existing?.enabled ?? true;
     _scopeProjectIds = <String>{...?existing?.projectIds};
     _scopeBuddyIds = <String>{...?existing?.buddyIds};
     _allProjects = _scopeProjectIds.isEmpty && _scopeBuddyIds.isEmpty;
     _authType = existing?.authType ?? McpAuthType.none;
-    _name = TextEditingController(text: existing?.name);
+    _name = TextEditingController(text: existing?.name ?? preset?.name);
     _endpoint = TextEditingController(
-      text: existing?.transport == McpTransport.http
-          ? existing?.url
-          : existing?.command,
+      text: existing != null
+          ? (existing.transport == McpTransport.http
+                ? existing.url
+                : existing.command)
+          : preset?.command,
     );
-    _args = TextEditingController(text: existing?.args.join('\n'));
+    _args = TextEditingController(
+      text: (existing?.args ?? preset?.args)?.join('\n'),
+    );
     _oauthClientId = TextEditingController(text: existing?.oauthClientId);
     _oauthClientSecret = TextEditingController();
     _storedSecrets = Set<String>.of(existing?.secretNames ?? const <String>[]);

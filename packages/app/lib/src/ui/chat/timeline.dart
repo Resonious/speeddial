@@ -5,11 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
+import '../../scope.dart';
 import '../../state/chat_store.dart';
 import '../../state/replies_store.dart';
 import '../../state/session_timeline.dart';
 import '../../state/streamed_attachment.dart';
 import '../../theme.dart';
+import '../browser/browser_attention_card.dart';
 import 'active_pulse.dart';
 import 'catching_up.dart';
 import 'compaction.dart';
@@ -74,6 +76,12 @@ class DisplayedImageItem extends TimelineItem {
 class ExplainerItem extends TimelineItem {
   const ExplainerItem({super.id, required this.explainer});
   final ExplainerSpec explainer;
+}
+
+/// An agent/Buddy request for human action in the daemon's shared browser.
+class BrowserAttentionItem extends TimelineItem {
+  const BrowserAttentionItem({super.id, required this.event});
+  final BrowserAttentionEvent event;
 }
 
 /// One logical agent message assembled from its identified chunks.
@@ -637,6 +645,8 @@ List<TimelineItem> deriveTimelineItems(
             items.add(DisplayedImageItem(id: e.seq, attachment: e.attachment));
           case ExplainerEvent e:
             items.add(ExplainerItem(id: e.seq, explainer: e.explainer));
+          case BrowserAttentionEvent e:
+            items.add(BrowserAttentionItem(id: e.seq, event: e));
           case PlanEvent e:
             items.add(PlanTimelineItem(id: e.seq, entries: e.entries));
           case PermissionRequestEvent e:
@@ -1680,11 +1690,11 @@ class _TimelineRow extends StatelessWidget {
     return Listener(
       onPointerDown: onTouch,
       // Always there, so a row keeps its state whether or not it rises.
-      child: ArrivalRise(delay: arrival, child: _content()),
+      child: ArrivalRise(delay: arrival, child: _content(context)),
     );
   }
 
-  Widget _content() {
+  Widget _content(BuildContext context) {
     return switch (item) {
       UserMessageItem i => _MessageWithActions(
         isUser: true,
@@ -1714,6 +1724,7 @@ class _TimelineRow extends StatelessWidget {
           spec: i.explainer,
         ),
       ),
+      BrowserAttentionItem i => _buildBrowserAttention(context, i),
       AgentMessageItem i => _MessageWithActions(
         isUser: false,
         text: i.text,
@@ -1770,6 +1781,50 @@ class _TimelineRow extends StatelessWidget {
         onContinue: onContinue,
       ),
     };
+  }
+
+  Widget _buildBrowserAttention(
+    BuildContext context,
+    BrowserAttentionItem item,
+  ) {
+    final AppScope? scope = context
+        .dependOnInheritedWidgetOfExactType<AppScope>();
+    final String? daemonId = scope?.data.selection.selectedDaemonId;
+    if (scope == null || daemonId == null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        child: Text(
+          item.event.resolved
+              ? 'Browser handoff resolved · ${item.event.attention.reason}'
+              : 'Browser needs you · ${item.event.attention.reason}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: BrowserAttentionCard(
+        daemonId: daemonId,
+        event: item.event,
+        onOpenBrowser: (String tabId) {
+          final Size size = MediaQuery.sizeOf(context);
+          final bool mobile = size.width < 1000;
+          final double dpr = MediaQuery.devicePixelRatioOf(context);
+          unawaited(
+            scope.data.browser
+                .openBrowser(
+                  daemonId,
+                  targetId: tabId,
+                  autoMobileFit: mobile,
+                  mobileWidth: mobile ? size.width.round() : null,
+                  mobileHeight: mobile ? (size.height - 110).round() : null,
+                  devicePixelRatio: dpr,
+                )
+                .catchError((Object _) {}),
+          );
+        },
+      ),
+    );
   }
 
   Widget _deliveredBubble(Widget bubble) {

@@ -1,0 +1,882 @@
+/// Per-tab Chrome DevTools Protocol controller: screencast streaming with
+/// per-client conflated backpressure, post-motion crisp still captures,
+/// viewport overrides, input dispatch, focus tracking, dialogs, and file
+/// choosers.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+import 'browser_focus_hook.dart';
+import 'cdp_client.dart';
+
+/// Callbacks receiving unicast notifications for one subscribed client.
+class BrowserTabSubscriber {
+  BrowserTabSubscriber({
+    required this.clientId,
+    required this.maxWidth,
+    required this.maxHeight,
+    required this.quality,
+    required this.maxFps,
+    required this.onFrame,
+    required this.onInputFocus,
+    required this.onDialog,
+    required this.onFileChooser,
+    required this.onDownload,
+    required this.onAgentActivity,
+  });
+
+  final String clientId;
+  int maxWidth;
+  int maxHeight;
+  int quality;
+  int maxFps;
+  final void Function(BrowserFrame frame) onFrame;
+  final void Function(BrowserInputFocus focus) onInputFocus;
+  final void Function(BrowserDialog dialog) onDialog;
+  final void Function(BrowserFileChooser chooser) onFileChooser;
+  final void Function(BrowserDownload download) onDownload;
+  final void Function(BrowserAgentActivity activity) onAgentActivity;
+
+  BrowserFrame? pendingFrame;
+  bool waitingAck = false;
+  DateTime lastSentAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? paceTimer;
+}
+
+/// Manages one attached CDP page target (`flatten: true`).
+class BrowserTabController {
+  BrowserTabController({
+    required this.targetId,
+    required this.sessionId,
+    required CdpClient cdp,
+    required BrowserTab initialTab,
+    required this.onTabChanged,
+    this.settleDelay = const Duration(milliseconds: 150),
+  }) : _cdp = cdp, // ignore: prefer_initializing_formals
+       _tab = initialTab;
+
+  final String targetId;
+  final String sessionId;
+  final CdpClient _cdp;
+  final void Function(BrowserTab tab) onTabChanged;
+  final Duration settleDelay;
+
+  final Map<String, BrowserTabSubscriber> _subscribers =
+      <String, BrowserTabSubscriber>{};
+  BrowserTab _tab;
+  BrowserFrame? _latestFrame;
+  BrowserInputFocus? _lastFocus;
+  BrowserDialog? _activeDialog;
+  int _nextFrameId = 1;
+  bool _screencastActive = false;
+  int _screencastQuality = 70;
+  int _screencastMaxWidth = kBrowserDefaultDesktopWidth;
+  int _screencastMaxHeight = kBrowserDefaultDesktopHeight;
+  Timer? _settleTimer;
+  Timer? _agentActiveTimer;
+  bool _capturingCrisp = false;
+  bool _disposed = false;
+
+  BrowserTab get tab => _tab;
+  BrowserFrame? get latestFrame => _latestFrame;
+  bool get hasSubscribers => _subscribers.isNotEmpty;
+
+  /// Enables required CDP domains, installs the focus preload hook, and applies
+  /// the initial desktop viewport.
+  Future<void> initialize() async {
+    await _cdpCallSafe('Page.enable');
+    await _cdpCallSafe('Runtime.enable');
+    await _cdpCallSafe('DOM.enable');
+    await _cdpCallSafe('Page.setInterceptFileChooserDialog', <String, Object?>{
+      'enabled': true,
+    });
+    await _cdpCallSafe('Runtime.addBinding', <String, Object?>{
+      'name': kBrowserFocusBindingName,
+    });
+    await _cdpCallSafe(
+      'Page.addScriptToEvaluateOnNewDocument',
+      <String, Object?>{'source': kBrowserFocusHookScript},
+    );
+    await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
+      'expression': kBrowserFocusHookScript,
+      'silent': true,
+    });
+    await _applyViewport(_tab.viewportMode, _tab.width, _tab.height, _tab.deviceScaleFactor);
+    await _refreshNavigationHistory();
+  }
+
+  /// Updates cached URL/title from browser-level `Target.targetInfoChanged`.
+  void updateTargetInfo({String? url, String? title}) {
+    final String nextUrl = url ?? _tab.url;
+    final String nextTitle = title ?? _tab.title;
+    if (nextUrl == _tab.url && nextTitle == _tab.title) return;
+    _tab = _tab.copyWith(url: nextUrl, title: nextTitle);
+    onTabChanged(_tab);
+  }
+
+  /// Records observed agent CDP activity and forwards it to subscribers.
+  void notifyAgentActivity(BrowserAgentActivity activity) {
+    if (_disposed) return;
+    if (!_tab.agentActive) {
+      _tab = _tab.copyWith(agentActive: true);
+      onTabChanged(_tab);
+    }
+    _agentActiveTimer?.cancel();
+    _agentActiveTimer = Timer(const Duration(seconds: 4), () {
+      if (_disposed) return;
+      if (_tab.agentActive) {
+        _tab = _tab.copyWith(agentActive: false);
+        onTabChanged(_tab);
+      }
+    });
+    for (final BrowserTabSubscriber sub in _subscribers.values) {
+      sub.onAgentActivity(activity);
+    }
+  }
+
+  /// Forwards a download event associated with this tab to subscribed clients.
+  void notifyDownload(BrowserDownload download) {
+    if (_disposed) return;
+    for (final BrowserTabSubscriber sub in _subscribers.values) {
+      sub.onDownload(download);
+    }
+  }
+
+  /// Handles one CDP event belonging to this tab's flattened [sessionId].
+  void handleCdpEvent(CdpEvent event) {
+    if (_disposed) return;
+    switch (event.method) {
+      case 'Page.screencastFrame':
+        _handleScreencastFrame(event.params);
+      case 'Page.frameStartedLoading':
+        if (!_tab.loading) {
+          _tab = _tab.copyWith(loading: true);
+          onTabChanged(_tab);
+        }
+      case 'Page.frameStoppedLoading':
+      case 'Page.loadEventFired':
+        if (_tab.loading) {
+          _tab = _tab.copyWith(loading: false);
+          onTabChanged(_tab);
+        }
+        unawaited(_refreshNavigationHistory());
+        _scheduleCrispSettle();
+      case 'Page.frameNavigated':
+        final Object? frame = event.params['frame'];
+        if (frame is Map && frame['parentId'] == null) {
+          final String? url = frame['url'] as String?;
+          if (url != null && url != _tab.url) {
+            _tab = _tab.copyWith(url: url);
+            onTabChanged(_tab);
+          }
+          unawaited(_refreshNavigationHistory());
+        }
+      case 'Page.navigatedWithinDocument':
+        final String? url = event.params['url'] as String?;
+        if (url != null && url != _tab.url) {
+          _tab = _tab.copyWith(url: url);
+          onTabChanged(_tab);
+        }
+        unawaited(_refreshNavigationHistory());
+      case 'Runtime.bindingCalled':
+        if (event.params['name'] == kBrowserFocusBindingName) {
+          _handleFocusBinding(event.params['payload'] as String?);
+        }
+      case 'Page.javascriptDialogOpening':
+        final BrowserDialog dialog = BrowserDialog(
+          targetId: targetId,
+          type: (event.params['type'] as String?) ?? 'alert',
+          message: (event.params['message'] as String?) ?? '',
+          defaultPrompt: event.params['defaultPrompt'] as String?,
+        );
+        _activeDialog = dialog;
+        for (final BrowserTabSubscriber sub in _subscribers.values) {
+          sub.onDialog(dialog);
+        }
+      case 'Page.javascriptDialogClosed':
+        _activeDialog = null;
+      case 'Page.fileChooserOpened':
+        final int? nodeId = (event.params['backendNodeId'] as num?)?.toInt();
+        if (nodeId != null) {
+          final BrowserFileChooser chooser = BrowserFileChooser(
+            targetId: targetId,
+            backendNodeId: nodeId,
+            multiple: event.params['mode'] == 'selectMultiple',
+          );
+          for (final BrowserTabSubscriber sub in _subscribers.values) {
+            sub.onFileChooser(chooser);
+          }
+        }
+    }
+  }
+
+  /// Subscribes a client to frames and interactive events for this tab.
+  Future<BrowserFrame?> subscribe(BrowserTabSubscriber subscriber) async {
+    if (_disposed) return null;
+    final BrowserTabSubscriber? existing = _subscribers.remove(
+      subscriber.clientId,
+    );
+    existing?.paceTimer?.cancel();
+    _subscribers[subscriber.clientId] = subscriber;
+
+    await _syncScreencast();
+
+    // Deliver current focus/dialog state if already active.
+    final BrowserInputFocus? focus = _lastFocus;
+    if (focus != null && focus.focused) {
+      subscriber.onInputFocus(focus);
+    }
+    final BrowserDialog? dialog = _activeDialog;
+    if (dialog != null) {
+      subscriber.onDialog(dialog);
+    }
+
+    // If no warm frame is cached yet, grab an immediate screenshot to return in
+    // the RPC response (without pushing a duplicate notification or arming
+    // waitingAck on the new subscriber).
+    if (_latestFrame == null) {
+      await captureStillFrame(crisp: true, excludeClientId: subscriber.clientId);
+    }
+    return _latestFrame;
+  }
+
+  /// Removes a client subscription and stops CDP screencast if none remain.
+  Future<void> unsubscribe(String clientId) async {
+    final BrowserTabSubscriber? removed = _subscribers.remove(clientId);
+    removed?.paceTimer?.cancel();
+    if (_subscribers.isEmpty && _screencastActive) {
+      _settleTimer?.cancel();
+      _settleTimer = null;
+      _screencastActive = false;
+      await _cdpCallSafe('Page.stopScreencast');
+    } else if (_subscribers.isNotEmpty) {
+      await _syncScreencast();
+    }
+  }
+
+  /// Releases the next conflated frame for [clientId] and optionally updates
+  /// its adaptive quality hint.
+  void ackFrame(String clientId, int frameId, {int? quality}) {
+    final BrowserTabSubscriber? sub = _subscribers[clientId];
+    if (sub == null) return;
+    sub.waitingAck = false;
+    if (quality != null) {
+      final int clamped = quality.clamp(25, 95);
+      if ((clamped - sub.quality).abs() >= 10) {
+        sub.quality = clamped;
+        unawaited(_syncScreencast());
+      }
+    }
+    _tryFlushSubscriber(sub);
+  }
+
+  /// Resizes the tab's viewport and updates touch emulation.
+  Future<BrowserTab> setViewport({
+    required BrowserViewportMode mode,
+    int? width,
+    int? height,
+    double? deviceScaleFactor,
+  }) async {
+    final int nextWidth =
+        (width ??
+                (mode == BrowserViewportMode.desktop
+                    ? kBrowserDefaultDesktopWidth
+                    : _tab.width))
+            .clamp(240, 3840);
+    final int nextHeight =
+        (height ??
+                (mode == BrowserViewportMode.desktop
+                    ? kBrowserDefaultDesktopHeight
+                    : _tab.height))
+            .clamp(240, 2160);
+    final double nextDpr =
+        (deviceScaleFactor ??
+                (mode == BrowserViewportMode.mobile ? 2.0 : 1.0))
+            .clamp(1.0, 3.0);
+
+    await _applyViewport(mode, nextWidth, nextHeight, nextDpr);
+    _tab = _tab.copyWith(
+      viewportMode: mode,
+      width: nextWidth,
+      height: nextHeight,
+      deviceScaleFactor: nextDpr,
+    );
+    onTabChanged(_tab);
+
+    if (_subscribers.isNotEmpty) {
+      await _syncScreencast(forceRestart: true);
+      unawaited(captureStillFrame(crisp: true));
+    }
+    return _tab;
+  }
+
+  /// Navigates by URL or history/reload action.
+  Future<BrowserTab> navigate({String? url, String? action}) async {
+    if (url != null && url.trim().isNotEmpty) {
+      final String normalized = normalizeBrowserUrl(url);
+      await _cdp.call(
+        'Page.navigate',
+        <String, Object?>{'url': normalized},
+        sessionId,
+      );
+      _tab = _tab.copyWith(url: normalized, loading: true);
+      onTabChanged(_tab);
+    } else if (action == 'reload') {
+      await _cdp.call('Page.reload', const <String, Object?>{}, sessionId);
+      _tab = _tab.copyWith(loading: true);
+      onTabChanged(_tab);
+    } else if (action == 'stop') {
+      await _cdpCallSafe('Page.stopLoading');
+      _tab = _tab.copyWith(loading: false);
+      onTabChanged(_tab);
+    } else if (action == 'back' || action == 'forward') {
+      final Map<String, Object?> history = await _cdp.call(
+        'Page.getNavigationHistory',
+        const <String, Object?>{},
+        sessionId,
+      );
+      final int currentIndex =
+          (history['currentIndex'] as num?)?.toInt() ?? 0;
+      final List<Object?> entries =
+          (history['entries'] as List<Object?>?) ?? const <Object?>[];
+      final int targetIndex =
+          action == 'back' ? currentIndex - 1 : currentIndex + 1;
+      if (targetIndex >= 0 && targetIndex < entries.length) {
+        final Map<Object?, Object?> entry =
+            entries[targetIndex]! as Map<Object?, Object?>;
+        final int entryId = (entry['id']! as num).toInt();
+        await _cdp.call(
+          'Page.navigateToHistoryEntry',
+          <String, Object?>{'entryId': entryId},
+          sessionId,
+        );
+      }
+    }
+    await _refreshNavigationHistory();
+    _scheduleCrispSettle();
+    return _tab;
+  }
+
+  /// Dispatches a pointer/mouse/wheel interaction to CDP.
+  Future<void> dispatchPointer({
+    required String kind,
+    required double x,
+    required double y,
+    double deltaX = 0,
+    double deltaY = 0,
+    String button = 'left',
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
+    switch (kind) {
+      case 'tap':
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseMoved',
+          'x': x,
+          'y': y,
+          'modifiers': modifiers,
+        }, sessionId);
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mousePressed',
+          'x': x,
+          'y': y,
+          'button': button,
+          'clickCount': clickCount,
+          'modifiers': modifiers,
+        }, sessionId);
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseReleased',
+          'x': x,
+          'y': y,
+          'button': button,
+          'clickCount': clickCount,
+          'modifiers': modifiers,
+        }, sessionId);
+      case 'contextMenu':
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseMoved',
+          'x': x,
+          'y': y,
+          'modifiers': modifiers,
+        }, sessionId);
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mousePressed',
+          'x': x,
+          'y': y,
+          'button': 'right',
+          'clickCount': 1,
+          'modifiers': modifiers,
+        }, sessionId);
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseReleased',
+          'x': x,
+          'y': y,
+          'button': 'right',
+          'clickCount': 1,
+          'modifiers': modifiers,
+        }, sessionId);
+      case 'down':
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mousePressed',
+          'x': x,
+          'y': y,
+          'button': button,
+          'clickCount': clickCount,
+          'modifiers': modifiers,
+        }, sessionId);
+      case 'move':
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseMoved',
+          'x': x,
+          'y': y,
+          'modifiers': modifiers,
+        }, sessionId);
+      case 'up':
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseReleased',
+          'x': x,
+          'y': y,
+          'button': button,
+          'clickCount': clickCount,
+          'modifiers': modifiers,
+        }, sessionId);
+      case 'wheel':
+        await _cdp.call('Input.dispatchMouseEvent', <String, Object?>{
+          'type': 'mouseWheel',
+          'x': x,
+          'y': y,
+          'deltaX': deltaX,
+          'deltaY': deltaY,
+          'modifiers': modifiers,
+        }, sessionId);
+      default:
+        throw DaemonError(-32602, 'Unsupported pointer kind: $kind');
+    }
+    _scheduleCrispSettle();
+  }
+
+  /// Dispatches a keyboard event to CDP.
+  Future<void> dispatchKey({
+    required String type,
+    String? key,
+    String? code,
+    String? text,
+    int? windowsVirtualKeyCode,
+    int modifiers = 0,
+  }) async {
+    final String cdpType = switch (type) {
+      'keyDown' || 'rawKeyDown' => 'rawKeyDown',
+      'keyUp' => 'keyUp',
+      'char' => 'char',
+      _ => throw DaemonError(-32602, 'Unsupported key type: $type'),
+    };
+    await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+      'type': cdpType,
+      'key': ?key,
+      'code': ?code,
+      'text': ?text,
+      'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
+      'nativeVirtualKeyCode': ?windowsVirtualKeyCode,
+      'modifiers': modifiers,
+    }, sessionId);
+    _scheduleCrispSettle();
+  }
+
+  /// Inserts trusted text into the focused element, optionally replacing its
+  /// current contents first (used by mobile IME / password autofill).
+  Future<void> insertText(String text, {bool replaceAll = false}) async {
+    if (replaceAll) {
+      await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
+        'expression': '''
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (!el) return;
+  if (typeof el.select === 'function') {
+    el.select();
+  } else if (el.isContentEditable) {
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  }
+})()
+''',
+        'silent': true,
+      });
+      if (text.isEmpty) {
+        await _cdp.call('Input.dispatchKeyEvent', const <String, Object?>{
+          'type': 'rawKeyDown',
+          'key': 'Backspace',
+          'code': 'Backspace',
+          'windowsVirtualKeyCode': 8,
+        }, sessionId);
+        await _cdp.call('Input.dispatchKeyEvent', const <String, Object?>{
+          'type': 'keyUp',
+          'key': 'Backspace',
+          'code': 'Backspace',
+          'windowsVirtualKeyCode': 8,
+        }, sessionId);
+        _scheduleCrispSettle();
+        return;
+      }
+    }
+    if (text.isNotEmpty) {
+      await _cdp.call(
+        'Input.insertText',
+        <String, Object?>{'text': text},
+        sessionId,
+      );
+    }
+    _scheduleCrispSettle();
+  }
+
+  /// Blurs the currently focused element in the page.
+  Future<void> blur() async {
+    await _cdpCallSafe('Runtime.evaluate', const <String, Object?>{
+      'expression': '''
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (el && typeof el.blur === 'function') el.blur();
+})()
+''',
+      'silent': true,
+    });
+  }
+
+  /// Accepts or dismisses an open JS alert/confirm/prompt dialog.
+  Future<void> handleDialog({required bool accept, String? promptText}) async {
+    await _cdp.call('Page.handleJavaScriptDialog', <String, Object?>{
+      'accept': accept,
+      'promptText': ?promptText,
+    }, sessionId);
+    _activeDialog = null;
+    _scheduleCrispSettle();
+  }
+
+  /// Supplies uploaded file paths to an intercepted `<input type="file">`.
+  Future<void> respondFileChooser({
+    required int backendNodeId,
+    required List<String> files,
+  }) async {
+    await _cdp.call('DOM.setFileInputFiles', <String, Object?>{
+      'backendNodeId': backendNodeId,
+      'files': files,
+    }, sessionId);
+    _scheduleCrispSettle();
+  }
+
+  /// Captures a single crisp frame via `Page.captureScreenshot` and fans it
+  /// out to subscribers.
+  Future<BrowserFrame?> captureStillFrame({
+    bool crisp = true,
+    String? excludeClientId,
+  }) async {
+    if (_disposed || _capturingCrisp) return _latestFrame;
+    _capturingCrisp = true;
+    try {
+      String format = 'webp';
+      Map<String, Object?> result;
+      try {
+        result = await _cdp.call('Page.captureScreenshot', <String, Object?>{
+          'format': 'webp',
+          'quality': 90,
+        }, sessionId);
+      } on Object {
+        format = 'jpeg';
+        result = await _cdp.call('Page.captureScreenshot', <String, Object?>{
+          'format': 'jpeg',
+          'quality': 90,
+        }, sessionId);
+      }
+      final String? data = result['data'] as String?;
+      if (data == null || data.isEmpty || _disposed) return _latestFrame;
+      final BrowserFrame frame = BrowserFrame(
+        targetId: targetId,
+        frameId: _nextFrameId++,
+        format: format,
+        width: _tab.width,
+        height: _tab.height,
+        data: data,
+        crisp: crisp,
+      );
+      _latestFrame = frame;
+      _enqueueFrame(frame, excludeClientId: excludeClientId);
+      return frame;
+    } on Object {
+      return _latestFrame;
+    } finally {
+      _capturingCrisp = false;
+    }
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _settleTimer?.cancel();
+    _agentActiveTimer?.cancel();
+    for (final BrowserTabSubscriber sub in _subscribers.values) {
+      sub.paceTimer?.cancel();
+    }
+    _subscribers.clear();
+    if (_screencastActive) {
+      _screencastActive = false;
+      await _cdpCallSafe('Page.stopScreencast');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Internals
+  // -------------------------------------------------------------------------
+
+  Future<void> _applyViewport(
+    BrowserViewportMode mode,
+    int width,
+    int height,
+    double dpr,
+  ) async {
+    final bool isMobile = mode == BrowserViewportMode.mobile;
+    await _cdpCallSafe('Emulation.setDeviceMetricsOverride', <String, Object?>{
+      'width': width,
+      'height': height,
+      'deviceScaleFactor': dpr,
+      'mobile': isMobile,
+    });
+    await _cdpCallSafe('Emulation.setTouchEmulationEnabled', <String, Object?>{
+      'enabled': isMobile,
+      'maxTouchPoints': isMobile ? 5 : 1,
+    });
+    await _cdpCallSafe(
+      'Emulation.setEmitTouchEventsForMouse',
+      <String, Object?>{'enabled': isMobile},
+    );
+  }
+
+  Future<void> _syncScreencast({bool forceRestart = false}) async {
+    if (_disposed || _subscribers.isEmpty) return;
+    int maxW = 0;
+    int maxH = 0;
+    int bestQuality = 65;
+    for (final BrowserTabSubscriber sub in _subscribers.values) {
+      maxW = math.max(maxW, sub.maxWidth);
+      maxH = math.max(maxH, sub.maxHeight);
+      bestQuality = math.max(bestQuality, sub.quality);
+    }
+    final int targetW = maxW.clamp(320, 2560);
+    final int targetH = maxH.clamp(320, 2560);
+    final int targetQ = bestQuality.clamp(25, 95);
+
+    if (_screencastActive &&
+        !forceRestart &&
+        targetW == _screencastMaxWidth &&
+        targetH == _screencastMaxHeight &&
+        (targetQ - _screencastQuality).abs() < 10) {
+      return;
+    }
+
+    if (_screencastActive) {
+      await _cdpCallSafe('Page.stopScreencast');
+    }
+    _screencastMaxWidth = targetW;
+    _screencastMaxHeight = targetH;
+    _screencastQuality = targetQ;
+    _screencastActive = true;
+    await _cdpCallSafe('Page.startScreencast', <String, Object?>{
+      'format': 'jpeg',
+      'quality': targetQ,
+      'maxWidth': targetW,
+      'maxHeight': targetH,
+      'everyNthFrame': 1,
+    });
+  }
+
+  void _handleScreencastFrame(Map<String, Object?> params) {
+    final int? cdpFrameSessionId = (params['sessionId'] as num?)?.toInt();
+    if (cdpFrameSessionId != null) {
+      unawaited(
+        _cdpCallSafe('Page.screencastFrameAck', <String, Object?>{
+          'sessionId': cdpFrameSessionId,
+        }),
+      );
+    }
+    final String? data = params['data'] as String?;
+    if (data == null || data.isEmpty) return;
+    final Map<String, Object?> meta = params['metadata'] is Map
+        ? (params['metadata']! as Map).cast<String, Object?>()
+        : const <String, Object?>{};
+    final int width =
+        (meta['deviceWidth'] as num?)?.round() ?? _tab.width;
+    final int height =
+        (meta['deviceHeight'] as num?)?.round() ?? _tab.height;
+    final BrowserFrame frame = BrowserFrame(
+      targetId: targetId,
+      frameId: _nextFrameId++,
+      format: 'jpeg',
+      width: width > 0 ? width : _tab.width,
+      height: height > 0 ? height : _tab.height,
+      data: data,
+      crisp: false,
+    );
+    _latestFrame = frame;
+    _enqueueFrame(frame);
+    _scheduleCrispSettle();
+  }
+
+  void _scheduleCrispSettle() {
+    if (_disposed || _subscribers.isEmpty) return;
+    _settleTimer?.cancel();
+    _settleTimer = Timer(settleDelay, () {
+      if (_disposed || _subscribers.isEmpty) return;
+      unawaited(captureStillFrame(crisp: true));
+    });
+  }
+
+  void _enqueueFrame(BrowserFrame frame, {String? excludeClientId}) {
+    for (final BrowserTabSubscriber sub in _subscribers.values) {
+      if (sub.clientId == excludeClientId) continue;
+      // Conflated 1-slot mailbox: always retain only the freshest frame.
+      sub.pendingFrame = frame;
+      _tryFlushSubscriber(sub);
+    }
+  }
+
+  void _tryFlushSubscriber(BrowserTabSubscriber sub) {
+    if (_disposed) return;
+    final BrowserFrame? frame = sub.pendingFrame;
+    if (frame == null) return;
+    final DateTime now = DateTime.now();
+    // Recover automatically if a client ack was dropped (>4s).
+    if (sub.waitingAck &&
+        now.difference(sub.lastSentAt) < const Duration(seconds: 4)) {
+      return;
+    }
+    final int minMs = (1000 / math.max(1, sub.maxFps)).round();
+    final int elapsedMs = now.difference(sub.lastSentAt).inMilliseconds;
+    if (!frame.crisp && elapsedMs < minMs) {
+      sub.paceTimer ??= Timer(Duration(milliseconds: minMs - elapsedMs), () {
+        sub.paceTimer = null;
+        _tryFlushSubscriber(sub);
+      });
+      return;
+    }
+    sub.paceTimer?.cancel();
+    sub.paceTimer = null;
+    sub.pendingFrame = null;
+    sub.waitingAck = true;
+    sub.lastSentAt = now;
+    sub.onFrame(frame);
+  }
+
+  void _handleFocusBinding(String? rawPayload) {
+    if (rawPayload == null || rawPayload.isEmpty) return;
+    try {
+      final Object? decoded = jsonDecode(rawPayload);
+      if (decoded is! Map<Object?, Object?>) return;
+      final Map<String, Object?> map = decoded.cast<String, Object?>();
+      final String? inputType = map['inputType'] as String?;
+      final bool isPassword = inputType == 'password';
+      final BrowserInputFocus focus = BrowserInputFocus(
+        targetId: targetId,
+        focused: (map['focused'] as bool?) ?? false,
+        inputType: inputType,
+        autocomplete: map['autocomplete'] as String?,
+        placeholder: map['placeholder'] as String?,
+        value: isPassword ? '' : ((map['value'] as String?) ?? ''),
+        hasValue: (map['hasValue'] as bool?) ?? false,
+        selectionStart: isPassword
+            ? null
+            : (map['selectionStart'] as num?)?.toInt(),
+        selectionEnd: isPassword
+            ? null
+            : (map['selectionEnd'] as num?)?.toInt(),
+      );
+      _lastFocus = focus;
+      for (final BrowserTabSubscriber sub in _subscribers.values) {
+        sub.onInputFocus(focus);
+      }
+    } on FormatException {
+      // Ignore malformed focus payload.
+    }
+  }
+
+  Future<void> _refreshNavigationHistory() async {
+    if (_disposed) return;
+    try {
+      final Map<String, Object?> history = await _cdp.call(
+        'Page.getNavigationHistory',
+        const <String, Object?>{},
+        sessionId,
+      );
+      final int currentIndex =
+          (history['currentIndex'] as num?)?.toInt() ?? 0;
+      final List<Object?> entries =
+          (history['entries'] as List<Object?>?) ?? const <Object?>[];
+      final bool canBack = currentIndex > 0;
+      final bool canForward = currentIndex + 1 < entries.length;
+      String nextUrl = _tab.url;
+      String nextTitle = _tab.title;
+      if (currentIndex >= 0 && currentIndex < entries.length) {
+        final Object? current = entries[currentIndex];
+        if (current is Map) {
+          if (current['url'] is String) nextUrl = current['url'] as String;
+          if (current['title'] is String &&
+              (current['title'] as String).isNotEmpty) {
+            nextTitle = current['title'] as String;
+          }
+        }
+      }
+      if (canBack != _tab.canGoBack ||
+          canForward != _tab.canGoForward ||
+          nextUrl != _tab.url ||
+          nextTitle != _tab.title) {
+        _tab = _tab.copyWith(
+          url: nextUrl,
+          title: nextTitle,
+          canGoBack: canBack,
+          canGoForward: canForward,
+        );
+        onTabChanged(_tab);
+      }
+    } on Object {
+      // Best-effort history refresh.
+    }
+  }
+
+  Future<void> _cdpCallSafe(
+    String method, [
+    Map<String, Object?> params = const <String, Object?>{},
+  ]) async {
+    if (_cdp.isClosed) return;
+    try {
+      await _cdp.call(method, params, sessionId);
+    } on Object {
+      // Ignore non-fatal CDP domain failures during setup/teardown.
+    }
+  }
+}
+
+/// Normalizes a user-typed address bar entry into a valid URL.
+String normalizeBrowserUrl(String raw) {
+  final String trimmed = raw.trim();
+  if (trimmed.isEmpty) return 'about:blank';
+  if (trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('about:') ||
+      trimmed.startsWith('chrome://') ||
+      trimmed.startsWith('file://')) {
+    return trimmed;
+  }
+  return 'https://$trimmed';
+}

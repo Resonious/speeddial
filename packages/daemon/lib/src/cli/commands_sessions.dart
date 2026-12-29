@@ -481,6 +481,10 @@ String summarizeSessionEvent(SessionEvent event) {
     ExplainerEvent(:final explainer) =>
       '[explainer] ${explainer.title ?? 'untitled'} '
           '(${explainer.steps.length} steps)',
+    BrowserAttentionEvent(:final attention, :final resolved, :final outcome) =>
+      resolved
+          ? '[browser] ${attention.reason} (${outcome ?? 'resolved'})'
+          : '[browser] needs attention: ${attention.reason}',
     AgentMessageChunkEvent(:final text) => _oneLine(text),
     AgentThoughtChunkEvent(:final text) => '[thought] ${_oneLine(text)}',
     ToolCallEvent(:final toolCall) =>

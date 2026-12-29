@@ -242,6 +242,7 @@ class BuiltInMcpServer {
       }
       final List<Map<String, Object?>> tools = <Map<String, Object?>>[
         ..._builtInTools,
+        if (result['browserEnabled'] == true) ..._browserTools,
       ];
       for (final Object? rawTool in rawTools) {
         if (rawTool is! Map) {
@@ -299,6 +300,14 @@ class BuiltInMcpServer {
         'send_session_message' => await _sendSessionMessage(arguments),
         'display_image' => await _displayImage(arguments),
         'show_explainer' => await _showExplainer(arguments),
+        'browser_status' => await _browserStatus(),
+        'browser_open_tab' => await _browserOpenTab(arguments),
+        'browser_request_attention' => await _browserRequestAttention(
+          arguments,
+        ),
+        'browser_release_attention' => await _browserReleaseAttention(
+          arguments,
+        ),
         _ => await _callManagedTool(rawName, arguments),
       };
     } on Object catch (error) {
@@ -309,6 +318,62 @@ class BuiltInMcpServer {
         'isError': true,
       };
     }
+  }
+
+  Future<Map<String, Object?>> _browserStatus() async {
+    final Object? result = await _daemonCall(
+      'internal.mcpBrowserStatus',
+      const <String, Object?>{},
+    );
+    return _textResult(_pretty(result));
+  }
+
+  Future<Map<String, Object?>> _browserOpenTab(
+    Map<String, Object?> arguments,
+  ) async {
+    final String? url = _optionalString(arguments, 'url');
+    final Object? result = await _daemonCall(
+      'internal.mcpBrowserOpenTab',
+      <String, Object?>{'url': ?url},
+    );
+    return _textResult(_pretty(result));
+  }
+
+  Future<Map<String, Object?>> _browserRequestAttention(
+    Map<String, Object?> arguments,
+  ) async {
+    final String? reason = _optionalString(arguments, 'reason');
+    if (reason == null) {
+      throw ArgumentError('reason must be a non-empty string');
+    }
+    final String? tabId = _optionalString(arguments, 'tabId');
+    final String? url = _optionalString(arguments, 'url');
+    final Object? rawBlocking = arguments['blocking'];
+    final bool blocking = rawBlocking is bool ? rawBlocking : true;
+    final Object? result = await _daemonCall(
+      'internal.mcpBrowserRequestAttention',
+      <String, Object?>{
+        'reason': reason,
+        'tabId': ?tabId,
+        'url': ?url,
+        'blocking': blocking,
+      },
+    );
+    return _textResult(_pretty(result));
+  }
+
+  Future<Map<String, Object?>> _browserReleaseAttention(
+    Map<String, Object?> arguments,
+  ) async {
+    final String? attentionId = _optionalString(arguments, 'attentionId');
+    if (attentionId == null) {
+      throw ArgumentError('attentionId must be a non-empty string');
+    }
+    final Object? result = await _daemonCall(
+      'internal.mcpBrowserReleaseAttention',
+      <String, Object?>{'attentionId': attentionId},
+    );
+    return _textResult(_pretty(result));
   }
 
   Future<Map<String, Object?>> _startSession(
@@ -381,6 +446,7 @@ class BuiltInMcpServer {
     final Set<Object?> builtInNames = <Object?>{
       ..._tools.map((tool) => tool['name']),
       ..._buddyOnlyTools.map((tool) => tool['name']),
+      ..._browserTools.map((tool) => tool['name']),
     };
     final List<Map<String, Object?>> tools = (listed['tools']! as List)
         .cast<Map<String, Object?>>()
@@ -783,6 +849,90 @@ class BuiltInMcpServer {
               },
             },
             'required': <String>['sessionId', 'text'],
+            'additionalProperties': false,
+          },
+        },
+      ];
+
+  static const List<Map<String, Object?>> _browserTools =
+      <Map<String, Object?>>[
+        <String, Object?>{
+          'name': 'browser_status',
+          'title': 'Shared browser status',
+          'description':
+              'Inspect SpeedDial’s persistent shared Chromium instance, open tabs, '
+              'and loopback CDP URL.',
+          'inputSchema': <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{},
+            'additionalProperties': false,
+          },
+          'annotations': <String, Object?>{'readOnlyHint': true},
+        },
+        <String, Object?>{
+          'name': 'browser_open_tab',
+          'title': 'Open tab in shared browser',
+          'description':
+              'Lazily launches SpeedDial’s shared browser if asleep and opens a '
+              'new tab at the given URL.',
+          'inputSchema': <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'url': <String, Object?>{
+                'type': 'string',
+                'description': 'Optional URL to open (defaults to about:blank).',
+              },
+            },
+            'additionalProperties': false,
+          },
+        },
+        <String, Object?>{
+          'name': 'browser_request_attention',
+          'title': 'Ask user to take over shared browser',
+          'description':
+              'Notify the user (including mobile push + in-chat card) when human '
+              'action is needed in the shared browser—such as SSO login, 2FA, '
+              'CAPTCHA, or confirming a destructive dashboard action. When '
+              'blocking is true (default), this call waits until the user clicks '
+              'Done or cancels.',
+          'inputSchema': <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'reason': <String, Object?>{
+                'type': 'string',
+                'description':
+                    'Short, clear instruction shown to the user (e.g. "Sign in to Cloudflare and complete 2FA").',
+              },
+              'tabId': <String, Object?>{
+                'type': 'string',
+                'description': 'Optional targetId of the tab needing attention.',
+              },
+              'url': <String, Object?>{
+                'type': 'string',
+                'description':
+                    'Optional URL to open or navigate to before handing off.',
+              },
+              'blocking': <String, Object?>{
+                'type': 'boolean',
+                'description':
+                    'When true (default), pause until the user hands the browser back.',
+              },
+            },
+            'required': <String>['reason'],
+            'additionalProperties': false,
+          },
+        },
+        <String, Object?>{
+          'name': 'browser_release_attention',
+          'title': 'Clear shared browser attention notice',
+          'description':
+              'Clears a previously posted non-blocking browser attention notice.',
+          'inputSchema': <String, Object?>{
+            'type': 'object',
+            'properties': <String, Object?>{
+              'attentionId': <String, Object?>{'type': 'string'},
+            },
+            'required': <String>['attentionId'],
             'additionalProperties': false,
           },
         },

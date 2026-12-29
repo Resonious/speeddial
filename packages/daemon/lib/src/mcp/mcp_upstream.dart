@@ -152,9 +152,18 @@ class _StdioMcpConnection implements McpUpstreamConnection {
     required Duration timeout,
   }) async {
     final McpProcessStarter start = processStarter ?? _startMcpProcess;
+    final String? cdpUrl = stored.secrets[kBrowserCdpUrlEnv];
+    final List<String> resolvedArgs = cdpUrl == null
+        ? stored.profile.args
+        : <String>[
+            for (final String arg in stored.profile.args)
+              arg
+                  .replaceAll('\${$kBrowserCdpUrlEnv}', cdpUrl)
+                  .replaceAll('\$$kBrowserCdpUrlEnv', cdpUrl),
+          ];
     final Process process = await start(
       stored.profile.command!,
-      stored.profile.args,
+      resolvedArgs,
       workingDirectory: cwd,
       environment: stored.secrets,
     );

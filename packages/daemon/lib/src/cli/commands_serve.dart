@@ -307,6 +307,8 @@ class ServeCommand extends Command<int> {
         git: git,
         pr: pr,
         pushNotifier: pushNotifier,
+        browserHeadless: config.browserHeadless,
+        browserExecutable: config.browserExecutable,
       );
     } on Object {
       // Do not leak the engine/store when binding fails.

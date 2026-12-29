@@ -276,6 +276,16 @@ class _SpeedDialAppState extends State<SpeedDialApp>
           (Route<Object?> route) =>
               route.isFirst && !route.willHandlePopInternally,
         );
+        if (link.openBrowser) {
+          final String? daemonId = widget.data.selection.selectedDaemonId;
+          if (daemonId != null) {
+            unawaited(
+              widget.data.browser
+                  .openBrowser(daemonId)
+                  .catchError((Object _) {}),
+            );
+          }
+        }
       }
     } on Object catch (error) {
       debugPrint('Buddy link failed: $error');
@@ -299,6 +309,16 @@ class _SpeedDialAppState extends State<SpeedDialApp>
           (Route<Object?> route) =>
               route.isFirst && !route.willHandlePopInternally,
         );
+        if (link.openBrowser) {
+          final String? daemonId = widget.data.selection.selectedDaemonId;
+          if (daemonId != null) {
+            unawaited(
+              widget.data.browser
+                  .openBrowser(daemonId)
+                  .catchError((Object _) {}),
+            );
+          }
+        }
       }
     } on Object catch (error) {
       debugPrint('Session link failed: $error');
@@ -339,6 +359,9 @@ class _SpeedDialAppState extends State<SpeedDialApp>
       widget.data.reconnectAll();
       unawaited(widget.data.shares.resumeIOS());
       unawaited(widget.data.push.refreshPlatformStatus());
+      unawaited(widget.data.browser.resumeStreaming());
+    } else if (state == AppLifecycleState.paused) {
+      unawaited(widget.data.browser.pauseStreaming());
     } else if (state == AppLifecycleState.detached) {
       unawaited(_flushDrafts());
       unawaited(widget.data.stopLocalDaemon());

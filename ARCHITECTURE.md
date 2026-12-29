@@ -1098,3 +1098,32 @@ WebSocket reachability, port forwarding, or accounts.
   Daemon dialog supports Direct and Relay modes, clipboard paste, auto-detection of `sd1_...` and
   `speeddial://relay?...` inputs, and confirmation prefill when launched from a scanned QR
   `speeddial://relay` deep link on Android/iOS.
+
+### Shared browser (CDP + Noise relay)
+
+Daemon-managed Chromium (`packages/daemon/lib/src/browser/`) lets agents manage web dashboards
+with persistent login profiles (`~/.speeddial/browser/profiles/<id>`, `0700` on POSIX) and hand
+off SSO/2FA/CAPTCHA steps to mobile or desktop clients over both direct WebSockets and the
+Noise_NK relay.
+
+- **`BrowserService` + `CdpLazyProxy`**: Lazily boots Chromium (`--headless=new` by default,
+  overridable via `browserHeadless`/`browserExecutable` in `config.json`) on first client open or
+  first loopback CDP request. `CdpLazyProxy` binds `127.0.0.1:0` with DNS-rebinding `Host`
+  checks, exposes `SPEEDDIAL_BROWSER_CDP_URL` (expanded in managed stdio MCP args such as
+  `chrome-devtools-mcp --browserUrl $SPEEDDIAL_BROWSER_CDP_URL`), and passively observes agent
+  clicks/navigations to emit `browser.agentActivity`.
+- **`BrowserTabController`**: Streams `Page.startScreencast` JPEG frames plus 150ms post-motion
+  crisp WebP/JPEG stills into per-client 1-slot conflated mailboxes with `browser.ackFrame`
+  backpressure. `RelayConnector` bypasses Noise zlib compression (`compress: false`) for
+  `browser.frame` notifications so image frames stay fast and E2E encrypted with zero relay
+  server changes.
+- **Scoped MCP handoff**: Sessions and Buddies whose enabled MCP profiles include the shared
+  browser receive built-in `browser_status`, `browser_open_tab`, `browser_request_attention`
+  (blocking until resolved, emitting `BrowserAttentionEvent` and mobile push), and
+  `browser_release_attention`. MCP Settings provides a one-click `Shared Browser` preset reusing
+  the existing Projects & Buddies multi-select scope editor.
+- **`packages/app`**: `BrowserStore` + `BrowserPane` provide docked/expanded desktop and
+  full-screen mobile views with automatic mobile-fit viewport when no agent is driving, 1-tap
+  Desktop (`1280×800`) pinch-zoom toggle, native mobile keyboard/IME/password-autofill bar
+  (password fields never echo values over the wire), JS dialogs, chunked file uploads, and
+  background stream pausing.
