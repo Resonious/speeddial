@@ -69,6 +69,19 @@ class _BrowserPaneState extends State<BrowserPane>
   Offset _gestureStartOffset = Offset.zero;
   Offset _gestureStartFocal = Offset.zero;
   bool _gestureWasPinch = false;
+  PointerDeviceKind? _gestureKind;
+  bool _mouseDragging = false;
+  Offset _lastMouseDragPagePos = Offset.zero;
+  Offset? _pendingMouseMovePagePos;
+  Timer? _mouseMoveFlushTimer;
+
+  // Laptop two-finger trackpad pan/zoom state (handled directly in Listener so
+  // trackpad scrolling starts immediately with zero touch-slop delay).
+  double _trackpadStartScale = 1.0;
+  Offset _trackpadStartOffset = Offset.zero;
+  Offset _trackpadStartFocal = Offset.zero;
+  bool _trackpadPinching = false;
+
   String? _lastActiveTargetId;
 
   // Coalesce touch/drag scroll deltas to avoid flooding relay connections.
@@ -90,6 +103,7 @@ class _BrowserPaneState extends State<BrowserPane>
   @override
   void dispose() {
     _scrollFlushTimer?.cancel();
+    _mouseMoveFlushTimer?.cancel();
     _rippleController.dispose();
     _ripplePagePoint.dispose();
     _urlController.dispose();
@@ -478,6 +492,22 @@ class _BrowserPaneState extends State<BrowserPane>
     } finally {
       _imeFlushFuture = null;
     }
+  }
+
+  void _queueMouseMove(BrowserStore store, Offset pagePos) {
+    _lastMouseDragPagePos = pagePos;
+    _pendingMouseMovePagePos = pagePos;
+    _mouseMoveFlushTimer ??= Timer(const Duration(milliseconds: 33), () {
+      _mouseMoveFlushTimer = null;
+      final Offset? pos = _pendingMouseMovePagePos;
+      _pendingMouseMovePagePos = null;
+      if (pos == null) return;
+      unawaited(
+        store
+            .sendPointer(kind: 'move', x: pos.dx, y: pos.dy)
+            .catchError((Object _) {}),
+      );
+    });
   }
 
   void _queueScroll(BrowserStore store, Offset pagePos, double dx, double dy) {
@@ -1208,6 +1238,66 @@ class _BrowserPaneState extends State<BrowserPane>
                       signal.scrollDelta.dy,
                     );
                   },
+                  onPointerPanZoomStart: (PointerPanZoomStartEvent event) {
+                    _trackpadStartScale = _zoomScale;
+                    _trackpadStartOffset = _zoomOffset;
+                    _trackpadStartFocal = event.localPosition;
+                    _trackpadPinching = false;
+                  },
+                  onPointerPanZoomUpdate: (PointerPanZoomUpdateEvent event) {
+                    if (offline) return;
+                    final bool isPinch =
+                        _trackpadPinching || (event.scale - 1.0).abs() > 0.01;
+                    if (isPinch) {
+                      _trackpadPinching = true;
+                      final double nextScale =
+                          (_trackpadStartScale * event.scale).clamp(1.0, 4.0);
+                      final Offset contentFocal =
+                          (_trackpadStartFocal - _trackpadStartOffset) /
+                          _trackpadStartScale;
+                      final Offset rawOffset =
+                          event.localPosition - contentFocal * nextScale;
+                      final Offset clamped = _clampZoomOffset(
+                        rawOffset,
+                        nextScale,
+                        viewportSize,
+                      );
+                      setState(() {
+                        _zoomScale = nextScale;
+                        _zoomOffset = clamped;
+                      });
+                      return;
+                    }
+
+                    if (_zoomScale > 1.02) {
+                      final Offset nextOffset = _clampZoomOffset(
+                        _zoomOffset + event.localPanDelta,
+                        _zoomScale,
+                        viewportSize,
+                      );
+                      if (nextOffset != _zoomOffset) {
+                        setState(() => _zoomOffset = nextOffset);
+                      }
+                      return;
+                    }
+
+                    // Normal two-finger laptop trackpad scroll at 1.0x:
+                    // localPanDelta matches Flutter's Scrollable sign (fingers
+                    // up -> negative dy -> positive scroll deltaY = scroll down).
+                    final Offset delta = event.localPanDelta;
+                    if (delta == Offset.zero) return;
+                    final Offset pagePos = screenToPageCoords(
+                      event.localPosition,
+                    );
+                    _queueScroll(store, pagePos, -delta.dx, -delta.dy);
+                  },
+                  onPointerPanZoomEnd: (_) {
+                    _trackpadPinching = false;
+                    if (_zoomScale <= 1.03 &&
+                        (_zoomScale != 1.0 || _zoomOffset != Offset.zero)) {
+                      _resetZoom();
+                    }
+                  },
                   child: GestureDetector(
                     key: const Key('browser-viewport-gesture'),
                     behavior: HitTestBehavior.opaque,
@@ -1239,6 +1329,17 @@ class _BrowserPaneState extends State<BrowserPane>
                             .catchError((Object _) {}),
                       );
                     },
+                    onSecondaryTapUp: (TapUpDetails details) {
+                      if (offline) return;
+                      final Offset p = screenToPageCoords(
+                        details.localPosition,
+                      );
+                      unawaited(
+                        store
+                            .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
+                            .catchError((Object _) {}),
+                      );
+                    },
                     onLongPressStart: (LongPressStartDetails details) {
                       if (offline) return;
                       final Offset p = screenToPageCoords(
@@ -1251,13 +1352,46 @@ class _BrowserPaneState extends State<BrowserPane>
                       );
                     },
                     onScaleStart: (ScaleStartDetails details) {
+                      _gestureKind = details.kind;
+                      if (details.kind == PointerDeviceKind.trackpad) {
+                        // Handled directly by Listener.onPointerPanZoom*.
+                        return;
+                      }
                       _gestureStartScale = _zoomScale;
                       _gestureStartOffset = _zoomOffset;
                       _gestureStartFocal = details.localFocalPoint;
                       _gestureWasPinch = details.pointerCount >= 2;
+                      _mouseDragging = false;
+                      if (!offline &&
+                          details.kind == PointerDeviceKind.mouse &&
+                          _zoomScale <= 1.02 &&
+                          details.pointerCount == 1) {
+                        _viewportFocus.requestFocus();
+                        _urlFocus.unfocus();
+                        _mouseDragging = true;
+                        final Offset p = screenToPageCoords(
+                          details.localFocalPoint,
+                        );
+                        _lastMouseDragPagePos = p;
+                        unawaited(
+                          store
+                              .sendPointer(kind: 'down', x: p.dx, y: p.dy)
+                              .catchError((Object _) {}),
+                        );
+                      }
                     },
                     onScaleUpdate: (ScaleUpdateDetails details) {
                       if (offline) return;
+                      if (_gestureKind == PointerDeviceKind.trackpad) {
+                        return;
+                      }
+                      if (_mouseDragging) {
+                        final Offset p = screenToPageCoords(
+                          details.localFocalPoint,
+                        );
+                        _queueMouseMove(store, p);
+                        return;
+                      }
                       final bool isPinch =
                           details.pointerCount >= 2 ||
                           (details.scale - 1.0).abs() > 0.01;
@@ -1320,6 +1454,38 @@ class _BrowserPaneState extends State<BrowserPane>
                       }
                     },
                     onScaleEnd: (_) {
+                      final bool wasTrackpad =
+                          _gestureKind == PointerDeviceKind.trackpad;
+                      _gestureKind = null;
+                      if (wasTrackpad) return;
+                      if (_mouseDragging) {
+                        _mouseDragging = false;
+                        _mouseMoveFlushTimer?.cancel();
+                        _mouseMoveFlushTimer = null;
+                        final Offset? pendingMove = _pendingMouseMovePagePos;
+                        _pendingMouseMovePagePos = null;
+                        if (pendingMove != null) {
+                          unawaited(
+                            store
+                                .sendPointer(
+                                  kind: 'move',
+                                  x: pendingMove.dx,
+                                  y: pendingMove.dy,
+                                )
+                                .catchError((Object _) {}),
+                          );
+                        }
+                        unawaited(
+                          store
+                              .sendPointer(
+                                kind: 'up',
+                                x: _lastMouseDragPagePos.dx,
+                                y: _lastMouseDragPagePos.dy,
+                              )
+                              .catchError((Object _) {}),
+                        );
+                        return;
+                      }
                       _gestureWasPinch = false;
                       if (_zoomScale <= 1.03 &&
                           (_zoomScale != 1.0 || _zoomOffset != Offset.zero)) {

@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:speeddial_app/src/api/fake_daemon.dart';
@@ -491,6 +492,77 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 50));
       expect(tester.widget<TextField>(imeFinder).focusNode?.hasFocus, isFalse);
+    },
+  );
+
+  testWidgets(
+    'desktop trackpad two-finger scroll sends wheel events and mouse drag sends down/move/up',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      final Finder viewport = find.byKey(const Key('browser-viewport-gesture'));
+      final Offset center = tester.getCenter(viewport);
+      fake.recordedBrowserPointers.clear();
+
+      // Simulate two-finger laptop trackpad scroll (PointerPanZoomStart/Update/End
+      // with scale == 1.0): must forward wheel events instead of getting eaten
+      // as a 2-pointer pinch gesture.
+      tester.binding.handlePointerEvent(
+        PointerPanZoomStartEvent(position: center, pointer: 10),
+      );
+      tester.binding.handlePointerEvent(
+        PointerPanZoomUpdateEvent(
+          position: center,
+          pan: const Offset(0, -40),
+          panDelta: const Offset(0, -40),
+          scale: 1.0,
+          pointer: 10,
+        ),
+      );
+      tester.binding.handlePointerEvent(
+        PointerPanZoomEndEvent(position: center, pointer: 10),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        fake.recordedBrowserPointers.any((p) => p.kind == 'wheel'),
+        isTrue,
+      );
+      expect(find.byKey(const Key('browser-reset-zoom')), findsNothing);
+
+      // Mouse left-click-and-drag at 1.0x sends down -> move -> up (not scroll).
+      fake.recordedBrowserPointers.clear();
+      final TestGesture mouse = await tester.startGesture(
+        center,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      await mouse.moveBy(const Offset(60, 0));
+      await tester.pump(const Duration(milliseconds: 50));
+      await mouse.up();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final List<String> kinds = fake.recordedBrowserPointers
+          .map((p) => p.kind)
+          .toList();
+      expect(kinds.first, 'down');
+      expect(kinds, contains('move'));
+      expect(kinds.last, 'up');
+      expect(kinds, isNot(contains('wheel')));
     },
   );
 }
