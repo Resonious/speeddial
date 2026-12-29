@@ -1638,78 +1638,89 @@ class _BuddiesSectionState extends State<_BuddiesSection> {
                   itemBuilder: (BuildContext context, int index) {
                     final Buddy buddy = buddies[index];
                     final bool selected = selectedBuddyId == buddy.id;
-                    return Material(
-                      color: selected
-                          ? scheme.secondaryContainer.withValues(alpha: 0.65)
-                          : Colors.transparent,
-                      child: InkWell(
-                        key: Key('buddy-row-${buddy.id}'),
-                        onTap: () {
-                          data.selection.selectBuddy(
-                            daemonId: daemonId,
-                            buddyId: buddy.id,
-                          );
-                          widget.onBuddySelected?.call();
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 8,
-                          ),
-                          child: Row(
-                            children: <Widget>[
-                              BuddyStatusGlyph(
-                                status: buddy.status,
-                                size: 18,
-                                dormant: dormant,
-                                color: parseBuddyColor(buddy.color),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  buddy.name,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodyMedium
-                                      ?.copyWith(
-                                        fontWeight: selected
-                                            ? FontWeight.w600
-                                            : FontWeight.normal,
-                                      ),
+                    final bool hasError =
+                        buddy.status == BuddyStatus.error && !dormant;
+                    final String errorTooltip =
+                        buddy.lastError?.trim().isNotEmpty == true
+                        ? buddy.lastError!.trim()
+                        : 'Last turn failed';
+                    return Tooltip(
+                      message: hasError ? errorTooltip : '',
+                      child: Material(
+                        color: selected
+                            ? scheme.secondaryContainer.withValues(alpha: 0.65)
+                            : Colors.transparent,
+                        child: InkWell(
+                          key: Key('buddy-row-${buddy.id}'),
+                          onTap: () {
+                            data.selection.selectBuddy(
+                              daemonId: daemonId,
+                              buddyId: buddy.id,
+                            );
+                            widget.onBuddySelected?.call();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                BuddyStatusGlyph(
+                                  status: buddy.status,
+                                  size: 18,
+                                  dormant: dormant,
+                                  color: parseBuddyColor(buddy.color),
                                 ),
-                              ),
-                              if (buddy.pendingWatcherApprovals > 0)
-                                Padding(
-                                  padding: const EdgeInsets.only(left: 6),
-                                  child: Tooltip(
-                                    message:
-                                        '${buddy.pendingWatcherApprovals} watcher(s) awaiting approval',
-                                    child: Icon(
-                                      Icons.shield_outlined,
-                                      size: 14,
-                                      color: scheme.tertiary,
-                                    ),
-                                  ),
-                                ),
-                              if (buddy.unreadCount > 0)
-                                Container(
-                                  margin: const EdgeInsets.only(left: 6),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: scheme.primary,
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
+                                const SizedBox(width: 10),
+                                Expanded(
                                   child: Text(
-                                    '${buddy.unreadCount}',
+                                    buddy.name,
+                                    overflow: TextOverflow.ellipsis,
                                     style: Theme.of(context)
                                         .textTheme
-                                        .labelSmall
-                                        ?.copyWith(color: scheme.onPrimary),
+                                        .bodyMedium
+                                        ?.copyWith(
+                                          fontWeight: selected
+                                              ? FontWeight.w600
+                                              : FontWeight.normal,
+                                        ),
                                   ),
                                 ),
-                            ],
+                                if (buddy.pendingWatcherApprovals > 0)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 6),
+                                    child: Tooltip(
+                                      message:
+                                          '${buddy.pendingWatcherApprovals} watcher(s) awaiting approval',
+                                      child: Icon(
+                                        Icons.shield_outlined,
+                                        size: 14,
+                                        color: scheme.tertiary,
+                                      ),
+                                    ),
+                                  ),
+                                if (buddy.unreadCount > 0)
+                                  Container(
+                                    margin: const EdgeInsets.only(left: 6),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: scheme.primary,
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${buddy.unreadCount}',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(color: scheme.onPrimary),
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ),
                         ),
                       ),

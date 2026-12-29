@@ -381,16 +381,21 @@ class HomeBuddyCard extends StatelessWidget {
     final String status = daemonName == null
         ? _status
         : '$daemonName · $_status';
+    final bool hasError = buddy.status == BuddyStatus.error && !dormant;
     return Tooltip(
-      message: buddy.status == BuddyStatus.error && buddy.lastError != null
-          ? buddy.lastError!
+      message: hasError
+          ? (buddy.lastError?.trim().isNotEmpty == true
+                ? buddy.lastError!.trim()
+                : 'Last turn failed')
           : '',
       child: HomeCard(
         borderColor: pending > 0
             ? colors.waitingPermission.withValues(alpha: 0.7)
-            : (buddy.unreadCount > 0 && !dormant
-                  ? scheme.primary.withValues(alpha: 0.45)
-                  : null),
+            : (hasError
+                  ? colors.error.withValues(alpha: 0.55)
+                  : (buddy.unreadCount > 0 && !dormant
+                        ? scheme.primary.withValues(alpha: 0.45)
+                        : null)),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),

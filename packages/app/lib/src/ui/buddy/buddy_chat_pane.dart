@@ -925,6 +925,12 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                 child: callStageSection,
               ),
 
+            if (!dormant && buddy.status == BuddyStatus.error)
+              _BuddyErrorBanner(
+                message: buddy.lastError,
+                onRetry: !buddy.paused && !active && !sending ? _nudge : null,
+              ),
+
             // Pending watcher approval callout (steady ember/amber border)
             if (buddy.pendingWatcherApprovals > 0)
               Container(
@@ -1378,6 +1384,86 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
 }
 
 enum _BuddyMenuAction { nudge, togglePause, toggleSilent }
+
+class _BuddyErrorBanner extends StatelessWidget {
+  const _BuddyErrorBanner({required this.message, required this.onRetry});
+
+  final String? message;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final SpeedDialColors colors = theme.speedDialColors;
+    final String? trimmed = message?.trim();
+    final String detail = trimmed != null && trimmed.isNotEmpty
+        ? trimmed
+        : 'An error occurred during the last turn.';
+
+    return Container(
+      key: const Key('buddy-error-banner'),
+      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: colors.error.withValues(alpha: 0.10),
+        border: Border.all(color: colors.error.withValues(alpha: 0.50)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Icon(Icons.error_outline, size: 16, color: colors.error),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  'Last turn failed',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colors.error,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 120),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      detail,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (trimmed != null && trimmed.isNotEmpty)
+            IconButton(
+              key: const Key('buddy-error-copy-button'),
+              tooltip: 'Copy error',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.copy_outlined, size: 16),
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: trimmed));
+                showToast(context, 'Copied error', tone: ToastTone.success);
+              },
+            ),
+          if (onRetry != null)
+            TextButton(
+              key: const Key('buddy-error-retry-button'),
+              onPressed: onRetry,
+              child: const Text('Check in'),
+            ),
+        ],
+      ),
+    );
+  }
+}
 
 class _BuddyHistoryError extends StatelessWidget {
   const _BuddyHistoryError({required this.error, required this.onRetry});

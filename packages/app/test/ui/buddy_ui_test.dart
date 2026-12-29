@@ -20,6 +20,7 @@ import 'package:speeddial_app/src/ui/chat/replies.dart';
 import 'package:speeddial_app/src/ui/chat/timeline.dart';
 import 'package:speeddial_app/src/ui/flame.dart';
 import 'package:speeddial_app/src/ui/home/fresh_arrival.dart';
+import 'package:speeddial_app/src/ui/left/left_rail.dart';
 import 'package:speeddial_app/src/ui/shell.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
@@ -1713,6 +1714,190 @@ void main() {
       expect(store.deliveredSeqsFor('test', buddy.id), contains(2));
       expect(store.deliveredSeqsFor('test', buddy.id), isNot(contains(1)));
       expect(store.isCatchingUpFor('test', buddy.id), isFalse);
+    },
+  );
+
+  testWidgets(
+    'BuddyStatusGlyph preserves sprite color and shows error badge on error',
+    (WidgetTester tester) async {
+      const Color cobalt = Color(0xFF3B82F6);
+      final ThemeData theme = buildSpeedDialTheme();
+      Widget buildGlyph({
+        required BuddyStatus status,
+        bool dormant = false,
+        bool disableAnimations = false,
+      }) => MediaQuery(
+        data: MediaQueryData(disableAnimations: disableAnimations),
+        child: MaterialApp(
+          theme: theme,
+          home: Scaffold(
+            body: Center(
+              child: BuddyStatusGlyph(
+                status: status,
+                size: 18,
+                dormant: dormant,
+                color: cobalt,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Idle: keeps Buddy color, no error badge.
+      await tester.pumpWidget(buildGlyph(status: BuddyStatus.idle));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.widget<Flame>(find.byType(Flame)).color, equals(cobalt));
+      expect(find.byKey(const Key('buddy-error-badge')), findsNothing);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Error: still keeps Buddy color, adds steady `!` badge (circles + line).
+      await tester.pumpWidget(buildGlyph(status: BuddyStatus.error));
+      await tester.pump(const Duration(milliseconds: 50));
+      final Flame errorFlame = tester.widget<Flame>(find.byType(Flame));
+      expect(errorFlame.color, equals(cobalt));
+      expect(errorFlame.face, equals(FlameFace.upset));
+      expect(errorFlame.steady, isTrue);
+      final Finder badge = find.byKey(const Key('buddy-error-badge'));
+      expect(badge, findsOneWidget);
+      expect(
+        badge,
+        paints
+          ..circle()
+          ..circle()
+          ..line()
+          ..circle(),
+      );
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Dormant (daemon unreachable): badge hides and glyph eases to grey, then
+      // holds still.
+      await tester.pumpWidget(
+        buildGlyph(status: BuddyStatus.error, dormant: true),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byKey(const Key('buddy-error-badge')), findsNothing);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Reduced motion: badge shows immediately with no running animations.
+      await tester.pumpWidget(
+        buildGlyph(status: BuddyStatus.error, disableAnimations: true),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byKey(const Key('buddy-error-badge')), findsOneWidget);
+      expect(tester.hasRunningAnimations, isFalse);
+    },
+  );
+
+  testWidgets(
+    'LeftRail and BuddyChatPane surface Buddy error badge, tooltip, and banner',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final AppData data = await _createTestAppData();
+      addTearDown(data.dispose);
+      final Buddy base = data.buddies.buddiesFor('test').first;
+      data.selection.selectBuddy(daemonId: 'test', buddyId: base.id);
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: Scaffold(
+              body: Row(
+                children: <Widget>[
+                  const SizedBox(width: 280, child: LeftRail()),
+                  Expanded(
+                    child: BuddyChatPane(
+                      daemonId: 'test',
+                      buddyId: base.id,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Simulate a Buddy entering error state after LeftRail's initial refresh.
+      final Buddy errored = base.copyWith(
+        color: () => '#3B82F6',
+        status: BuddyStatus.error,
+        lastError: () => 'Provider exited with code 1: expired auth token',
+      );
+      data.buddies.rememberBuddy('test', errored);
+      await tester.pumpAndSettle();
+
+      // Left rail shows the Buddy's own color, error badge, and error tooltip.
+      final Finder railRow = find.byKey(Key('buddy-row-${errored.id}'));
+      expect(railRow, findsOneWidget);
+      expect(
+        find.descendant(
+          of: railRow,
+          matching: find.byKey(const Key('buddy-error-badge')),
+        ),
+        findsOneWidget,
+      );
+      final Flame railFlame = tester.widget<Flame>(
+        find.descendant(of: railRow, matching: find.byType(Flame)),
+      );
+      expect(railFlame.color, equals(const Color(0xFF3B82F6)));
+      final Tooltip railTooltip = tester.widget<Tooltip>(
+        find.ancestor(of: railRow, matching: find.byType(Tooltip)).first,
+      );
+      expect(
+        railTooltip.message,
+        equals('Provider exited with code 1: expired auth token'),
+      );
+
+      // BuddyChatPane displays the error banner with detail and Check in button.
+      final Finder banner = find.byKey(const Key('buddy-error-banner'));
+      expect(banner, findsOneWidget);
+      expect(find.text('Last turn failed'), findsOneWidget);
+      expect(
+        find.text('Provider exited with code 1: expired auth token'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('buddy-error-copy-button')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('buddy-error-retry-button')),
+        findsOneWidget,
+      );
+
+      // Daemon unreachable hides the error banner and rail error badge.
+      data.connections.setStatus('test', ConnectionStatus.failed);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(banner, findsNothing);
+      expect(
+        find.descendant(
+          of: railRow,
+          matching: find.byKey(const Key('buddy-error-badge')),
+        ),
+        findsNothing,
+      );
+
+      // Reconnecting restores the banner; tapping Check in runs a check-in
+      // and clears the error once Buddy settles back to idle.
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await tester.pumpAndSettle();
+      expect(banner, findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('buddy-error-retry-button')));
+      await tester.pumpAndSettle();
+      expect(banner, findsNothing);
+      expect(
+        data.buddies.buddyById('test', errored.id)?.status,
+        equals(BuddyStatus.idle),
+      );
     },
   );
 }
