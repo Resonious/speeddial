@@ -345,44 +345,6 @@ class BrowserService {
     _tabsByTargetId[targetId]?.ackFrame(clientId, frameId, quality: quality);
   }
 
-  /// Reports a compositor client's predicted scroll state and optional settled
-  /// pinch scale so Chromium stays in sync and prepaints ahead of motion.
-  Future<void> compositorScroll({
-    required String targetId,
-    int scrollNodeId = 0,
-    required double scrollX,
-    required double scrollY,
-    double velocityX = 0,
-    double velocityY = 0,
-    String phase = 'update',
-    double? pageScale,
-  }) async {
-    await ensureRunning();
-    await _requireTab(targetId).compositorScroll(
-      scrollNodeId: scrollNodeId,
-      scrollX: scrollX,
-      scrollY: scrollY,
-      velocityX: velocityX,
-      velocityY: velocityY,
-      phase: phase,
-      pageScale: pageScale,
-    );
-  }
-
-  /// Records scene acknowledgement and client GPU LRU tile evictions.
-  void ackCompositorScene({
-    required String clientId,
-    required String targetId,
-    required int seq,
-    List<String> evictedTileIds = const <String>[],
-  }) {
-    _tabsByTargetId[targetId]?.ackCompositorScene(
-      clientId,
-      seq: seq,
-      evictedTileIds: evictedTileIds,
-    );
-  }
-
   Future<void> dispatchPointer({
     required String targetId,
     required String kind,

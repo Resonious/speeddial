@@ -51,10 +51,6 @@ class _DaemonNotifications {
       StreamController<BrowserStatus>.broadcast();
   final StreamController<BrowserFrame> browserFrames =
       StreamController<BrowserFrame>.broadcast();
-  final StreamController<BrowserTile> browserTiles =
-      StreamController<BrowserTile>.broadcast();
-  final StreamController<BrowserSceneCommit> browserScenes =
-      StreamController<BrowserSceneCommit>.broadcast();
   final StreamController<BrowserInputFocus> browserInputFocus =
       StreamController<BrowserInputFocus>.broadcast();
   final StreamController<BrowserDialog> browserDialogs =
@@ -72,8 +68,6 @@ class _DaemonNotifications {
     await browserFileChoosers.close();
     await browserDialogs.close();
     await browserInputFocus.close();
-    await browserScenes.close();
-    await browserTiles.close();
     await browserFrames.close();
     await browserStatus.close();
     await buddyWatchers.close();
@@ -981,18 +975,6 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         } on Object {
           // Malformed frame: drop.
         }
-      case 'browser.tile':
-        try {
-          _notifications.browserTiles.add(BrowserTile.fromJson(params));
-        } on Object {
-          // Malformed tile: drop.
-        }
-      case 'browser.scene':
-        try {
-          _notifications.browserScenes.add(BrowserSceneCommit.fromJson(params));
-        } on Object {
-          // Malformed scene commit: drop.
-        }
       case 'browser.inputFocus':
         final Object? rawFocus = params['focus'];
         if (rawFocus is Map) {
@@ -1104,13 +1086,6 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   @override
   Stream<BrowserFrame> get browserFrames =>
       _notifications.browserFrames.stream;
-
-  @override
-  Stream<BrowserTile> get browserTiles => _notifications.browserTiles.stream;
-
-  @override
-  Stream<BrowserSceneCommit> get browserScenes =>
-      _notifications.browserScenes.stream;
 
   @override
   Stream<BrowserInputFocus> get browserInputFocusUpdates =>
@@ -2759,8 +2734,6 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
     required int maxHeight,
     int quality = 70,
     int maxFps = 12,
-    bool compositor = false,
-    int tileSize = kBrowserDefaultTileSize,
   }) async {
     final Object? result = await _requirePeer().call(
       'browser.subscribe',
@@ -2770,8 +2743,6 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         'maxHeight': maxHeight,
         'quality': quality,
         'maxFps': maxFps,
-        if (compositor) 'compositor': true,
-        if (compositor) 'tileSize': tileSize,
       },
     );
     final Map<String, Object?> map = _resultMap(result);
@@ -2808,48 +2779,6 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       'targetId': targetId,
       'frameId': frameId,
       'quality': ?quality,
-    });
-  }
-
-  @override
-  Future<void> browserCompositorScroll(
-    String targetId, {
-    int scrollNodeId = 0,
-    required double scrollX,
-    required double scrollY,
-    double velocityX = 0,
-    double velocityY = 0,
-    String phase = 'update',
-    double? pageScale,
-  }) async {
-    await _requirePeer().call('browser.compositor.scroll', <String, Object?>{
-      'targetId': targetId,
-      'scrollNodeId': scrollNodeId,
-      'scrollX': scrollX,
-      'scrollY': scrollY,
-      if (velocityX != 0) 'velocityX': velocityX,
-      if (velocityY != 0) 'velocityY': velocityY,
-      'phase': phase,
-      'pageScale': ?pageScale,
-    });
-  }
-
-  @override
-  void browserCompositorAck(
-    String targetId,
-    int seq, {
-    List<String> evictedTileIds = const <String>[],
-  }) {
-    final RpcPeer? peer = _peer;
-    if (_disposed ||
-        peer == null ||
-        connState.value != DaemonConnectionState.connected) {
-      return;
-    }
-    peer.notify('browser.compositor.ack', <String, Object?>{
-      'targetId': targetId,
-      'seq': seq,
-      if (evictedTileIds.isNotEmpty) 'evictedTileIds': evictedTileIds,
     });
   }
 

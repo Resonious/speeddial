@@ -158,8 +158,6 @@ const List<String> _kProtocolMethods = <String>[
   'browser.subscribe',
   'browser.unsubscribe',
   'browser.ackFrame',
-  'browser.compositor.scroll',
-  'browser.compositor.ack',
   'browser.input.pointer',
   'browser.input.key',
   'browser.input.insertText',
@@ -1109,8 +1107,6 @@ class SpeedDialServer {
       'browser.subscribe' => _browserSubscribe(client, params),
       'browser.unsubscribe' => _browserUnsubscribe(client, params),
       'browser.ackFrame' => _browserAckFrame(client, params),
-      'browser.compositor.scroll' => _browserCompositorScroll(params),
-      'browser.compositor.ack' => _browserCompositorAck(client, params),
       'browser.input.pointer' => _browserInputPointer(params),
       'browser.input.key' => _browserInputKey(params),
       'browser.input.insertText' => _browserInputInsertText(params),
@@ -4161,12 +4157,6 @@ class SpeedDialServer {
     );
     final int quality = (_optionalInt(params, 'quality') ?? 70).clamp(25, 95);
     final int maxFps = (_optionalInt(params, 'maxFps') ?? 12).clamp(1, 30);
-    final bool compositor = params['compositor'] == true;
-    final int tileSize =
-        (_optionalInt(params, 'tileSize') ?? kBrowserDefaultTileSize).clamp(
-          128,
-          512,
-        );
 
     final ({BrowserTab tab, BrowserFrame? frame}) result = await _browser
         .subscribe(
@@ -4177,19 +4167,9 @@ class SpeedDialServer {
             maxHeight: maxHeight,
             quality: quality,
             maxFps: maxFps,
-            compositor: compositor,
-            tileSize: tileSize,
             onFrame: (BrowserFrame frame) {
               if (!_clients.contains(client)) return;
               client.peer.notify('browser.frame', frame.toJson());
-            },
-            onTile: (BrowserTile tile) {
-              if (!_clients.contains(client)) return;
-              client.peer.notify('browser.tile', tile.toJson());
-            },
-            onScene: (BrowserSceneCommit scene) {
-              if (!_clients.contains(client)) return;
-              client.peer.notify('browser.scene', scene.toJson());
             },
             onInputFocus: (BrowserInputFocus focus) {
               if (!_clients.contains(client)) return;
@@ -4254,56 +4234,6 @@ class SpeedDialServer {
       targetId: targetId,
       frameId: frameId,
       quality: _optionalInt(params, 'quality'),
-    );
-    return <String, Object?>{};
-  }
-
-  Future<Object?> _browserCompositorScroll(Map<String, Object?> params) async {
-    final String targetId = _requiredString(params, 'targetId');
-    final Object? rawX = params['scrollX'];
-    final Object? rawY = params['scrollY'];
-    if (rawX is! num || rawY is! num) {
-      throw const DaemonError(
-        _kErrInvalidParams,
-        'Missing or invalid scroll coordinates: scrollX, scrollY',
-      );
-    }
-    await _browser.compositorScroll(
-      targetId: targetId,
-      scrollNodeId: _optionalInt(params, 'scrollNodeId') ?? 0,
-      scrollX: rawX.toDouble(),
-      scrollY: rawY.toDouble(),
-      velocityX: (params['velocityX'] as num?)?.toDouble() ?? 0,
-      velocityY: (params['velocityY'] as num?)?.toDouble() ?? 0,
-      phase: (params['phase'] as String?) ?? 'update',
-      pageScale: (params['pageScale'] as num?)?.toDouble(),
-    );
-    return <String, Object?>{};
-  }
-
-  Object? _browserCompositorAck(_Client client, Map<String, Object?> params) {
-    final String targetId = _requiredString(params, 'targetId');
-    final int? seq = _optionalInt(params, 'seq');
-    if (seq == null) {
-      throw const DaemonError(
-        _kErrInvalidParams,
-        'Missing or invalid parameter: seq',
-      );
-    }
-    final List<String> evicted = <String>[];
-    final Object? rawEvicted = params['evictedTileIds'];
-    if (rawEvicted is List) {
-      for (final Object? item in rawEvicted) {
-        if (item is String && item.isNotEmpty) {
-          evicted.add(item);
-        }
-      }
-    }
-    _browser.ackCompositorScene(
-      clientId: client.id,
-      targetId: targetId,
-      seq: seq,
-      evictedTileIds: evicted,
     );
     return <String, Object?>{};
   }

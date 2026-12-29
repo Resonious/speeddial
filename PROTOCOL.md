@@ -1342,9 +1342,9 @@ When a turn finishes (completes, cancels, or errors) on a Buddy-started session,
 ### Shared Browser (CDP)
 
 All shared-browser RPCs and notifications travel over the existing JSON-RPC WebSocket / Noise_NK
-relay tunnel (no extra HTTP endpoints, zero relay-server changes). `browser.frame` and `browser.tile`
-notifications skip Noise zlib compression (`compress: false`) so JPEG/WebP image frames and tiles
-avoid wasted compression CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
+relay tunnel (no extra HTTP endpoints, zero relay-server changes). `browser.frame` notifications
+skip Noise zlib compression (`compress: false`) so JPEG/WebP image frames avoid wasted compression
+CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
 
 - `browser.status {}` → `{status: BrowserStatus}`
 - `browser.launch {profileId?: string}` → `{status: BrowserStatus}` — lazily launches headless Chromium (`--headless=new`, persistent `~/.speeddial/browser/profiles/<profileId>`)
@@ -1354,11 +1354,9 @@ avoid wasted compression CPU while keeping end-to-end ChaCha20-Poly1305 encrypti
 - `browser.tabs.activate {targetId: string}` → `{tab: BrowserTab}`
 - `browser.navigate {targetId: string, url?: string, action?: "back" | "forward" | "reload" | "stop"}` → `{tab: BrowserTab}`
 - `browser.setViewport {targetId: string, mode: "desktop" | "mobile" | "fit", width?: int, height?: int, deviceScaleFactor?: number}` → `{tab: BrowserTab}`
-- `browser.subscribe {targetId: string, maxWidth?: int, maxHeight?: int, quality?: int, maxFps?: int, compositor?: boolean, tileSize?: int}` → `{tab: BrowserTab, frame?: BrowserFrame}` — starts unicast `Page.startScreencast` + post-motion crisp still captures for this client; when `compositor: true`, also streams content-addressed tiled scenes (`browser.tile` + `browser.scene`) with directional prepaint so clients can composite and scroll locally at 120fps
+- `browser.subscribe {targetId: string, maxWidth?: int, maxHeight?: int, quality?: int, maxFps?: int}` → `{tab: BrowserTab, frame?: BrowserFrame}` — starts unicast `Page.startScreencast` + post-motion crisp still captures for this client
 - `browser.unsubscribe {targetId?: string}` → `{ok: true}`
 - `browser.ackFrame {targetId: string, frameId: int, quality?: int}` → `{}` — releases the next conflated frame for this client and optionally updates adaptive quality
-- `browser.compositor.scroll {targetId: string, scrollNodeId?: int, scrollX: number, scrollY: number, velocityX?: number, velocityY?: number, phase?: "start" | "update" | "end", pageScale?: number}` → `{}` — reports the client's locally-predicted scroll offset, fling velocity, and settled pinch `pageScale` so the daemon syncs Chromium's scroll position, prioritizes prepaint tiles ahead of motion, and re-rasterizes crisp tiles at higher zoom
-- `browser.compositor.ack {targetId: string, seq: int, evictedTileIds?: string[]}` → `{}` — acknowledges a `BrowserSceneCommit` sequence number and informs the daemon of tiles evicted from the client's GPU LRU cache
 - `browser.input.pointer {targetId: string, kind: "tap" | "down" | "move" | "up" | "wheel" | "contextMenu", x: number, y: number, deltaX?: number, deltaY?: number, button?: string, clickCount?: int, modifiers?: int}` → `{}`
 - `browser.input.key {targetId: string, type: "keyDown" | "keyUp" | "char", key?: string, code?: string, text?: string, windowsVirtualKeyCode?: int, modifiers?: int}` → `{}`
 - `browser.input.insertText {targetId: string, text: string, replaceAll?: boolean}` → `{}`
@@ -1371,8 +1369,6 @@ avoid wasted compression CPU while keeping end-to-end ChaCha20-Poly1305 encrypti
 
 - `browser.status {status: BrowserStatus}` (broadcast to all authenticated clients)
 - `browser.frame {targetId, frameId, format, width, height, data, crisp}` (unicast to subscribed clients; skips Noise zlib)
-- `browser.tile {targetId, tileId, format, width, height, dpr, data}` (unicast to compositor-subscribed clients; content-addressed tile image; skips Noise zlib)
-- `browser.scene {targetId, seq, viewportWidth, viewportHeight, deviceScaleFactor, pageScale, backgroundColor, scrollNodes, hitRegions, quads}` (unicast to compositor-subscribed clients; atomic scene commit referencing cached `tileId`s)
 - `browser.inputFocus {focus: BrowserInputFocus}` (unicast to subscribed clients; password values never echoed)
 - `browser.dialog {dialog: BrowserDialog}` (unicast to subscribed clients)
 - `browser.fileChooser {chooser: BrowserFileChooser}` (unicast to subscribed clients)

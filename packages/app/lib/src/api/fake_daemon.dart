@@ -2961,10 +2961,6 @@ class FakeDaemonClient implements DaemonClient {
       StreamController<BrowserStatus>.broadcast();
   final StreamController<BrowserFrame> _browserFramesController =
       StreamController<BrowserFrame>.broadcast();
-  final StreamController<BrowserTile> _browserTilesController =
-      StreamController<BrowserTile>.broadcast();
-  final StreamController<BrowserSceneCommit> _browserScenesController =
-      StreamController<BrowserSceneCommit>.broadcast();
   final StreamController<BrowserInputFocus> _browserFocusController =
       StreamController<BrowserInputFocus>.broadcast();
   final StreamController<BrowserDialog> _browserDialogController =
@@ -2979,38 +2975,11 @@ class FakeDaemonClient implements DaemonClient {
   bool _browserRunning = false;
   int _browserTabCounter = 1;
   int _browserFrameCounter = 1;
-  int _browserSceneCounter = 1;
-  double _browserScrollX = 0;
-  double _browserScrollY = 0;
   final List<BrowserTab> _browserTabs = <BrowserTab>[];
   BrowserAttention? _browserAttention;
   final List<({String kind, double x, double y})> recordedBrowserPointers =
       <({String kind, double x, double y})>[];
   final List<String> recordedBrowserText = <String>[];
-  final List<
-    ({
-      String targetId,
-      int scrollNodeId,
-      double scrollX,
-      double scrollY,
-      String phase,
-      double? pageScale,
-    })
-  >
-  recordedBrowserCompositorScrolls =
-      <
-        ({
-          String targetId,
-          int scrollNodeId,
-          double scrollX,
-          double scrollY,
-          String phase,
-          double? pageScale,
-        })
-      >[];
-  final List<({String targetId, int seq, List<String> evictedTileIds})>
-  recordedBrowserCompositorAcks =
-      <({String targetId, int seq, List<String> evictedTileIds})>[];
 
   @override
   bool get isRelay => false;
@@ -3021,13 +2990,6 @@ class FakeDaemonClient implements DaemonClient {
 
   @override
   Stream<BrowserFrame> get browserFrames => _browserFramesController.stream;
-
-  @override
-  Stream<BrowserTile> get browserTiles => _browserTilesController.stream;
-
-  @override
-  Stream<BrowserSceneCommit> get browserScenes =>
-      _browserScenesController.stream;
 
   @override
   Stream<BrowserInputFocus> get browserInputFocusUpdates =>
@@ -3188,20 +3150,6 @@ class FakeDaemonClient implements DaemonClient {
     return next;
   }
 
-  /// Test helper: injects a fake compositor tile upload.
-  void emitFakeBrowserTile(BrowserTile tile) {
-    if (!_browserTilesController.isClosed) {
-      _browserTilesController.add(tile);
-    }
-  }
-
-  /// Test helper: injects a fake compositor scene commit.
-  void emitFakeBrowserScene(BrowserSceneCommit scene) {
-    if (!_browserScenesController.isClosed) {
-      _browserScenesController.add(scene);
-    }
-  }
-
   @override
   Future<({BrowserTab tab, BrowserFrame? frame})> browserSubscribe(
     String targetId, {
@@ -3209,8 +3157,6 @@ class FakeDaemonClient implements DaemonClient {
     required int maxHeight,
     int quality = 70,
     int maxFps = 12,
-    bool compositor = false,
-    int tileSize = kBrowserDefaultTileSize,
   }) async {
     final BrowserTab tab = _browserTabs.firstWhere(
       (BrowserTab t) => t.id == targetId,
@@ -3225,95 +3171,7 @@ class FakeDaemonClient implements DaemonClient {
       data: _kFakeBrowserPngBase64,
       crisp: true,
     );
-    if (compositor) {
-      _emitFakeCompositorScene(tab, tileSize: tileSize, includeTiles: true);
-    }
     return (tab: tab, frame: frame);
-  }
-
-  void _emitFakeCompositorScene(
-    BrowserTab tab, {
-    int tileSize = kBrowserDefaultTileSize,
-    bool includeTiles = false,
-    double pageScale = 1.0,
-  }) {
-    final double contentW = tab.width.toDouble();
-    final double contentH = (tab.height * 2.5).toDouble();
-    final int cols = (contentW / tileSize).ceil().clamp(1, 8);
-    final int rows = (contentH / tileSize).ceil().clamp(1, 12);
-    final List<BrowserSceneQuad> quads = <BrowserSceneQuad>[
-      BrowserSceneQuad(
-        kind: 'solid',
-        color: 0xFF0D1117,
-        scrollNodeId: -1,
-        x: 0,
-        y: 0,
-        width: tab.width.toDouble(),
-        height: tab.height.toDouble(),
-      ),
-    ];
-    for (int r = 0; r < rows; r++) {
-      for (int c = 0; c < cols; c++) {
-        final double x = c * tileSize.toDouble();
-        final double y = r * tileSize.toDouble();
-        final double w = (contentW - x).clamp(1, tileSize.toDouble());
-        final double h = (contentH - y).clamp(1, tileSize.toDouble());
-        final String tileId = 'fake_${tab.id}_${c}_$r';
-        if (includeTiles && !_browserTilesController.isClosed) {
-          _browserTilesController.add(
-            BrowserTile(
-              targetId: tab.id,
-              tileId: tileId,
-              format: 'png',
-              width: w.round(),
-              height: h.round(),
-              dpr: tab.deviceScaleFactor * pageScale,
-              data: _kFakeBrowserPngBase64,
-            ),
-          );
-        }
-        quads.add(
-          BrowserSceneQuad(
-            kind: 'tile',
-            tileId: tileId,
-            scrollNodeId: 0,
-            x: x,
-            y: y,
-            width: w,
-            height: h,
-          ),
-        );
-      }
-    }
-    if (!_browserScenesController.isClosed) {
-      _browserScenesController.add(
-        BrowserSceneCommit(
-          targetId: tab.id,
-          seq: _browserSceneCounter++,
-          viewportWidth: tab.width,
-          viewportHeight: tab.height,
-          deviceScaleFactor: tab.deviceScaleFactor,
-          pageScale: pageScale,
-          backgroundColor: 0xFF0D1117,
-          scrollNodes: <BrowserScrollNode>[
-            BrowserScrollNode(
-              id: 0,
-              x: 0,
-              y: 0,
-              width: tab.width.toDouble(),
-              height: tab.height.toDouble(),
-              scrollX: _browserScrollX,
-              scrollY: _browserScrollY,
-              maxScrollX: 0,
-              maxScrollY: (contentH - tab.height).clamp(0, contentH),
-              contentWidth: contentW,
-              contentHeight: contentH,
-            ),
-          ],
-          quads: quads,
-        ),
-      );
-    }
   }
 
   @override
@@ -3321,49 +3179,6 @@ class FakeDaemonClient implements DaemonClient {
 
   @override
   void browserAckFrame(String targetId, int frameId, {int? quality}) {}
-
-  @override
-  Future<void> browserCompositorScroll(
-    String targetId, {
-    int scrollNodeId = 0,
-    required double scrollX,
-    required double scrollY,
-    double velocityX = 0,
-    double velocityY = 0,
-    String phase = 'update',
-    double? pageScale,
-  }) async {
-    _browserScrollX = scrollX;
-    _browserScrollY = scrollY;
-    recordedBrowserCompositorScrolls.add((
-      targetId: targetId,
-      scrollNodeId: scrollNodeId,
-      scrollX: scrollX,
-      scrollY: scrollY,
-      phase: phase,
-      pageScale: pageScale,
-    ));
-    final int idx = _browserTabs.indexWhere((BrowserTab t) => t.id == targetId);
-    if (idx >= 0) {
-      _emitFakeCompositorScene(
-        _browserTabs[idx],
-        pageScale: pageScale ?? 1.0,
-      );
-    }
-  }
-
-  @override
-  void browserCompositorAck(
-    String targetId,
-    int seq, {
-    List<String> evictedTileIds = const <String>[],
-  }) {
-    recordedBrowserCompositorAcks.add((
-      targetId: targetId,
-      seq: seq,
-      evictedTileIds: evictedTileIds,
-    ));
-  }
 
   @override
   Future<void> browserInputPointer(

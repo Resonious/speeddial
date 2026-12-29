@@ -40,16 +40,10 @@ class _DaemonBrowserSub {
 /// `BuildContext`, never swallows errors (records to [errorFor] / [lastError],
 /// notifies, and rethrows).
 class BrowserStore extends ChangeNotifier {
-  BrowserStore({
-    required DaemonClient Function(String daemonId) clientFor,
-    this.maxCachedTiles = 96,
-  }) : _clientFor = clientFor; // ignore: prefer_initializing_formals
+  BrowserStore({required DaemonClient Function(String daemonId) clientFor})
+    : _clientFor = clientFor; // ignore: prefer_initializing_formals
 
   final DaemonClient Function(String daemonId) _clientFor;
-
-  /// Maximum decoded GPU tile textures held in the client LRU cache before
-  /// evicting oldest entries and reporting them in `browser.compositor.ack`.
-  final int maxCachedTiles;
 
   final Map<String, BrowserStatus> _statuses = <String, BrowserStatus>{};
   final Map<String, Object> _errors = <String, Object>{};
@@ -74,15 +68,6 @@ class BrowserStore extends ChangeNotifier {
   bool _frameCrisp = false;
   int _decodingEpoch = 0;
 
-  // Tiled Impeller compositor state (Moonshot B trial spike).
-  bool _compositorEnabled = true;
-  BrowserSceneCommit? _currentScene;
-  final Map<String, ui.Image> _tileCache = <String, ui.Image>{};
-  final List<String> _pendingEvictedTileIds = <String>[];
-  int _tileGeneration = 0;
-  int _tileUploads = 0;
-  int _sceneCommits = 0;
-
   BrowserInputFocus? _inputFocus;
   BrowserDialog? _pendingDialog;
   BrowserFileChooser? _pendingFileChooser;
@@ -106,41 +91,6 @@ class BrowserStore extends ChangeNotifier {
   int get frameWidth => _frameWidth;
   int get frameHeight => _frameHeight;
   bool get frameCrisp => _frameCrisp;
-  bool get compositorEnabled => _compositorEnabled;
-  BrowserSceneCommit? get currentScene => _currentScene;
-  int get cachedTileCount => _tileCache.length;
-  int get tileUploads => _tileUploads;
-  int get sceneCommits => _sceneCommits;
-
-  /// Looks up a decoded GPU tile image and refreshes its LRU recency.
-  ui.Image? tileImage(String tileId) {
-    final ui.Image? img = _tileCache.remove(tileId);
-    if (img != null) {
-      _tileCache[tileId] = img;
-    }
-    return img;
-  }
-
-  /// Toggles between the 120fps tiled Impeller compositor and classic
-  /// screencast mode, resubscribing the active tab seamlessly.
-  Future<void> setCompositorEnabled(bool value) async {
-    if (_compositorEnabled == value) return;
-    _compositorEnabled = value;
-    if (!value) {
-      _clearCompositorState();
-    }
-    _notify();
-    final String? daemonId = _openDaemonId;
-    final String? targetId = _activeTargetId;
-    if (daemonId != null && targetId != null && !_streamingPaused) {
-      try {
-        await _subscribeCurrent(daemonId, targetId);
-      } on Object catch (error) {
-        _recordError(daemonId, error);
-        rethrow;
-      }
-    }
-  }
   BrowserInputFocus? get inputFocus => _inputFocus;
   BrowserDialog? get pendingDialog => _pendingDialog;
   BrowserFileChooser? get pendingFileChooser => _pendingFileChooser;
@@ -293,7 +243,6 @@ class BrowserStore extends ChangeNotifier {
     _pendingFileChooser = null;
     _ripples.clear();
     _setImage(null);
-    _clearCompositorState();
     _notify();
   }
 
@@ -339,7 +288,6 @@ class BrowserStore extends ChangeNotifier {
     _inputFocus = null;
     _pendingDialog = null;
     _pendingFileChooser = null;
-    _clearCompositorState();
     _notify();
     try {
       await _clientFor(daemonId).browserActivateTab(targetId);
@@ -424,35 +372,6 @@ class BrowserStore extends ChangeNotifier {
       );
       _replaceTab(daemonId, updated);
       _notify();
-    } on Object catch (error) {
-      _recordError(daemonId, error);
-      rethrow;
-    }
-  }
-
-  Future<void> sendCompositorScroll({
-    int scrollNodeId = 0,
-    required double scrollX,
-    required double scrollY,
-    double velocityX = 0,
-    double velocityY = 0,
-    String phase = 'update',
-    double? pageScale,
-  }) async {
-    final String? daemonId = _openDaemonId;
-    final String? targetId = _activeTargetId;
-    if (daemonId == null || targetId == null) return;
-    try {
-      await _clientFor(daemonId).browserCompositorScroll(
-        targetId,
-        scrollNodeId: scrollNodeId,
-        scrollX: scrollX,
-        scrollY: scrollY,
-        velocityX: velocityX,
-        velocityY: velocityY,
-        phase: phase,
-        pageScale: pageScale,
-      );
     } on Object catch (error) {
       _recordError(daemonId, error);
       rethrow;
@@ -629,7 +548,6 @@ class BrowserStore extends ChangeNotifier {
           _openDaemonId = null;
           _activeTargetId = null;
           _setImage(null);
-          _clearCompositorState();
         }
       }
     }
@@ -649,8 +567,6 @@ class BrowserStore extends ChangeNotifier {
           maxHeight: _lastMaxHeight,
           quality: relay ? 55 : 78,
           maxFps: relay ? 12 : 20,
-          compositor: _compositorEnabled,
-          tileSize: kBrowserDefaultTileSize,
         );
     _replaceTab(daemonId, res.tab);
     final BrowserFrame? initialFrame = res.frame;
@@ -702,24 +618,6 @@ class BrowserStore extends ChangeNotifier {
           return;
         }
         unawaited(_decodeFrame(daemonId, frame, sendAck: true));
-      }),
-      client.browserTiles.listen((BrowserTile tile) {
-        if (_openDaemonId != daemonId ||
-            _activeTargetId != tile.targetId ||
-            !_compositorEnabled ||
-            _streamingPaused) {
-          return;
-        }
-        unawaited(_decodeTile(daemonId, tile));
-      }),
-      client.browserScenes.listen((BrowserSceneCommit scene) {
-        if (_openDaemonId != daemonId ||
-            _activeTargetId != scene.targetId ||
-            !_compositorEnabled ||
-            _streamingPaused) {
-          return;
-        }
-        _applySceneCommit(daemonId, scene);
       }),
       client.browserInputFocusUpdates.listen((BrowserInputFocus focus) {
         if (_openDaemonId != daemonId || _activeTargetId != focus.targetId) {
@@ -861,70 +759,6 @@ class BrowserStore extends ChangeNotifier {
     }
   }
 
-  Future<void> _decodeTile(String daemonId, BrowserTile tile) async {
-    final int gen = _tileGeneration;
-    try {
-      final Uint8List bytes = base64Decode(tile.data);
-      final Completer<ui.Image> decoded = Completer<ui.Image>();
-      ui.decodeImageFromList(bytes, decoded.complete);
-      final ui.Image image = await decoded.future;
-      if (_disposed ||
-          gen != _tileGeneration ||
-          _openDaemonId != daemonId ||
-          _activeTargetId != tile.targetId ||
-          !_compositorEnabled) {
-        image.dispose();
-        return;
-      }
-      final ui.Image? replaced = _tileCache.remove(tile.tileId);
-      if (replaced != null && !identical(replaced, image)) {
-        replaced.dispose();
-      }
-      _tileCache[tile.tileId] = image;
-      _tileUploads++;
-      while (_tileCache.length > maxCachedTiles) {
-        final String oldestId = _tileCache.keys.first;
-        final ui.Image? evicted = _tileCache.remove(oldestId);
-        evicted?.dispose();
-        _pendingEvictedTileIds.add(oldestId);
-      }
-      _notify();
-    } on Object {
-      // Ignore corrupt/cancelled tile decode.
-    }
-  }
-
-  void _applySceneCommit(String daemonId, BrowserSceneCommit scene) {
-    _currentScene = scene;
-    _sceneCommits++;
-    _frameWidth = math.max(1, scene.viewportWidth);
-    _frameHeight = math.max(1, scene.viewportHeight);
-    final List<String> evicted = _pendingEvictedTileIds.isEmpty
-        ? const <String>[]
-        : List<String>.of(_pendingEvictedTileIds);
-    _pendingEvictedTileIds.clear();
-    try {
-      _clientFor(daemonId).browserCompositorAck(
-        scene.targetId,
-        scene.seq,
-        evictedTileIds: evicted,
-      );
-    } on Object {
-      // Ignore ack errors on dropped connection.
-    }
-    _notify();
-  }
-
-  void _clearCompositorState() {
-    _tileGeneration++;
-    _currentScene = null;
-    _pendingEvictedTileIds.clear();
-    for (final ui.Image image in _tileCache.values) {
-      image.dispose();
-    }
-    _tileCache.clear();
-  }
-
   void _setImage(ui.Image? next) {
     final ui.Image? previous = _currentImage;
     _currentImage = next;
@@ -972,7 +806,6 @@ class BrowserStore extends ChangeNotifier {
     }
     _daemonSubs.clear();
     _setImage(null);
-    _clearCompositorState();
     super.dispose();
   }
 }

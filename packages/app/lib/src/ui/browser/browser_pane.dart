@@ -16,7 +16,6 @@ import '../../state/browser_store.dart';
 import '../../theme.dart';
 import '../flame.dart';
 import '../toast.dart';
-import 'browser_compositor_view.dart';
 
 /// Shared remote browser surface driven by CDP over direct WS or Noise relay.
 ///
@@ -969,37 +968,6 @@ class _BrowserPaneState extends State<BrowserPane>
           ],
           if (tab != null)
             IconButton(
-              key: const Key('browser-compositor-toggle'),
-              tooltip: store.compositorEnabled
-                  ? 'Tiled 120fps compositor (${store.cachedTileCount} cached '
-                      'tiles) · Tap for classic screencast'
-                  : 'Classic screencast · Tap for 120fps tiled compositor',
-              visualDensity: VisualDensity.compact,
-              icon: Icon(
-                store.compositorEnabled
-                    ? Icons.grid_view_rounded
-                    : Icons.layers_outlined,
-                size: 18,
-                color: store.compositorEnabled ? scheme.primary : null,
-              ),
-              onPressed: offline
-                  ? null
-                  : () => unawaited(
-                      store
-                          .setCompositorEnabled(!store.compositorEnabled)
-                          .catchError((Object err) {
-                            if (mounted) {
-                              showToast(
-                                this.context,
-                                'Could not switch render mode: $err',
-                                tone: ToastTone.error,
-                              );
-                            }
-                          }),
-                    ),
-            ),
-          if (tab != null)
-            IconButton(
               key: const Key('browser-viewport-toggle'),
               tooltip: isMobileViewport
                   ? 'Switch to Desktop (1280×800)'
@@ -1128,10 +1096,7 @@ class _BrowserPaneState extends State<BrowserPane>
     }
 
     final ui.Image? image = store.currentImage;
-    final BrowserSceneCommit? scene = store.compositorEnabled
-        ? store.currentScene
-        : null;
-    if (image == null && scene == null) {
+    if (image == null) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -1183,111 +1148,9 @@ class _BrowserPaneState extends State<BrowserPane>
       );
     }
 
-    if (scene != null) {
-      return Focus(
-        focusNode: _viewportFocus,
-        onKeyEvent: (FocusNode node, KeyEvent event) =>
-            _handleHardwareKey(store, event),
-        child: Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            Container(
-              color: scheme.surfaceContainerLowest,
-              child: BrowserCompositorView(
-                store: store,
-                scene: scene,
-                offline: offline,
-                reduceMotion: reduceMotion,
-                onTapPage: (Offset p) {
-                  _viewportFocus.requestFocus();
-                  _urlFocus.unfocus();
-                  _syncNextRemoteFocus = true;
-                  _requestKeyboardOnNextFocus = true;
-                  _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
-                  _ripplePagePoint.value = p;
-                  if (reduceMotion) {
-                    _rippleController.value = 1.0;
-                  } else {
-                    _rippleController.forward(from: 0);
-                  }
-                  unawaited(
-                    store
-                        .sendPointer(kind: 'tap', x: p.dx, y: p.dy)
-                        .catchError((Object _) {}),
-                  );
-                },
-                onLongPressPage: (Offset p) {
-                  unawaited(
-                    store
-                        .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
-                        .catchError((Object _) {}),
-                  );
-                },
-                onPassThroughPointer:
-                    ({
-                      required String kind,
-                      required Offset pagePos,
-                      double deltaX = 0,
-                      double deltaY = 0,
-                    }) {
-                      if (kind == 'wheel') {
-                        _queueScroll(store, pagePos, deltaX, deltaY);
-                        return;
-                      }
-                      unawaited(
-                        store
-                            .sendPointer(
-                              kind: kind,
-                              x: pagePos.dx,
-                              y: pagePos.dy,
-                            )
-                            .catchError((Object _) {}),
-                      );
-                    },
-                ripplePainterBuilder: (Size pageSize) => _AgentRipplePainter(
-                  progress: _rippleController,
-                  pagePoint: _ripplePagePoint,
-                  pageSize: pageSize,
-                  color: scheme.primary,
-                ),
-              ),
-            ),
-            if (offline)
-              Positioned.fill(
-                child: ColoredBox(
-                  color: scheme.scrim.withValues(alpha: 0.35),
-                  child: Center(
-                    child: Card(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            const Flame(size: 16, dormant: true, steady: true),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Daemon unreachable · Reconnecting…',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      );
-    }
-
     // Use the actual decoded image aspect ratio so a frame is never stretched
     // or clipped during a viewport transition.
-    final ui.Image activeImage = image!;
-    final double aspect = activeImage.width / math.max(1, activeImage.height);
+    final double aspect = image.width / math.max(1, image.height);
 
     return Focus(
       focusNode: _viewportFocus,
@@ -1475,7 +1338,7 @@ class _BrowserPaneState extends State<BrowserPane>
                                 fit: StackFit.expand,
                                 children: <Widget>[
                                   RawImage(
-                                    image: activeImage,
+                                    image: image,
                                     fit: BoxFit.fill,
                                     filterQuality: FilterQuality.medium,
                                   ),
