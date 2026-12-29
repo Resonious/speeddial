@@ -750,7 +750,7 @@ class _ShellState extends State<_Shell> {
             daemonId,
             autoMobileFit: mobile,
             mobileWidth: mobile ? size.width.round() : null,
-            mobileHeight: mobile ? math.max(520, (size.height - 110).round()) : null,
+            mobileHeight: mobile ? math.max(520, (size.height - 190).round()) : null,
             devicePixelRatio: dpr,
           )
           .catchError((Object error) {

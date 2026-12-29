@@ -1817,7 +1817,7 @@ class _TimelineRow extends StatelessWidget {
                   targetId: tabId,
                   autoMobileFit: mobile,
                   mobileWidth: mobile ? size.width.round() : null,
-                  mobileHeight: mobile ? (size.height - 110).round() : null,
+                  mobileHeight: mobile ? (size.height - 190).round() : null,
                   devicePixelRatio: dpr,
                 )
                 .catchError((Object _) {}),

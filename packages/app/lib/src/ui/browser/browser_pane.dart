@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -68,18 +69,21 @@ class _BrowserPaneState extends State<BrowserPane>
   Offset _lastScrollPagePos = Offset.zero;
   Timer? _scrollFlushTimer;
 
-  // Finite 450ms ember ripple animation for observed agent CDP clicks.
+  // Finite 450ms ember ripple animation for user taps and observed agent clicks.
+  // Kept in a ValueNotifier so CustomPaint repaints at the exact tap location
+  // without needing a widget rebuild.
   late final AnimationController _rippleController = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 450),
   );
   int _lastSeenRippleId = 0;
-  Offset? _ripplePagePoint;
+  final ValueNotifier<Offset?> _ripplePagePoint = ValueNotifier<Offset?>(null);
 
   @override
   void dispose() {
     _scrollFlushTimer?.cancel();
     _rippleController.dispose();
+    _ripplePagePoint.dispose();
     _urlController.dispose();
     _urlFocus.dispose();
     _viewportFocus.dispose();
@@ -157,7 +161,7 @@ class _BrowserPaneState extends State<BrowserPane>
       if (latest.activity.action == 'click' &&
           latest.activity.x != null &&
           latest.activity.y != null) {
-        _ripplePagePoint = Offset(latest.activity.x!, latest.activity.y!);
+        _ripplePagePoint.value = Offset(latest.activity.x!, latest.activity.y!);
         if (reduceMotion) {
           _rippleController.value = 1.0;
         } else {
@@ -318,7 +322,7 @@ class _BrowserPaneState extends State<BrowserPane>
         final Size size = MediaQuery.sizeOf(context);
         final double dpr = MediaQuery.devicePixelRatioOf(context);
         final int w = size.width.round().clamp(360, 460);
-        final int h = math.max(560, (size.height - 110).round()).clamp(560, 960);
+        final int h = math.max(520, (size.height - 190).round()).clamp(520, 960);
         await store.setViewport(
           mode: BrowserViewportMode.mobile,
           width: w,
@@ -1077,7 +1081,7 @@ class _BrowserPaneState extends State<BrowserPane>
                       );
                       // Immediate local ripple feedback while the tap crosses
                       // the relay round-trip.
-                      _ripplePagePoint = p;
+                      _ripplePagePoint.value = p;
                       if (reduceMotion) {
                         _rippleController.value = 1.0;
                       } else {
@@ -1192,16 +1196,18 @@ class _BrowserPaneState extends State<BrowserPane>
                                     fit: BoxFit.fill,
                                     filterQuality: FilterQuality.medium,
                                   ),
-                                  if (_ripplePagePoint != null && !offline)
-                                    CustomPaint(
-                                      painter: _AgentRipplePainter(
-                                        progress: _rippleController,
-                                        pagePoint: _ripplePagePoint!,
-                                        pageSize: Size(
-                                          store.frameWidth.toDouble(),
-                                          store.frameHeight.toDouble(),
+                                  if (!offline)
+                                    IgnorePointer(
+                                      child: CustomPaint(
+                                        painter: _AgentRipplePainter(
+                                          progress: _rippleController,
+                                          pagePoint: _ripplePagePoint,
+                                          pageSize: Size(
+                                            store.frameWidth.toDouble(),
+                                            store.frameHeight.toDouble(),
+                                          ),
+                                          color: scheme.primary,
                                         ),
-                                        color: scheme.primary,
                                       ),
                                     ),
                                 ],
@@ -1469,10 +1475,10 @@ class _AgentRipplePainter extends CustomPainter {
     required this.pagePoint,
     required this.pageSize,
     required this.color,
-  }) : super(repaint: progress);
+  }) : super(repaint: Listenable.merge(<Listenable>[progress, pagePoint]));
 
   final Animation<double> progress;
-  final Offset pagePoint;
+  final ValueListenable<Offset?> pagePoint;
   final Size pageSize;
   final Color color;
 
@@ -1482,14 +1488,19 @@ class _AgentRipplePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final Offset? pt = pagePoint.value;
     final double t = progress.value;
-    if (t <= 0 || t >= 1 || pageSize.width <= 0 || pageSize.height <= 0) {
+    if (pt == null ||
+        t <= 0 ||
+        t >= 1 ||
+        pageSize.width <= 0 ||
+        pageSize.height <= 0) {
       return;
     }
     final double eased = Curves.easeOut.transform(t);
     final Offset center = Offset(
-      (pagePoint.dx / pageSize.width) * size.width,
-      (pagePoint.dy / pageSize.height) * size.height,
+      (pt.dx / pageSize.width) * size.width,
+      (pt.dy / pageSize.height) * size.height,
     );
     _strokePaint.color = color.withValues(alpha: (1 - eased) * 0.85);
     canvas.drawCircle(center, 6 + eased * 22, _strokePaint);
