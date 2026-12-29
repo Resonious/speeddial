@@ -219,13 +219,21 @@ class BrowserService {
     _emitStatus();
   }
 
-  /// Creates a new page tab and returns its metadata.
+  /// Creates a new page tab and returns its metadata. When [url] is non-blank
+  /// and only a single `about:blank` tab is open, reuses that tab instead of
+  /// accumulating empty tabs.
   Future<BrowserTab> createTab({String? url}) async {
     await ensureRunning();
     final String targetUrl =
         (url == null || url.trim().isEmpty)
             ? 'about:blank'
             : normalizeBrowserUrl(url);
+    if (targetUrl != 'about:blank' && _tabsByTargetId.length == 1) {
+      final BrowserTabController lone = _tabsByTargetId.values.first;
+      if (lone.tab.url.isEmpty || lone.tab.url == 'about:blank') {
+        return lone.navigate(url: targetUrl);
+      }
+    }
     final Map<String, Object?> result = await _cdp!.call(
       'Target.createTarget',
       <String, Object?>{'url': targetUrl},

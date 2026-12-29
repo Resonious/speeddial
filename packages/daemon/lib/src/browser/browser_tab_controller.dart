@@ -671,9 +671,32 @@ class BrowserTabController {
     double dpr,
   ) async {
     final bool isMobile = mode == BrowserViewportMode.mobile;
+    // Resize the underlying Chromium window alongside Emulation metrics so
+    // Page.screencastFrame always matches the exact emulated portrait/landscape
+    // dimensions instead of painting a mobile viewport inside a 1280x800
+    // window backing store.
+    if (!_cdp.isClosed) {
+      try {
+        final Map<String, Object?> win = await _cdp.call(
+          'Browser.getWindowForTarget',
+          <String, Object?>{'targetId': targetId},
+        );
+        final int? windowId = (win['windowId'] as num?)?.toInt();
+        if (windowId != null) {
+          await _cdp.call('Browser.setWindowBounds', <String, Object?>{
+            'windowId': windowId,
+            'bounds': <String, Object?>{'width': width, 'height': height},
+          });
+        }
+      } on Object {
+        // Fake/older CDP servers may omit Browser.getWindowForTarget.
+      }
+    }
     await _cdpCallSafe('Emulation.setDeviceMetricsOverride', <String, Object?>{
       'width': width,
       'height': height,
+      'screenWidth': width,
+      'screenHeight': height,
       'deviceScaleFactor': dpr,
       'mobile': isMobile,
     });
@@ -732,19 +755,12 @@ class BrowserTabController {
     }
     final String? data = params['data'] as String?;
     if (data == null || data.isEmpty) return;
-    final Map<String, Object?> meta = params['metadata'] is Map
-        ? (params['metadata']! as Map).cast<String, Object?>()
-        : const <String, Object?>{};
-    final int width =
-        (meta['deviceWidth'] as num?)?.round() ?? _tab.width;
-    final int height =
-        (meta['deviceHeight'] as num?)?.round() ?? _tab.height;
     final BrowserFrame frame = BrowserFrame(
       targetId: targetId,
       frameId: _nextFrameId++,
       format: 'jpeg',
-      width: width > 0 ? width : _tab.width,
-      height: height > 0 ? height : _tab.height,
+      width: _tab.width,
+      height: _tab.height,
       data: data,
       crisp: false,
     );

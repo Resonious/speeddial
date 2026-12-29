@@ -267,4 +267,78 @@ void main() {
       expect(find.textContaining(kBrowserCdpUrlEnv), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'pinch-to-zoom works in both mobile and desktop views and resets cleanly',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.mobile);
+      final Offset center = tester.getCenter(
+        find.byKey(const Key('browser-viewport-gesture')),
+      );
+
+      // Simulate a 2-finger pinch-out in mobile view.
+      final TestGesture g1 = await tester.startGesture(
+        center - const Offset(20, 0),
+        pointer: 1,
+      );
+      final TestGesture g2 = await tester.startGesture(
+        center + const Offset(20, 0),
+        pointer: 2,
+      );
+      await tester.pump();
+      await g1.moveBy(const Offset(-50, 0));
+      await g2.moveBy(const Offset(50, 0));
+      await tester.pump();
+      await g1.up();
+      await g2.up();
+      await tester.pump();
+
+      // Zoom pill appears in mobile view!
+      expect(find.byKey(const Key('browser-reset-zoom')), findsOneWidget);
+
+      // Tap reset pill -> returns to 1.0x.
+      await tester.tap(find.byKey(const Key('browser-reset-zoom')));
+      await tester.pump();
+      expect(find.byKey(const Key('browser-reset-zoom')), findsNothing);
+
+      // Switch to desktop view and verify pinch-to-zoom works there too.
+      await tester.tap(find.byKey(const Key('browser-viewport-toggle')));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.desktop);
+
+      final TestGesture g3 = await tester.startGesture(
+        center - const Offset(20, 0),
+        pointer: 3,
+      );
+      final TestGesture g4 = await tester.startGesture(
+        center + const Offset(20, 0),
+        pointer: 4,
+      );
+      await tester.pump();
+      await g3.moveBy(const Offset(-60, 0));
+      await g4.moveBy(const Offset(60, 0));
+      await tester.pump();
+      await g3.up();
+      await g4.up();
+      await tester.pump();
+
+      expect(find.byKey(const Key('browser-reset-zoom')), findsOneWidget);
+    },
+  );
 }

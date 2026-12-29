@@ -41,8 +41,6 @@ class _BrowserPaneState extends State<BrowserPane>
   final TextEditingController _urlController = TextEditingController();
   final FocusNode _urlFocus = FocusNode();
   final FocusNode _viewportFocus = FocusNode();
-  final TransformationController _transformController =
-      TransformationController();
 
   final TextEditingController _imeController = TextEditingController();
   final FocusNode _imeFocus = FocusNode();
@@ -53,7 +51,16 @@ class _BrowserPaneState extends State<BrowserPane>
   bool _dialogShowing = false;
   String? _handledChooserKey;
   String? _announcedDownloadGuid;
-  double _currentScale = 1.0;
+
+  // Unified local 120fps pinch-to-zoom & pan state (works in both Desktop and
+  // Mobile views without fighting a nested PanGestureRecognizer).
+  double _zoomScale = 1.0;
+  Offset _zoomOffset = Offset.zero;
+  double _gestureStartScale = 1.0;
+  Offset _gestureStartOffset = Offset.zero;
+  Offset _gestureStartFocal = Offset.zero;
+  bool _gestureWasPinch = false;
+  String? _lastActiveTargetId;
 
   // Coalesce touch/drag scroll deltas to avoid flooding relay connections.
   double _pendingScrollDx = 0;
@@ -70,16 +77,8 @@ class _BrowserPaneState extends State<BrowserPane>
   Offset? _ripplePagePoint;
 
   @override
-  void initState() {
-    super.initState();
-    _transformController.addListener(_onTransformChanged);
-  }
-
-  @override
   void dispose() {
     _scrollFlushTimer?.cancel();
-    _transformController.removeListener(_onTransformChanged);
-    _transformController.dispose();
     _rippleController.dispose();
     _urlController.dispose();
     _urlFocus.dispose();
@@ -89,14 +88,30 @@ class _BrowserPaneState extends State<BrowserPane>
     super.dispose();
   }
 
-  void _onTransformChanged() {
-    final double scale = _transformController.value.getMaxScaleOnAxis();
-    if ((scale - _currentScale).abs() > 0.02) {
-      setState(() => _currentScale = scale);
-    }
+  void _resetZoom() {
+    if (_zoomScale == 1.0 && _zoomOffset == Offset.zero) return;
+    setState(() {
+      _zoomScale = 1.0;
+      _zoomOffset = Offset.zero;
+    });
+  }
+
+  Offset _clampZoomOffset(Offset offset, double scale, Size viewportSize) {
+    if (scale <= 1.0) return Offset.zero;
+    final double minX = viewportSize.width * (1 - scale);
+    final double minY = viewportSize.height * (1 - scale);
+    return Offset(
+      offset.dx.clamp(minX, 0.0).toDouble(),
+      offset.dy.clamp(minY, 0.0).toDouble(),
+    );
   }
 
   void _syncFromStore(BrowserStore store, {required bool reduceMotion}) {
+    if (store.activeTargetId != _lastActiveTargetId) {
+      _lastActiveTargetId = store.activeTargetId;
+      _zoomScale = 1.0;
+      _zoomOffset = Offset.zero;
+    }
     final BrowserTab? tab = store.activeTab;
     if (tab != null && !_urlFocus.hasFocus && _urlController.text != tab.url) {
       _urlController.text = tab.url;
@@ -297,7 +312,7 @@ class _BrowserPaneState extends State<BrowserPane>
 
   Future<void> _toggleViewportMode(BrowserStore store, BrowserTab tab) async {
     final bool toMobile = tab.viewportMode != BrowserViewportMode.mobile;
-    _transformController.value = Matrix4.identity();
+    _resetZoom();
     try {
       if (toMobile) {
         final Size size = MediaQuery.sizeOf(context);
@@ -990,11 +1005,9 @@ class _BrowserPaneState extends State<BrowserPane>
       );
     }
 
-    final double aspect = store.frameWidth / math.max(1, store.frameHeight);
-    final bool allowPinchZoom =
-        widget.isMobileLayout &&
-        (tab?.viewportMode ?? BrowserViewportMode.desktop) !=
-            BrowserViewportMode.mobile;
+    // Use the actual decoded image aspect ratio so a frame is never stretched
+    // or clipped during a viewport transition.
+    final double aspect = image.width / math.max(1, image.height);
 
     return Focus(
       focusNode: _viewportFocus,
@@ -1007,15 +1020,27 @@ class _BrowserPaneState extends State<BrowserPane>
             color: scheme.surfaceContainerLowest,
             child: LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
-                final Size fitted = _fitSize(
-                  Size(constraints.maxWidth, constraints.maxHeight),
-                  aspect,
+                final Size viewportSize = Size(
+                  constraints.maxWidth,
+                  constraints.maxHeight,
                 );
-                Offset toPageCoords(Offset local) {
+                final Size fitted = _fitSize(viewportSize, aspect);
+                final Offset fittedOrigin = Offset(
+                  (viewportSize.width - fitted.width) / 2,
+                  (viewportSize.height - fitted.height) / 2,
+                );
+
+                // Maps a screen-space coordinate inside the viewport (accounting
+                // for active pinch-zoom & pan) into exact remote page CSS pixels.
+                Offset screenToPageCoords(Offset viewportLocal) {
+                  final Offset unzoomed =
+                      (viewportLocal - _zoomOffset) / _zoomScale;
+                  final Offset inImage = unzoomed - fittedOrigin;
                   final double px =
-                      (local.dx / math.max(1, fitted.width)) * store.frameWidth;
+                      (inImage.dx / math.max(1, fitted.width)) *
+                      store.frameWidth;
                   final double py =
-                      (local.dy / math.max(1, fitted.height)) *
+                      (inImage.dy / math.max(1, fitted.height)) *
                       store.frameHeight;
                   return Offset(
                     px.clamp(0, store.frameWidth.toDouble()),
@@ -1023,125 +1048,181 @@ class _BrowserPaneState extends State<BrowserPane>
                   );
                 }
 
-                Widget surface = Center(
-                  child: SizedBox(
-                    width: fitted.width,
-                    height: fitted.height,
-                    child: Listener(
-                      onPointerSignal: (PointerSignalEvent signal) {
-                        if (offline || signal is! PointerScrollEvent) return;
-                        final Offset pagePos = toPageCoords(
-                          signal.localPosition,
+                final Matrix4 transform = Matrix4.identity()
+                  ..translateByDouble(_zoomOffset.dx, _zoomOffset.dy, 0, 1)
+                  ..scaleByDouble(_zoomScale, _zoomScale, 1, 1);
+
+                return Listener(
+                  onPointerSignal: (PointerSignalEvent signal) {
+                    if (offline || signal is! PointerScrollEvent) return;
+                    final Offset pagePos = screenToPageCoords(
+                      signal.localPosition,
+                    );
+                    _queueScroll(
+                      store,
+                      pagePos,
+                      signal.scrollDelta.dx,
+                      signal.scrollDelta.dy,
+                    );
+                  },
+                  child: GestureDetector(
+                    key: const Key('browser-viewport-gesture'),
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: (TapUpDetails details) {
+                      if (offline) return;
+                      _viewportFocus.requestFocus();
+                      _urlFocus.unfocus();
+                      final Offset p = screenToPageCoords(
+                        details.localPosition,
+                      );
+                      // Immediate local ripple feedback while the tap crosses
+                      // the relay round-trip.
+                      _ripplePagePoint = p;
+                      if (reduceMotion) {
+                        _rippleController.value = 1.0;
+                      } else {
+                        _rippleController.forward(from: 0);
+                      }
+                      unawaited(
+                        store
+                            .sendPointer(kind: 'tap', x: p.dx, y: p.dy)
+                            .catchError((Object _) {}),
+                      );
+                    },
+                    onLongPressStart: (LongPressStartDetails details) {
+                      if (offline) return;
+                      final Offset p = screenToPageCoords(
+                        details.localPosition,
+                      );
+                      unawaited(
+                        store
+                            .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
+                            .catchError((Object _) {}),
+                      );
+                    },
+                    onScaleStart: (ScaleStartDetails details) {
+                      _gestureStartScale = _zoomScale;
+                      _gestureStartOffset = _zoomOffset;
+                      _gestureStartFocal = details.localFocalPoint;
+                      _gestureWasPinch = details.pointerCount >= 2;
+                    },
+                    onScaleUpdate: (ScaleUpdateDetails details) {
+                      if (offline) return;
+                      final bool isPinch =
+                          details.pointerCount >= 2 ||
+                          (details.scale - 1.0).abs() > 0.01;
+                      if (isPinch) {
+                        _gestureWasPinch = true;
+                        final double nextScale =
+                            (_gestureStartScale * details.scale).clamp(
+                              1.0,
+                              4.0,
+                            );
+                        // Keep the content point under the fingers anchored.
+                        final Offset contentFocal =
+                            (_gestureStartFocal - _gestureStartOffset) /
+                            _gestureStartScale;
+                        final Offset rawOffset =
+                            details.localFocalPoint - contentFocal * nextScale;
+                        final Offset clamped = _clampZoomOffset(
+                          rawOffset,
+                          nextScale,
+                          viewportSize,
                         );
+                        setState(() {
+                          _zoomScale = nextScale;
+                          _zoomOffset = clamped;
+                        });
+                        return;
+                      }
+
+                      // Single-finger drag: pan smoothly when zoomed in; scroll
+                      // the remote page when at 1.0x.
+                      if (_zoomScale > 1.02) {
+                        if (_gestureWasPinch) {
+                          // Re-anchor smoothly if a finger lifted mid-pinch.
+                          _gestureWasPinch = false;
+                          _gestureStartOffset = _zoomOffset;
+                          _gestureStartFocal = details.localFocalPoint;
+                          return;
+                        }
+                        final Offset nextOffset = _clampZoomOffset(
+                          _zoomOffset + details.focalPointDelta,
+                          _zoomScale,
+                          viewportSize,
+                        );
+                        if (nextOffset != _zoomOffset) {
+                          setState(() => _zoomOffset = nextOffset);
+                        }
+                      } else if (!_gestureWasPinch) {
+                        final Offset delta = details.focalPointDelta;
+                        if (delta == Offset.zero) return;
+                        final Offset pagePos = screenToPageCoords(
+                          details.localFocalPoint,
+                        );
+                        // Natural touch scroll direction: drag up scrolls down.
                         _queueScroll(
                           store,
                           pagePos,
-                          signal.scrollDelta.dx,
-                          signal.scrollDelta.dy,
+                          -delta.dx * 1.4,
+                          -delta.dy * 1.4,
                         );
-                      },
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTapUp: (TapUpDetails details) {
-                          if (offline) return;
-                          _viewportFocus.requestFocus();
-                          _urlFocus.unfocus();
-                          final Offset p = toPageCoords(details.localPosition);
-                          // Immediate local ripple feedback while the tap crosses
-                          // the relay round-trip.
-                          _ripplePagePoint = p;
-                          if (reduceMotion) {
-                            _rippleController.value = 1.0;
-                          } else {
-                            _rippleController.forward(from: 0);
-                          }
-                          unawaited(
-                            store
-                                .sendPointer(kind: 'tap', x: p.dx, y: p.dy)
-                                .catchError((Object _) {}),
-                          );
-                        },
-                        onLongPressStart: (LongPressStartDetails details) {
-                          if (offline) return;
-                          final Offset p = toPageCoords(details.localPosition);
-                          unawaited(
-                            store
-                                .sendPointer(
-                                  kind: 'contextMenu',
-                                  x: p.dx,
-                                  y: p.dy,
-                                )
-                                .catchError((Object _) {}),
-                          );
-                        },
-                        onPanUpdate:
-                            (!allowPinchZoom || _currentScale <= 1.05)
-                            ? (DragUpdateDetails details) {
-                                if (offline) return;
-                                final Offset p = toPageCoords(
-                                  details.localPosition,
-                                );
-                                // Natural touch scroll direction: drag up scrolls down.
-                                _queueScroll(
-                                  store,
-                                  p,
-                                  -details.delta.dx * 1.4,
-                                  -details.delta.dy * 1.4,
-                                );
-                              }
-                            : null,
-                        child: RepaintBoundary(
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              RawImage(
-                                image: image,
-                                fit: BoxFit.fill,
-                                filterQuality: FilterQuality.medium,
-                              ),
-                              if (_ripplePagePoint != null && !offline)
-                                CustomPaint(
-                                  painter: _AgentRipplePainter(
-                                    progress: _rippleController,
-                                    pagePoint: _ripplePagePoint!,
-                                    pageSize: Size(
-                                      store.frameWidth.toDouble(),
-                                      store.frameHeight.toDouble(),
-                                    ),
-                                    color: scheme.primary,
+                      }
+                    },
+                    onScaleEnd: (_) {
+                      _gestureWasPinch = false;
+                      if (_zoomScale <= 1.03 &&
+                          (_zoomScale != 1.0 || _zoomOffset != Offset.zero)) {
+                        _resetZoom();
+                      }
+                    },
+                    child: ClipRect(
+                      child: Transform(
+                        transform: transform,
+                        child: Center(
+                          child: SizedBox(
+                            width: fitted.width,
+                            height: fitted.height,
+                            child: RepaintBoundary(
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: <Widget>[
+                                  RawImage(
+                                    image: image,
+                                    fit: BoxFit.fill,
+                                    filterQuality: FilterQuality.medium,
                                   ),
-                                ),
-                            ],
+                                  if (_ripplePagePoint != null && !offline)
+                                    CustomPaint(
+                                      painter: _AgentRipplePainter(
+                                        progress: _rippleController,
+                                        pagePoint: _ripplePagePoint!,
+                                        pageSize: Size(
+                                          store.frameWidth.toDouble(),
+                                          store.frameHeight.toDouble(),
+                                        ),
+                                        color: scheme.primary,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                 );
-
-                if (allowPinchZoom) {
-                  surface = InteractiveViewer(
-                    transformationController: _transformController,
-                    minScale: 1.0,
-                    maxScale: 4.0,
-                    panEnabled: _currentScale > 1.05,
-                    child: surface,
-                  );
-                }
-
-                return surface;
               },
             ),
           ),
-          if (allowPinchZoom && _currentScale > 1.05)
+          if (_zoomScale > 1.03)
             Positioned(
               right: 12,
               bottom: 12,
               child: FilledButton.tonal(
                 key: const Key('browser-reset-zoom'),
-                onPressed: () {
-                  _transformController.value = Matrix4.identity();
-                },
+                onPressed: _resetZoom,
                 style: FilledButton.styleFrom(
                   visualDensity: VisualDensity.compact,
                   padding: const EdgeInsets.symmetric(
@@ -1149,7 +1230,7 @@ class _BrowserPaneState extends State<BrowserPane>
                     vertical: 4,
                   ),
                 ),
-                child: Text('${_currentScale.toStringAsFixed(1)}× · Reset'),
+                child: Text('${_zoomScale.toStringAsFixed(1)}× · Reset'),
               ),
             ),
           if (offline)

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../scope.dart';
+import '../state/browser_store.dart';
 import '../state/notes_store.dart';
 import '../state/settings_store.dart';
 import '../theme.dart';
@@ -620,57 +621,61 @@ class _ShellState extends State<_Shell> {
           kTouchSlop / 2,
         );
         final bool keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
-        return TouchSlop(
-          slop: kTouchSlop,
-          child: Scaffold(
-            key: _narrowScaffoldKey,
-            // Let a right swipe reveal navigation from anywhere in the session.
-            drawerEdgeDragWidth: constraints.maxWidth,
-            appBar: flutterTopBar
-                ? AppBar(
-                    titleSpacing: 4,
-                    leading: IconButton(
-                      tooltip: 'Open navigation menu',
-                      icon: const Icon(Icons.menu),
-                      onPressed: () =>
-                          _narrowScaffoldKey.currentState?.openDrawer(),
+        final BrowserStore browserStore = AppScope.of(context).browser;
+        return ListenableBuilder(
+          listenable: browserStore,
+          builder: (BuildContext context, Widget? _) {
+            final String? browserDaemonId = browserStore.openDaemonId;
+            final bool browserOpen = browserDaemonId != null;
+            return TouchSlop(
+              slop: kTouchSlop,
+              child: Scaffold(
+                key: _narrowScaffoldKey,
+                // Disable full-screen drawer drag while the browser is open so
+                // horizontal scrolling, panning, and pinch-zoom never fight the
+                // SpeedDial navigation drawer.
+                drawerEnableOpenDragGesture: !browserOpen,
+                drawerEdgeDragWidth: browserOpen ? 0 : constraints.maxWidth,
+                appBar: flutterTopBar
+                    ? AppBar(
+                        titleSpacing: 4,
+                        leading: IconButton(
+                          tooltip: 'Open navigation menu',
+                          icon: const Icon(Icons.menu),
+                          onPressed: () =>
+                              _narrowScaffoldKey.currentState?.openDrawer(),
+                        ),
+                        title: const _TopBarTitle(expandable: true),
+                        actions: <Widget>[
+                          const _DaemonStatusChip(),
+                          _BrowserButton(
+                            compact: true,
+                            onPressed: () => _openOrToggleBrowser(context),
+                          ),
+                          const _ThemeModeButton(),
+                          IconButton(
+                            tooltip: 'Open notes',
+                            visualDensity: VisualDensity.compact,
+                            icon: const _NotesIcon(),
+                            onPressed: () => _openRightSheet(context),
+                          ),
+                        ],
+                      )
+                    : null,
+                // The drawer surface extends under the status bar; only its
+                // content is padded down.
+                drawer: Drawer(
+                  child: SafeArea(
+                    bottom: false,
+                    left: false,
+                    right: false,
+                    child: TouchSlop(
+                      slop: deviceSlop,
+                      child: LeftRail(onSessionCreated: _onSessionCreated),
                     ),
-                    title: const _TopBarTitle(expandable: true),
-                    actions: <Widget>[
-                      const _DaemonStatusChip(),
-                      _BrowserButton(
-                        compact: true,
-                        onPressed: () => _openOrToggleBrowser(context),
-                      ),
-                      const _ThemeModeButton(),
-                      IconButton(
-                        tooltip: 'Open notes',
-                        visualDensity: VisualDensity.compact,
-                        icon: const _NotesIcon(),
-                        onPressed: () => _openRightSheet(context),
-                      ),
-                    ],
-                  )
-                : null,
-            // The drawer surface extends under the status bar; only its
-            // content is padded down.
-            drawer: Drawer(
-              child: SafeArea(
-                bottom: false,
-                left: false,
-                right: false,
-                child: TouchSlop(
-                  slop: deviceSlop,
-                  child: LeftRail(onSessionCreated: _onSessionCreated),
+                  ),
                 ),
-              ),
-            ),
-            body: ListenableBuilder(
-              listenable: AppScope.of(context).browser,
-              builder: (BuildContext context, Widget? _) {
-                final AppData data = AppScope.of(context);
-                final String? browserDaemonId = data.browser.openDaemonId;
-                return Stack(
+                body: Stack(
                   fit: StackFit.expand,
                   children: <Widget>[
                     TouchSlop(
@@ -690,7 +695,7 @@ class _ShellState extends State<_Shell> {
                         canPop: false,
                         onPopInvokedWithResult: (bool didPop, Object? _) {
                           if (!didPop) {
-                            unawaited(data.browser.closeBrowser());
+                            unawaited(browserStore.closeBrowser());
                           }
                         },
                         child: BrowserPane(
@@ -702,10 +707,10 @@ class _ShellState extends State<_Shell> {
                         ),
                       ),
                   ],
-                );
-              },
-            ),
-          ),
+                ),
+              ),
+            );
+          },
         );
       },
     );
