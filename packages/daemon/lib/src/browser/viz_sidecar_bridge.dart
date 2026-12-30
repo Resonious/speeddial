@@ -27,6 +27,12 @@ class VizCompositorSubscriber {
   final void Function(BrowserSceneCommit scene) onScene;
   final void Function(String targetId, List<String> tileIds)? onTilesEvict;
   final Set<String> knownTileIds = <String>{};
+
+  // Conflated 1-slot scene mailbox so slow cellular/relay links never queue
+  // hundreds of stale intermediate tiles during fast flings.
+  BrowserSceneCommit? pendingScene;
+  bool waitingAck = false;
+  DateTime lastSentAt = DateTime.fromMillisecondsSinceEpoch(0);
 }
 
 /// Manages one `speeddial-viz-sidecar` subprocess + JSONL Unix socket stream.
@@ -163,10 +169,20 @@ class VizSidecarBridge {
     _subscribers[subscriber.clientId] = subscriber;
     final BrowserSceneCommit? latest = _latestScene;
     if (latest != null) {
-      _deliverSceneToSubscriber(subscriber, latest, subscriber.targetId);
+      _enqueueSceneForSubscriber(subscriber, latest);
     } else {
       requestSync();
     }
+  }
+
+  /// Releases the next conflated scene (and only its referenced missing tiles)
+  /// for [clientId].
+  void ackScene(String clientId, int seq) {
+    if (_disposed) return;
+    final VizCompositorSubscriber? sub = _subscribers[clientId];
+    if (sub == null) return;
+    sub.waitingAck = false;
+    _tryFlushSubscriber(sub);
   }
 
   /// Removes a client from compositor fan-out (all tabs or a specific tab).
@@ -286,7 +302,7 @@ class VizSidecarBridge {
       for (final VizCompositorSubscriber sub
           in _subscribers.values.toList(growable: false)) {
         if (sub.targetId == effectiveTarget) {
-          _deliverSceneToSubscriber(sub, scene, effectiveTarget);
+          _enqueueSceneForSubscriber(sub, scene);
         }
       }
     }
@@ -311,6 +327,31 @@ class VizSidecarBridge {
         }
       }
     }
+  }
+
+  void _enqueueSceneForSubscriber(
+    VizCompositorSubscriber sub,
+    BrowserSceneCommit scene,
+  ) {
+    sub.pendingScene = scene;
+    _tryFlushSubscriber(sub);
+  }
+
+  void _tryFlushSubscriber(VizCompositorSubscriber sub) {
+    if (_disposed) return;
+    final BrowserSceneCommit? scene = sub.pendingScene;
+    if (scene == null) return;
+    final DateTime now = DateTime.now();
+    // Safety valve: if a client doesn't send `browser.compositor.ack` (e.g.
+    // older client or dropped packet), recover automatically after 2 seconds.
+    if (sub.waitingAck &&
+        now.difference(sub.lastSentAt) < const Duration(seconds: 2)) {
+      return;
+    }
+    sub.pendingScene = null;
+    sub.waitingAck = true;
+    sub.lastSentAt = now;
+    _deliverSceneToSubscriber(sub, scene, sub.targetId);
   }
 
   void _deliverSceneToSubscriber(

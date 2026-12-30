@@ -76,6 +76,8 @@ class BrowserStore extends ChangeNotifier {
   final LinkedHashMap<String, ui.Image> _tileCache =
       LinkedHashMap<String, ui.Image>();
   int _tileEpoch = 0;
+  int _inFlightTileDecodes = 0;
+  ({String daemonId, String targetId, int seq})? _pendingSceneAck;
 
   BrowserInputFocus? _inputFocus;
   BrowserDialog? _pendingDialog;
@@ -708,6 +710,12 @@ class BrowserStore extends ChangeNotifier {
         _frameWidth = math.max(1, scene.viewportWidth);
         _frameHeight = math.max(1, scene.viewportHeight);
         _frameCrisp = true;
+        _pendingSceneAck = (
+          daemonId: daemonId,
+          targetId: scene.targetId,
+          seq: scene.seq,
+        );
+        _tryFlushSceneAck();
         _notify();
       }),
       client.browserTilesEvicted.listen(
@@ -862,6 +870,7 @@ class BrowserStore extends ChangeNotifier {
 
   Future<void> _decodeTile(String daemonId, BrowserTile tile) async {
     final int epoch = _tileEpoch;
+    _inFlightTileDecodes++;
     try {
       final Uint8List bytes = base64Decode(tile.data);
       final Completer<ui.Image> decoded = Completer<ui.Image>();
@@ -891,11 +900,36 @@ class BrowserStore extends ChangeNotifier {
       _notify();
     } on Object {
       // Ignore corrupt/cancelled tile decode.
+    } finally {
+      _inFlightTileDecodes = math.max(0, _inFlightTileDecodes - 1);
+      _tryFlushSceneAck();
+    }
+  }
+
+  void _tryFlushSceneAck() {
+    if (_disposed || _inFlightTileDecodes > 0) return;
+    final ({String daemonId, String targetId, int seq})? pending =
+        _pendingSceneAck;
+    if (pending == null) return;
+    _pendingSceneAck = null;
+    if (_openDaemonId != pending.daemonId ||
+        _activeTargetId != pending.targetId) {
+      return;
+    }
+    try {
+      _clientFor(pending.daemonId).browserCompositorAck(
+        pending.targetId,
+        pending.seq,
+      );
+    } on Object {
+      // Best-effort ack.
     }
   }
 
   void _clearCompositorState() {
     _tileEpoch++;
+    _inFlightTileDecodes = 0;
+    _pendingSceneAck = null;
     _compositorActive = false;
     _currentScene = null;
     for (final ui.Image image in _tileCache.values) {

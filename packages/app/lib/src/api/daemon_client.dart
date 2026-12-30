@@ -676,6 +676,8 @@ abstract class DaemonClient {
     double? pageScale,
   });
 
+  void browserCompositorAck(String targetId, int seq);
+
   void browserCompositorEvict(String targetId, List<String> tileIds);
 
   Future<void> browserUnsubscribe({String? targetId});

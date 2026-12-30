@@ -3296,6 +3296,9 @@ class FakeDaemonClient implements DaemonClient {
   }
 
   @override
+  void browserCompositorAck(String targetId, int seq) {}
+
+  @override
   void browserCompositorEvict(String targetId, List<String> tileIds) {}
 
   @override

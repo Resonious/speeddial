@@ -158,6 +158,7 @@ const List<String> _kProtocolMethods = <String>[
   'browser.subscribe',
   'browser.compositor.subscribe',
   'browser.compositor.scroll',
+  'browser.compositor.ack',
   'browser.compositor.evict',
   'browser.unsubscribe',
   'browser.ackFrame',
@@ -1113,6 +1114,7 @@ class SpeedDialServer {
         params,
       ),
       'browser.compositor.scroll' => _browserCompositorScroll(params),
+      'browser.compositor.ack' => _browserCompositorAck(client, params),
       'browser.compositor.evict' => _browserCompositorEvict(client, params),
       'browser.unsubscribe' => _browserUnsubscribe(client, params),
       'browser.ackFrame' => _browserAckFrame(client, params),
@@ -4317,6 +4319,23 @@ class SpeedDialServer {
       scrollX: rawX.toDouble(),
       scrollY: rawY.toDouble(),
       pageScale: (params['pageScale'] as num?)?.toDouble(),
+    );
+    return <String, Object?>{};
+  }
+
+  Object? _browserCompositorAck(_Client client, Map<String, Object?> params) {
+    final String targetId = _requiredString(params, 'targetId');
+    final int? seq = _optionalInt(params, 'seq');
+    if (seq == null) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: seq',
+      );
+    }
+    _browser.ackCompositorScene(
+      clientId: client.id,
+      targetId: targetId,
+      seq: seq,
     );
     return <String, Object?>{};
   }

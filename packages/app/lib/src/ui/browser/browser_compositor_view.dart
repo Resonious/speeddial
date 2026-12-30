@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -41,6 +42,8 @@ class BrowserCompositorController extends ChangeNotifier {
   double _scrollY = 0;
   double _maxScrollX = 0;
   double _maxScrollY = 0;
+  double _viewportWidth = kBrowserDefaultDesktopWidth.toDouble();
+  double _viewportHeight = kBrowserDefaultDesktopHeight.toDouble();
   double _zoomScale = 1.0;
   Offset _zoomOffset = Offset.zero;
   double _lastSyncedScale = 1.0;
@@ -53,7 +56,13 @@ class BrowserCompositorController extends ChangeNotifier {
   Simulation? _flingSimX;
   Simulation? _flingSimY;
   double _flingElapsedSeconds = 0;
+  double? _flingTargetX;
+  double? _flingTargetY;
+  double? _flingPrefetchedX;
+  double? _flingPrefetchedY;
   Timer? _syncTimer;
+  DateTime _lastSyncSentAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
   double _pendingVelX = 0;
   double _pendingVelY = 0;
   bool _disposed = false;
@@ -75,9 +84,11 @@ class BrowserCompositorController extends ChangeNotifier {
     }
   }
 
-  /// Reconciles local bounds and (when idle) server-committed scroll offset
-  /// with an incoming [BrowserSceneCommit].
+  /// Reconciles local bounds and (when idle and past the in-flight sync grace
+  /// window) server-committed scroll offset with an incoming [BrowserSceneCommit].
   void syncScene(BrowserSceneCommit scene) {
+    _viewportWidth = math.max(1, scene.viewportWidth).toDouble();
+    _viewportHeight = math.max(1, scene.viewportHeight).toDouble();
     final BrowserScrollNode? root = scene.rootScrollNode;
     if (root == null) return;
     _maxScrollX = math.max(0, root.maxScrollX);
@@ -86,8 +97,17 @@ class BrowserCompositorController extends ChangeNotifier {
     double nextX = _scrollX;
     double nextY = _scrollY;
     if (!isInteracting) {
-      nextX = root.scrollX;
-      nextY = root.scrollY;
+      final bool serverCaughtUp =
+          (root.scrollX - _scrollX).abs() <= 2.5 &&
+          (root.scrollY - _scrollY).abs() <= 2.5;
+      if (serverCaughtUp) {
+        _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
+        nextX = root.scrollX;
+        nextY = root.scrollY;
+      } else if (DateTime.now().isAfter(_scrollGraceUntil)) {
+        nextX = root.scrollX;
+        nextY = root.scrollY;
+      }
     }
     nextX = nextX.clamp(0.0, _maxScrollX);
     nextY = nextY.clamp(0.0, _maxScrollY);
@@ -111,6 +131,7 @@ class BrowserCompositorController extends ChangeNotifier {
     _zoomScale = 1.0;
     _zoomOffset = Offset.zero;
     _lastSyncedScale = 1.0;
+    _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
     notifyListeners();
   }
 
@@ -180,6 +201,7 @@ class BrowserCompositorController extends ChangeNotifier {
     _pendingVelX = velocityX;
     _pendingVelY = velocityY;
     if (moved) {
+      _bumpScrollGrace();
       notifyListeners();
     }
     if (immediateSync) {
@@ -192,6 +214,7 @@ class BrowserCompositorController extends ChangeNotifier {
   void endDrag({required double velocityX, required double velocityY}) {
     _dragging = false;
     if (_offline) return;
+    _bumpScrollGrace();
 
     final bool canFlingX =
         !_reduceMotion && _maxScrollX > 0 && velocityX.abs() > 80;
@@ -218,10 +241,68 @@ class BrowserCompositorController extends ChangeNotifier {
           )
         : null;
     _flingElapsedSeconds = 0;
+
+    // Pre-scroll Chromium directly toward the fling's landing position so
+    // destination tiles rasterize and stream while the fling decelerates,
+    // instead of flooding cellular links with 20 dead intermediate frames.
+    final double finalX = (_flingSimX?.x(3.0) ?? _scrollX).clamp(
+      0.0,
+      _maxScrollX,
+    );
+    final double finalY = (_flingSimY?.x(3.0) ?? _scrollY).clamp(
+      0.0,
+      _maxScrollY,
+    );
+    _flingTargetX = finalX;
+    _flingTargetY = finalY;
+    _dispatchFlingLookahead(
+      currentX: _scrollX,
+      currentY: _scrollY,
+      velocityX: velocityX,
+      velocityY: velocityY,
+    );
+
     _flingTicker ??= _vsync.createTicker(_onFlingTick);
     if (!_flingTicker!.isActive) {
       _flingTicker!.start();
     }
+  }
+
+  void _dispatchFlingLookahead({
+    required double currentX,
+    required double currentY,
+    required double velocityX,
+    required double velocityY,
+  }) {
+    final double finalX = _flingTargetX ?? currentX;
+    final double finalY = _flingTargetY ?? currentY;
+    final double maxStepX = math.max(240, _viewportWidth * 1.15);
+    final double maxStepY = math.max(320, _viewportHeight * 1.15);
+    final double stepX = (finalX - currentX).abs() <= maxStepX
+        ? finalX
+        : (currentX + (finalX > currentX ? maxStepX : -maxStepX)).clamp(
+            0.0,
+            _maxScrollX,
+          );
+    final double stepY = (finalY - currentY).abs() <= maxStepY
+        ? finalY
+        : (currentY + (finalY > currentY ? maxStepY : -maxStepY)).clamp(
+            0.0,
+            _maxScrollY,
+          );
+    _flingPrefetchedX = stepX;
+    _flingPrefetchedY = stepY;
+    _lastSyncSentAt = DateTime.now();
+    _syncTimer?.cancel();
+    _syncTimer = null;
+    onScrollSync(
+      scrollNodeId: 0,
+      scrollX: stepX,
+      scrollY: stepY,
+      velocityX: velocityX,
+      velocityY: velocityY,
+      phase: 'update',
+    );
   }
 
   void _onFlingTick(Duration elapsed) {
@@ -268,8 +349,28 @@ class BrowserCompositorController extends ChangeNotifier {
     _pendingVelX = vx;
     _pendingVelY = vy;
     if (moved) {
+      _bumpScrollGrace();
       notifyListeners();
-      _scheduleSync();
+      // For huge multi-viewport flings, advance the pre-scroll target once the
+      // local viewport approaches the previous lookahead window.
+      final double prefY = _flingPrefetchedY ?? nextY;
+      final double finalY = _flingTargetY ?? nextY;
+      final double prefX = _flingPrefetchedX ?? nextX;
+      final double finalX = _flingTargetX ?? nextX;
+      final bool needMoreY =
+          (finalY - prefY).abs() > 20 &&
+          (nextY - prefY).abs() < _viewportHeight * 0.55;
+      final bool needMoreX =
+          (finalX - prefX).abs() > 20 &&
+          (nextX - prefX).abs() < _viewportWidth * 0.55;
+      if (needMoreY || needMoreX) {
+        _dispatchFlingLookahead(
+          currentX: nextX,
+          currentY: nextY,
+          velocityX: vx,
+          velocityY: vy,
+        );
+      }
     }
 
     if (!active) {
@@ -281,14 +382,39 @@ class BrowserCompositorController extends ChangeNotifier {
     _flingTicker?.stop();
     _flingSimX = null;
     _flingSimY = null;
+    final double? prefX = _flingPrefetchedX;
+    final double? prefY = _flingPrefetchedY;
+    _flingTargetX = null;
+    _flingTargetY = null;
+    _flingPrefetchedX = null;
+    _flingPrefetchedY = null;
     if (sendEnd && !_offline) {
-      _flushSync(phase: 'end');
+      _bumpScrollGrace();
+      // Skip redundant final sync if pre-scroll already landed on exact offset.
+      if (prefX == null ||
+          prefY == null ||
+          (prefX - _scrollX).abs() > 2.0 ||
+          (prefY - _scrollY).abs() > 2.0) {
+        _flushSync(phase: 'end');
+      }
     }
   }
 
+  void _bumpScrollGrace() {
+    _scrollGraceUntil = DateTime.now().add(const Duration(milliseconds: 600));
+  }
+
   void _scheduleSync() {
+    final DateTime now = DateTime.now();
+    // Leading-edge 0ms dispatch so finger drags start scrolling Chromium
+    // immediately, followed by a 24ms coalesced trailing window.
+    if (_syncTimer == null &&
+        now.difference(_lastSyncSentAt) >= const Duration(milliseconds: 24)) {
+      _flushSync(phase: 'update');
+      return;
+    }
     if (_syncTimer != null) return;
-    _syncTimer = Timer(const Duration(milliseconds: 32), () {
+    _syncTimer = Timer(const Duration(milliseconds: 24), () {
       _syncTimer = null;
       _flushSync(phase: 'update');
     });
@@ -298,6 +424,7 @@ class BrowserCompositorController extends ChangeNotifier {
     _syncTimer?.cancel();
     _syncTimer = null;
     if (_disposed || _offline) return;
+    _lastSyncSentAt = DateTime.now();
     onScrollSync(
       scrollNodeId: 0,
       scrollX: _scrollX,
@@ -360,6 +487,13 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   late final BrowserCompositorController _controller;
 
   String? _lastTargetId;
+  String? _lastTabUrl;
+  int _lastVpW = 0;
+  int _lastVpH = 0;
+  int _lastRecordedSeq = -1;
+  final LinkedHashMap<String, _CachedDocQuad> _underlayQuads =
+      LinkedHashMap<String, _CachedDocQuad>();
+  static const int _kMaxUnderlayQuads = 96;
   double _gestureStartScale = 1.0;
   Offset _gestureStartOffset = Offset.zero;
   Offset _gestureStartFocal = Offset.zero;
@@ -404,9 +538,11 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
       offline: widget.offline,
     );
     _lastTargetId = widget.store.activeTargetId;
+    _lastTabUrl = widget.store.activeTab?.url;
     final BrowserSceneCommit? initial = widget.store.currentScene;
     if (initial != null) {
       _controller.syncScene(initial);
+      _recordUnderlayScene(initial);
     }
     widget.store.addListener(_onStoreChanged);
   }
@@ -433,13 +569,69 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
 
   void _onStoreChanged() {
     if (!mounted) return;
+    final String? tabUrl = widget.store.activeTab?.url;
     if (_lastTargetId != widget.store.activeTargetId) {
       _lastTargetId = widget.store.activeTargetId;
+      _lastTabUrl = tabUrl;
+      _clearUnderlay();
       _controller.reset();
+    } else if (_lastTabUrl != tabUrl) {
+      _lastTabUrl = tabUrl;
+      _clearUnderlay();
     }
     final BrowserSceneCommit? scene = widget.store.currentScene;
     if (scene != null) {
       _controller.syncScene(scene);
+      _recordUnderlayScene(scene);
+    }
+  }
+
+  void _clearUnderlay() {
+    _underlayQuads.clear();
+    _lastRecordedSeq = -1;
+    _lastVpW = 0;
+    _lastVpH = 0;
+  }
+
+  void _recordUnderlayScene(BrowserSceneCommit scene) {
+    if (scene.viewportWidth != _lastVpW || scene.viewportHeight != _lastVpH) {
+      _underlayQuads.clear();
+      _lastVpW = scene.viewportWidth;
+      _lastVpH = scene.viewportHeight;
+    }
+    if (scene.seq == _lastRecordedSeq) return;
+    _lastRecordedSeq = scene.seq;
+    final BrowserScrollNode? root = scene.rootScrollNode;
+    final double sx = root?.scrollX ?? 0;
+    final double sy = root?.scrollY ?? 0;
+
+    for (final BrowserSceneQuad quad in scene.quads) {
+      if (quad.kind != 'tile' || quad.tileId == null || quad.scrollNodeId < 0) {
+        continue;
+      }
+      // Skip tiny/clipped UI fragments; cache real content tiles in document space.
+      if (quad.width < 48 || quad.height < 48) continue;
+      if (quad.clipX != null) continue;
+      final double docX = quad.x + sx;
+      final double docY = quad.y + sy;
+      final String cellKey =
+          '${(docX / 32).round()}_${(docY / 32).round()}_${(quad.width / 32).round()}_${(quad.height / 32).round()}';
+      _underlayQuads.remove(cellKey);
+      _underlayQuads[cellKey] = _CachedDocQuad(
+        tileId: quad.tileId!,
+        docX: docX,
+        docY: docY,
+        width: quad.width,
+        height: quad.height,
+        srcX: quad.srcX,
+        srcY: quad.srcY,
+        srcW: quad.srcW,
+        srcH: quad.srcH,
+        opacity: quad.opacity ?? 1.0,
+      );
+      while (_underlayQuads.length > _kMaxUnderlayQuads) {
+        _underlayQuads.remove(_underlayQuads.keys.first);
+      }
     }
   }
 
@@ -811,6 +1003,7 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                               painter: BrowserCompositorPainter(
                                 store: widget.store,
                                 controller: _controller,
+                                underlayQuads: _underlayQuads,
                               ),
                             ),
                             if (widget.overlay != null) widget.overlay!,
@@ -864,17 +1057,46 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   }
 }
 
+class _CachedDocQuad {
+  const _CachedDocQuad({
+    required this.tileId,
+    required this.docX,
+    required this.docY,
+    required this.width,
+    required this.height,
+    this.srcX,
+    this.srcY,
+    this.srcW,
+    this.srcH,
+    this.opacity = 1.0,
+  });
+
+  final String tileId;
+  final double docX;
+  final double docY;
+  final double width;
+  final double height;
+  final double? srcX;
+  final double? srcY;
+  final double? srcW;
+  final double? srcH;
+  final double opacity;
+}
+
 /// Paints a [BrowserSceneCommit] directly onto Impeller's [Canvas] using
-/// cached GPU [ui.Image] tiles, exact source sub-rects, clip rects, and
-/// 120fps delta-predicted local scroll offsets.
+/// cached GPU [ui.Image] tiles, exact source sub-rects, clip rects, a
+/// document-space tile underlay (for instant back-scroll / fling continuity),
+/// and 120fps delta-predicted local scroll offsets.
 class BrowserCompositorPainter extends CustomPainter {
   BrowserCompositorPainter({
     required this.store,
     required this.controller,
+    required this.underlayQuads,
   }) : super(repaint: Listenable.merge(<Listenable>[store, controller]));
 
   final BrowserStore store;
   final BrowserCompositorController controller;
+  final LinkedHashMap<String, _CachedDocQuad> underlayQuads;
 
   final Paint _bgPaint = Paint()..style = PaintingStyle.fill;
   final Paint _solidPaint = Paint()..style = PaintingStyle.fill;
@@ -903,6 +1125,54 @@ class BrowserCompositorPainter extends CustomPainter {
     canvas.drawRect(Offset.zero & size, _bgPaint);
 
     int drawnTiles = 0;
+
+    // 1. Document-space tile underlay: keeps previously seen regions visible at
+    //    120fps during flings and back-scrolls before Chromium re-commits them.
+    if (underlayQuads.isNotEmpty) {
+      final double scrollX = controller.scrollX;
+      final double scrollY = controller.scrollY;
+      for (final _CachedDocQuad cached in underlayQuads.values) {
+        final double ux = cached.docX - scrollX;
+        final double uy = cached.docY - scrollY;
+        if (ux + cached.width <= 0 ||
+            uy + cached.height <= 0 ||
+            ux >= vpW ||
+            uy >= vpH) {
+          continue;
+        }
+        final ui.Image? tile = store.tileImage(cached.tileId);
+        if (tile == null) continue;
+        final double tw = tile.width.toDouble();
+        final double th = tile.height.toDouble();
+        final Rect src =
+            (cached.srcX != null &&
+                cached.srcY != null &&
+                cached.srcW != null &&
+                cached.srcH != null &&
+                cached.srcW! > 0 &&
+                cached.srcH! > 0)
+            ? Rect.fromLTWH(
+                cached.srcX!.clamp(0, tw),
+                cached.srcY!.clamp(0, th),
+                cached.srcW!.clamp(0, tw),
+                cached.srcH!.clamp(0, th),
+              )
+            : Rect.fromLTWH(0, 0, tw, th);
+        final Rect dst = Rect.fromLTWH(
+          ux * scaleX,
+          uy * scaleY,
+          cached.width * scaleX,
+          cached.height * scaleY,
+        );
+        _tilePaint.color = cached.opacity < 0.999
+            ? Color.fromRGBO(255, 255, 255, cached.opacity)
+            : const Color(0xFFFFFFFF);
+        canvas.drawImageRect(tile, src, dst, _tilePaint);
+        drawnTiles++;
+      }
+    }
+
+    // 2. Current authoritative Chromium viz scene quads on top.
     for (final BrowserSceneQuad quad in scene.quads) {
       final double dx = quad.scrollNodeId >= 0 ? quad.x - deltaX : quad.x;
       final double dy = quad.scrollNodeId >= 0 ? quad.y - deltaY : quad.y;

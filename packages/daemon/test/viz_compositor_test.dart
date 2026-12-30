@@ -86,7 +86,8 @@ void main() {
     expect(c1Scenes, hasLength(1));
     expect(c1Scenes.single.targetId, 'tab-A');
 
-    // Second identical scene should NOT re-send v_tile1 to c1.
+    // While waiting for ack, seq 2 and seq 3 coalesce into a 1-slot mailbox so
+    // slow cellular links never queue dead intermediate scenes.
     lines.add(
       jsonEncode(<String, Object?>{
         'jsonrpc': '2.0',
@@ -110,11 +111,40 @@ void main() {
         ).toJson(),
       }),
     );
+    lines.add(
+      jsonEncode(<String, Object?>{
+        'jsonrpc': '2.0',
+        'method': 'browser.scene',
+        'params': const BrowserSceneCommit(
+          targetId: 'viz-0',
+          seq: 3,
+          viewportWidth: 390,
+          viewportHeight: 720,
+          quads: <BrowserSceneQuad>[
+            BrowserSceneQuad(
+              kind: 'tile',
+              tileId: 'v_tile1',
+              scrollNodeId: 0,
+              x: 0,
+              y: 0,
+              width: 64,
+              height: 64,
+            ),
+          ],
+        ).toJson(),
+      }),
+    );
     await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(c1Scenes, hasLength(1));
+
+    // Acking seq 1 flushes ONLY the freshest conflated scene (seq 3) and does
+    // NOT re-send already-known v_tile1.
+    bridge.ackScene('c1', 1);
     expect(c1Tiles, hasLength(1));
     expect(c1Scenes, hasLength(2));
+    expect(c1Scenes.last.seq, 3);
 
-    // Late joiner c2 gets immediate replay of tile + scene.
+    // Late joiner c2 gets immediate replay of tile + latest scene.
     final List<BrowserTile> c2Tiles = <BrowserTile>[];
     final List<BrowserSceneCommit> c2Scenes = <BrowserSceneCommit>[];
     bridge.subscribe(
@@ -128,15 +158,16 @@ void main() {
     expect(c2Tiles, hasLength(1));
     expect(c2Scenes, hasLength(1));
 
-    // Evicting v_tile1 on c1 causes next scene to re-upload it.
+    // Evicting v_tile1 on c1 and acking seq 3 causes seq 4 to re-upload it.
     bridge.reportClientEviction('c1', const <String>['v_tile1']);
+    bridge.ackScene('c1', 3);
     lines.add(
       jsonEncode(<String, Object?>{
         'jsonrpc': '2.0',
         'method': 'browser.scene',
         'params': const BrowserSceneCommit(
           targetId: 'viz-0',
-          seq: 3,
+          seq: 4,
           viewportWidth: 390,
           viewportHeight: 720,
           quads: <BrowserSceneQuad>[

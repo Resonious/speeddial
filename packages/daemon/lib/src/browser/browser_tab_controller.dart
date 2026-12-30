@@ -93,6 +93,9 @@ class BrowserTabController {
   bool _resyncingWindow = false;
   DateTime _lastWindowResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   Future<void> _inputQueue = Future<void>.value();
+  bool _scrollSyncInFlight = false;
+  ({int scrollNodeId, double scrollX, double scrollY, double? pageScale})?
+  _pendingScrollSync;
   bool _disposed = false;
 
   BrowserTab get tab => _tab;
@@ -291,8 +294,9 @@ class BrowserTabController {
     }
   }
 
-  /// Applies a coalesced scroll/zoom update from a 120fps compositor client so
-  /// Chromium scrolls smoothly and rasterizes newly exposed tiles via `viz`.
+  /// Applies a coalesced 1-slot latest-wins scroll/zoom update from a 120fps
+  /// compositor client so Chromium's main thread never queues stale scrollTo
+  /// calls while fast-scrolling.
   Future<void> syncCompositorScroll({
     required int scrollNodeId,
     required double scrollX,
@@ -300,19 +304,45 @@ class BrowserTabController {
     double? pageScale,
   }) async {
     if (_disposed) return;
-    if (scrollNodeId == 0) {
-      final double sx = scrollX.isFinite ? math.max(0, scrollX) : 0;
-      final double sy = scrollY.isFinite ? math.max(0, scrollY) : 0;
-      await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
-        'expression':
-            'window.scrollTo({left:${sx.toStringAsFixed(1)},top:${sy.toStringAsFixed(1)},behavior:"instant"})',
-        'silent': true,
-      });
-    }
-    if (pageScale != null && pageScale.isFinite) {
-      await _cdpCallSafe('Emulation.setPageScaleFactor', <String, Object?>{
-        'pageScaleFactor': pageScale.clamp(1.0, 4.0),
-      });
+    _pendingScrollSync = (
+      scrollNodeId: scrollNodeId,
+      scrollX: scrollX,
+      scrollY: scrollY,
+      pageScale: pageScale,
+    );
+    if (_scrollSyncInFlight) return;
+    _scrollSyncInFlight = true;
+    try {
+      while (!_disposed && _pendingScrollSync != null) {
+        final ({
+          int scrollNodeId,
+          double scrollX,
+          double scrollY,
+          double? pageScale,
+        })
+        next = _pendingScrollSync!;
+        _pendingScrollSync = null;
+        if (next.scrollNodeId == 0) {
+          final double sx = next.scrollX.isFinite
+              ? math.max(0, next.scrollX)
+              : 0;
+          final double sy = next.scrollY.isFinite
+              ? math.max(0, next.scrollY)
+              : 0;
+          await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
+            'expression':
+                'window.scrollTo({left:${sx.toStringAsFixed(1)},top:${sy.toStringAsFixed(1)},behavior:"instant"})',
+            'silent': true,
+          });
+        }
+        if (next.pageScale != null && next.pageScale!.isFinite) {
+          await _cdpCallSafe('Emulation.setPageScaleFactor', <String, Object?>{
+            'pageScaleFactor': next.pageScale!.clamp(1.0, 4.0),
+          });
+        }
+      }
+    } finally {
+      _scrollSyncInFlight = false;
     }
   }
 

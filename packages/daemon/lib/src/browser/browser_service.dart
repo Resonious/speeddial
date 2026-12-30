@@ -413,6 +413,15 @@ class BrowserService {
     );
   }
 
+  /// Releases the next conflated compositor scene for [clientId].
+  void ackCompositorScene({
+    required String clientId,
+    required String targetId,
+    required int seq,
+  }) {
+    _launched?.vizBridge?.ackScene(clientId, seq);
+  }
+
   /// Records tile IDs evicted from [clientId]'s GPU cache so they are
   /// re-uploaded if referenced by a future scene commit.
   void reportCompositorEviction({
@@ -1111,6 +1120,7 @@ class BrowserService {
       if (useVirtualDisplay && isLinux) '--ozone-platform=x11',
       if (enableVizExport) '--disable-gpu',
       if (enableVizExport) '--disable-gpu-sandbox',
+      if (enableVizExport) '--force-device-scale-factor=2',
       '--remote-debugging-port=0',
       '--remote-debugging-address=127.0.0.1',
       '--user-data-dir=$userDataDir',
@@ -1143,7 +1153,7 @@ class BrowserService {
         '1',
         '-screen',
         '0',
-        '1920x1200x24',
+        '3840x2400x24',
         '-nolisten',
         'tcp',
       ]);

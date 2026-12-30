@@ -190,45 +190,14 @@ impl SidecarEngine {
         while update_times.len() > 30 {
             update_times.pop_front();
         }
-        let recent_hz = update_times
-            .iter()
-            .filter(|t| now.duration_since(**t).as_millis() <= 1000)
-            .count();
-        let is_dynamic = msg.is_video || recent_hz >= 6;
+        // Only true video frames use lossy JPEG; scrolling/text TileDrawQuads
+        // recycle ResourceIds rapidly and must always stay crisp lossless WebP.
+        let is_dynamic = msg.is_video;
 
         let tile_id = content_tile_id(msg.width, msg.height, is_dynamic, &msg.pixels);
         let cache_hit = self.encoded_cache.contains_key(&tile_id);
         if cache_hit {
             self.total_dedup_hits += 1;
-        } else {
-            // Static UI/text tiles -> lossless WebP (crisp Retina text, ~35%
-            // smaller than PNG). High-Hz video/canvas quads -> fast lossy JPEG.
-            let (format, bytes) = if is_dynamic {
-                ("jpeg".to_string(), encode_rgba_jpeg(msg.width, msg.height, &msg.pixels, 76)?)
-            } else {
-                match encode_rgba_webp(msg.width, msg.height, &msg.pixels) {
-                    Ok(webp) => ("webp".to_string(), webp),
-                    Err(_) => ("png".to_string(), encode_rgba_png(msg.width, msg.height, &msg.pixels)?),
-                }
-            };
-            let base64_data = BASE64.encode(&bytes);
-            self.encoded_cache.insert(
-                tile_id.clone(),
-                EncodedTile {
-                    tile_id: tile_id.clone(),
-                    format,
-                    width: msg.width,
-                    height: msg.height,
-                    bytes,
-                    base64_data,
-                },
-            );
-            self.encoded_lru.push_back(tile_id.clone());
-            while self.encoded_cache.len() > MAX_ENCODED_CACHE_TILES {
-                if let Some(oldest) = self.encoded_lru.pop_front() {
-                    self.encoded_cache.remove(&oldest);
-                }
-            }
         }
 
         self.resources.insert(
@@ -245,6 +214,55 @@ impl SidecarEngine {
         );
 
         Ok((tile_id, cache_hit))
+    }
+
+    fn encode_missing_tiles(&mut self, resource_ids: &[u32]) {
+        let mut to_encode: Vec<(&StoredResource, String)> = Vec::new();
+        let mut seen_tile_ids: HashSet<String> = HashSet::new();
+        for &rid in resource_ids {
+            if let Some(res) = self.resources.get(&rid) {
+                if !self.encoded_cache.contains_key(&res.tile_id)
+                    && seen_tile_ids.insert(res.tile_id.clone())
+                {
+                    to_encode.push((res, res.tile_id.clone()));
+                }
+            }
+        }
+        if to_encode.is_empty() {
+            return;
+        }
+
+        // Encode all newly visible tiles for this frame in parallel across CPU
+        // cores using std::thread::scope (no extra dependencies).
+        let encoded_results: Vec<Option<EncodedTile>> = if to_encode.len() == 1 {
+            let (res, tile_id) = &to_encode[0];
+            vec![encode_stored_resource(res, tile_id.clone()).ok()]
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = to_encode
+                    .iter()
+                    .map(|(res, tile_id)| {
+                        let tid = tile_id.clone();
+                        s.spawn(move || encode_stored_resource(res, tid).ok())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
+            })
+        };
+
+        for tile in encoded_results.into_iter().flatten() {
+            let tid = tile.tile_id.clone();
+            self.encoded_cache.insert(tid.clone(), tile);
+            self.encoded_lru.push_back(tid);
+            while self.encoded_cache.len() > MAX_ENCODED_CACHE_TILES {
+                if let Some(oldest) = self.encoded_lru.pop_front() {
+                    self.encoded_cache.remove(&oldest);
+                }
+            }
+        }
     }
 
     pub fn release_resources(&mut self, ids: &[u32]) {
@@ -322,6 +340,34 @@ impl SidecarEngine {
         let mut out_quads = Vec::new();
 
         if let Some(root_pass) = scene.render_passes.last() {
+            // Pass 1: collect resource IDs for quads inside the cropped web
+            // content area and encode any uncached tiles in parallel (skips
+            // 100% of Chrome's invisible top tab strip / address bar tiles).
+            let mut visible_rids: Vec<u32> = Vec::new();
+            for quad in &root_pass.quads {
+                let (raw_x, raw_y, dst_w, dst_h) = map_quad_to_target(quad, dpr);
+                if dst_w <= 0.0 || dst_h <= 0.0 {
+                    continue;
+                }
+                let dst_x = raw_x - crop_x_css;
+                let dst_y = raw_y - crop_y_css;
+                if dst_x + dst_w <= 0.0
+                    || dst_y + dst_h <= 0.0
+                    || dst_x >= crop_w_css
+                    || dst_y >= crop_h_css
+                {
+                    continue;
+                }
+                match quad.payload {
+                    QuadPayload::Tile { resource_id, .. }
+                    | QuadPayload::Texture { resource_id, .. } => {
+                        visible_rids.push(resource_id);
+                    }
+                    _ => {}
+                }
+            }
+            self.encode_missing_tiles(&visible_rids);
+
             // Chromium viz quad_list is front-to-back; reverse to paint back-to-front.
             for quad in root_pass.quads.iter().rev() {
                 stats.total_quads += 1;
@@ -491,23 +537,34 @@ impl SidecarEngine {
             scene
                 .scroll_nodes
                 .iter()
-                .map(|sn| SpeedDialScrollNode {
-                    id: sn.id,
-                    parent_id: if sn.parent_id >= 0 {
-                        Some(sn.parent_id)
+                .map(|sn| {
+                    // cc::LayerTreeImpl's ScrollableViewportSize/TotalScrollOffset
+                    // are in device pixels when --force-device-scale-factor > 1.
+                    // Normalize root scroll metrics back into logical CSS pixels
+                    // so they match viewportWidth/Height and window.scrollTo().
+                    let scale = if sn.id == 0 && dpr > 1.01 && sn.width > (vp_w_css as f32) * 1.4 {
+                        dpr
                     } else {
-                        None
-                    },
-                    x: sn.x,
-                    y: sn.y,
-                    width: sn.width,
-                    height: sn.height,
-                    scroll_x: sn.scroll_x,
-                    scroll_y: sn.scroll_y,
-                    max_scroll_x: sn.max_scroll_x,
-                    max_scroll_y: sn.max_scroll_y,
-                    content_width: sn.content_width,
-                    content_height: sn.content_height,
+                        1.0
+                    };
+                    SpeedDialScrollNode {
+                        id: sn.id,
+                        parent_id: if sn.parent_id >= 0 {
+                            Some(sn.parent_id)
+                        } else {
+                            None
+                        },
+                        x: sn.x / scale,
+                        y: sn.y / scale,
+                        width: sn.width / scale,
+                        height: sn.height / scale,
+                        scroll_x: sn.scroll_x / scale,
+                        scroll_y: sn.scroll_y / scale,
+                        max_scroll_x: sn.max_scroll_x / scale,
+                        max_scroll_y: sn.max_scroll_y / scale,
+                        content_width: sn.content_width / scale,
+                        content_height: sn.content_height / scale,
+                    }
                 })
                 .collect()
         };
@@ -741,6 +798,32 @@ fn blend_pixel(
     canvas[idx + 3] = (sa as u32 + (da * inv_a) / 255).min(255) as u8;
 }
 
+fn encode_stored_resource(res: &StoredResource, tile_id: String) -> io::Result<EncodedTile> {
+    let (format, bytes) = if res.is_video {
+        (
+            "jpeg".to_string(),
+            encode_rgba_jpeg(res.width, res.height, &res.pixels, 84)?,
+        )
+    } else {
+        match encode_rgba_webp(res.width, res.height, &res.pixels) {
+            Ok(webp) => ("webp".to_string(), webp),
+            Err(_) => (
+                "png".to_string(),
+                encode_rgba_png(res.width, res.height, &res.pixels)?,
+            ),
+        }
+    };
+    let base64_data = BASE64.encode(&bytes);
+    Ok(EncodedTile {
+        tile_id,
+        format,
+        width: res.width,
+        height: res.height,
+        bytes,
+        base64_data,
+    })
+}
+
 pub fn encode_rgba_webp(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let encoder = WebPEncoder::new(&mut out);
@@ -817,7 +900,6 @@ mod tests {
             })
             .unwrap();
         assert!(!hit1);
-        assert_eq!(engine.encoded_cache.get(&id1).unwrap().format, "webp");
 
         let (vid_id, _) = engine
             .ingest_resource(ResourcePixelsMsg {
@@ -829,6 +911,8 @@ mod tests {
                 pixels,
             })
             .unwrap();
+        engine.encode_missing_tiles(&[1, 2]);
+        assert_eq!(engine.encoded_cache.get(&id1).unwrap().format, "webp");
         assert_eq!(engine.encoded_cache.get(&vid_id).unwrap().format, "jpeg");
 
         let identity = [

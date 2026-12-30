@@ -2855,6 +2855,20 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   }
 
   @override
+  void browserCompositorAck(String targetId, int seq) {
+    final RpcPeer? peer = _peer;
+    if (_disposed ||
+        peer == null ||
+        connState.value != DaemonConnectionState.connected) {
+      return;
+    }
+    peer.notify('browser.compositor.ack', <String, Object?>{
+      'targetId': targetId,
+      'seq': seq,
+    });
+  }
+
+  @override
   void browserCompositorEvict(String targetId, List<String> tileIds) {
     final RpcPeer? peer = _peer;
     if (_disposed ||
