@@ -1466,6 +1466,88 @@ class BrowserService {
     }
   }
 
+  /// Merges remote-browser-safe defaults into Chromium's `Default/Preferences`
+  /// before launch so unclickable native Chrome Views bubbles ("Save
+  /// password?", "Sign in to Chrome?", "Restore pages?", "Save address?",
+  /// "Translate?", and headless-unsupported permission prompts) do not float
+  /// over the remote viewport where CDP input cannot dismiss them.
+  ///
+  /// Preserves all existing profile data (cookies, site exceptions, settings).
+  static void seedProfilePreferences(String userDataDir) {
+    try {
+      final Directory defaultDir = Directory(p.join(userDataDir, 'Default'));
+      if (!defaultDir.existsSync()) {
+        defaultDir.createSync(recursive: true);
+      }
+      final File prefsFile = File(p.join(defaultDir.path, 'Preferences'));
+      Map<String, Object?> root = <String, Object?>{};
+      if (prefsFile.existsSync()) {
+        try {
+          final Object? parsed = jsonDecode(prefsFile.readAsStringSync());
+          if (parsed is Map) {
+            root = Map<String, Object?>.from(parsed);
+          }
+        } on Object {
+          // Corrupted/partial Preferences file — start fresh.
+        }
+      }
+
+      Map<String, Object?> ensureMap(Map<String, Object?> parent, String key) {
+        final Object? existing = parent[key];
+        final Map<String, Object?> map = existing is Map
+            ? Map<String, Object?>.from(existing)
+            : <String, Object?>{};
+        parent[key] = map;
+        return map;
+      }
+
+      // Disable Chrome's desktop Save/Update Password & auto-signin bubbles
+      // (mobile/desktop clients use their own OS password manager via IME).
+      root['credentials_enable_service'] = false;
+      root['credentials_enable_autosignin'] = false;
+
+      // Disable Chrome browser-profile Sign-In / Sync promo bubbles (does not
+      // affect web sign-in cookies such as accounts.google.com).
+      final Map<String, Object?> signin = ensureMap(root, 'signin');
+      signin['allowed'] = false;
+      signin['allowed_on_next_startup'] = false;
+
+      final Map<String, Object?> profile = ensureMap(root, 'profile');
+      profile['password_manager_enabled'] = false;
+      profile['password_manager_leak_detection'] = false;
+      // Suppress "Restore pages? Chrome didn't shut down correctly" bubble.
+      profile['exit_type'] = 'Normal';
+      profile['exited_cleanly'] = true;
+
+      // Suppress unclickable permission bubbles for hardware/UI surfaces that
+      // do not exist on a remote headless daemon; allow multi-file downloads
+      // so Chrome does not show an unclickable multi-download prompt.
+      final Map<String, Object?> contentDefaults = ensureMap(
+        profile,
+        'default_content_setting_values',
+      );
+      contentDefaults['notifications'] = 2;
+      contentDefaults['geolocation'] = 2;
+      contentDefaults['media_stream_camera'] = 2;
+      contentDefaults['media_stream_mic'] = 2;
+      contentDefaults['automatic_downloads'] = 1;
+
+      // Disable desktop autofill address/card save bubbles & translate bubble.
+      final Map<String, Object?> autofill = ensureMap(root, 'autofill');
+      autofill['profile_enabled'] = false;
+      autofill['credit_card_enabled'] = false;
+
+      final Map<String, Object?> translate = ensureMap(root, 'translate');
+      translate['enabled'] = false;
+
+      final File tmpFile = File('${prefsFile.path}.sd.tmp');
+      tmpFile.writeAsStringSync(jsonEncode(root));
+      tmpFile.renameSync(prefsFile.path);
+    } on Object {
+      // Best-effort preferences seeding — never block browser launch.
+    }
+  }
+
   static Future<LaunchedBrowser> _launchSystemChromium({
     required String executable,
     required String userDataDir,
@@ -1512,6 +1594,7 @@ class BrowserService {
     }
 
     _cleanupStaleSingletonLocks(userDataDir);
+    seedProfilePreferences(userDataDir);
 
     VizSidecarBridge? vizBridge;
     if (useVizSidecar) {

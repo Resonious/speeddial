@@ -1159,4 +1159,57 @@ void main() {
       isTrue,
     );
   });
+
+  test('seedProfilePreferences disables Chrome desktop bubbles while preserving existing prefs', () {
+    final String profileDir = '${tempDir.path}/seeded_profile';
+    final Directory defaultDir = Directory('$profileDir/Default')
+      ..createSync(recursive: true);
+    final File prefsFile = File('${defaultDir.path}/Preferences');
+    prefsFile.writeAsStringSync(
+      jsonEncode(<String, Object?>{
+        'custom_setting': 'keep-me',
+        'profile': <String, Object?>{
+          'name': 'Default',
+          'exit_type': 'Crashed',
+          'default_content_setting_values': <String, Object?>{
+            'popups': 1,
+          },
+        },
+      }),
+    );
+
+    BrowserService.seedProfilePreferences(profileDir);
+
+    final Map<String, Object?> prefs =
+        (jsonDecode(prefsFile.readAsStringSync()) as Map).cast<String, Object?>();
+    expect(prefs['custom_setting'], 'keep-me');
+    expect(prefs['credentials_enable_service'], isFalse);
+    expect(prefs['credentials_enable_autosignin'], isFalse);
+    final Map<String, Object?> signin =
+        (prefs['signin']! as Map).cast<String, Object?>();
+    expect(signin['allowed'], isFalse);
+    final Map<String, Object?> profile =
+        (prefs['profile']! as Map).cast<String, Object?>();
+    expect(profile['name'], 'Default');
+    expect(profile['password_manager_enabled'], isFalse);
+    expect(profile['password_manager_leak_detection'], isFalse);
+    expect(profile['exit_type'], 'Normal');
+    expect(profile['exited_cleanly'], isTrue);
+    final Map<String, Object?> defaults =
+        (profile['default_content_setting_values']! as Map)
+            .cast<String, Object?>();
+    expect(defaults['popups'], 1);
+    expect(defaults['notifications'], 2);
+    expect(defaults['geolocation'], 2);
+    expect(defaults['media_stream_camera'], 2);
+    expect(defaults['media_stream_mic'], 2);
+    expect(defaults['automatic_downloads'], 1);
+    final Map<String, Object?> autofill =
+        (prefs['autofill']! as Map).cast<String, Object?>();
+    expect(autofill['profile_enabled'], isFalse);
+    expect(autofill['credit_card_enabled'], isFalse);
+    final Map<String, Object?> translate =
+        (prefs['translate']! as Map).cast<String, Object?>();
+    expect(translate['enabled'], isFalse);
+  });
 }
