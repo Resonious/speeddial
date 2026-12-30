@@ -1157,6 +1157,20 @@ class _BrowserPaneState extends State<BrowserPane>
     final BrowserSceneCommit? scene = store.currentScene;
     final ui.Image? image = store.currentImage;
     if (store.compositorActive && scene != null) {
+      // CDP Input.dispatchTouchEvent / dispatchMouseEvent operate in layout
+      // viewport coordinates, while the rendered scene is in visual DIPs scaled
+      // by `scene.pageScale` (e.g. ~0.42 on non-responsive desktop pages viewed
+      // in mobile mode). Keep tap ripples in visual DIPs so they appear right
+      // under the finger, and convert pointer coordinates by `1 / pageScale`.
+      Offset visualToCdpCoords(Offset visualPos) {
+        final double scale = (store.currentScene?.pageScale ?? 1.0).clamp(
+          0.1,
+          10.0,
+        );
+        if ((scale - 1.0).abs() < 0.005) return visualPos;
+        return Offset(visualPos.dx / scale, visualPos.dy / scale);
+      }
+
       return Focus(
         focusNode: _viewportFocus,
         onKeyEvent: (FocusNode node, KeyEvent event) =>
@@ -1185,23 +1199,26 @@ class _BrowserPaneState extends State<BrowserPane>
               } else {
                 _rippleController.forward(from: 0);
               }
+              final Offset cdp = visualToCdpCoords(p);
               unawaited(
                 store
-                    .sendPointer(kind: 'tap', x: p.dx, y: p.dy)
+                    .sendPointer(kind: 'tap', x: cdp.dx, y: cdp.dy)
                     .catchError((Object _) {}),
               );
             },
             onSecondaryTapPage: (Offset p) {
+              final Offset cdp = visualToCdpCoords(p);
               unawaited(
                 store
-                    .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
+                    .sendPointer(kind: 'contextMenu', x: cdp.dx, y: cdp.dy)
                     .catchError((Object _) {}),
               );
             },
             onLongPressPage: (Offset p) {
+              final Offset cdp = visualToCdpCoords(p);
               unawaited(
                 store
-                    .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
+                    .sendPointer(kind: 'contextMenu', x: cdp.dx, y: cdp.dy)
                     .catchError((Object _) {}),
               );
             },
@@ -1209,9 +1226,10 @@ class _BrowserPaneState extends State<BrowserPane>
               required String kind,
               required Offset pagePos,
             }) {
+              final Offset cdp = visualToCdpCoords(pagePos);
               unawaited(
                 store
-                    .sendPointer(kind: kind, x: pagePos.dx, y: pagePos.dy)
+                    .sendPointer(kind: kind, x: cdp.dx, y: cdp.dy)
                     .catchError((Object _) {}),
               );
             },
@@ -1220,7 +1238,8 @@ class _BrowserPaneState extends State<BrowserPane>
               required double deltaX,
               required double deltaY,
             }) {
-              _queueScroll(store, pagePos, deltaX, deltaY);
+              final Offset cdp = visualToCdpCoords(pagePos);
+              _queueScroll(store, cdp, deltaX, deltaY);
             },
             overlay: !offline
                 ? IgnorePointer(

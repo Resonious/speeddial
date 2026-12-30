@@ -669,6 +669,56 @@ void main() {
       await tester.tap(find.byKey(const Key('browser-reset-zoom')));
       await tester.pump();
       expect(find.byKey(const Key('browser-reset-zoom')), findsNothing);
+
+      // When a non-responsive desktop page is auto-scaled inside a mobile
+      // viewport (pageScale = 0.5), taps divide visual coordinates by
+      // pageScale so CDP hits the exact layout button coordinates.
+      final String tabId = data.browser.activeTargetId!;
+      fake.emitBrowserScene(
+        BrowserSceneCommit(
+          targetId: tabId,
+          seq: 99,
+          viewportWidth: 400,
+          viewportHeight: 700,
+          deviceScaleFactor: 2.0,
+          pageScale: 0.5,
+          scrollNodes: const <BrowserScrollNode>[
+            BrowserScrollNode(
+              id: 0,
+              x: 0,
+              y: 0,
+              width: 800,
+              height: 1400,
+              maxScrollY: 0,
+              contentWidth: 800,
+              contentHeight: 1400,
+            ),
+          ],
+          quads: const <BrowserSceneQuad>[
+            BrowserSceneQuad(
+              kind: 'tile',
+              tileId: 'fake_tile_0',
+              scrollNodeId: 0,
+              x: 0,
+              y: 0,
+              width: 400,
+              height: 700,
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+
+      fake.recordedBrowserPointers.clear();
+      await tester.tapAt(center);
+      await tester.pump();
+
+      final ({String kind, double x, double y}) tap =
+          fake.recordedBrowserPointers.firstWhere((p) => p.kind == 'tap');
+      // Center of a 400x700 visual viewport is (200, 350); divided by
+      // pageScale 0.5 -> (400, 700) in CDP layout coordinates.
+      expect(tap.x, closeTo(400, 20));
+      expect(tap.y, closeTo(700, 30));
     },
   );
 }

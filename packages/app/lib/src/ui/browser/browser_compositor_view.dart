@@ -575,8 +575,9 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
     if (scene.seq == _lastRecordedSeq) return;
     _lastRecordedSeq = scene.seq;
     final BrowserScrollNode? root = scene.rootScrollNode;
-    final double sx = root?.scrollX ?? 0;
-    final double sy = root?.scrollY ?? 0;
+    final double pageScale = scene.pageScale.clamp(0.1, 10.0);
+    final double sx = (root?.scrollX ?? 0) * pageScale;
+    final double sy = (root?.scrollY ?? 0) * pageScale;
 
     for (final BrowserSceneQuad quad in scene.quads) {
       if (quad.kind != 'tile' || quad.tileId == null || quad.scrollNodeId < 0) {
@@ -700,6 +701,9 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
         );
         final double cssPerWidgetX = vpW / math.max(1, fitted.width);
         final double cssPerWidgetY = vpH / math.max(1, fitted.height);
+        final double pageScale = (scene?.pageScale ?? 1.0).clamp(0.1, 10.0);
+        final double layoutPerWidgetX = cssPerWidgetX / pageScale;
+        final double layoutPerWidgetY = cssPerWidgetY / pageScale;
 
         Offset screenToViewportCss(Offset viewportLocal) {
           final Offset unzoomed =
@@ -734,8 +738,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   return;
                 }
                 _controller.applyScrollDelta(
-                  signal.scrollDelta.dx * cssPerWidgetX,
-                  signal.scrollDelta.dy * cssPerWidgetY,
+                  signal.scrollDelta.dx * layoutPerWidgetX,
+                  signal.scrollDelta.dy * layoutPerWidgetY,
                 );
               },
               onPointerPanZoomStart: (PointerPanZoomStartEvent event) {
@@ -797,8 +801,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   return;
                 }
                 _controller.applyScrollDelta(
-                  -delta.dx * cssPerWidgetX,
-                  -delta.dy * cssPerWidgetY,
+                  -delta.dx * layoutPerWidgetX,
+                  -delta.dy * layoutPerWidgetY,
                 );
               },
               onPointerPanZoomEnd: (_) {
@@ -937,7 +941,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                     if (leftoverDy.abs() > 0.25) {
                       _controller.applyScrollDelta(
                         0,
-                        (-leftoverDy / _controller.zoomScale) * cssPerWidgetY,
+                        (-leftoverDy / _controller.zoomScale) *
+                            layoutPerWidgetY,
                       );
                     }
                     return;
@@ -952,14 +957,14 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                     if (_isInsideNestedScroller(pos)) {
                       widget.onPassThroughWheel(
                         pagePos: pos,
-                        deltaX: -delta.dx * cssPerWidgetX,
-                        deltaY: -delta.dy * cssPerWidgetY,
+                        deltaX: -delta.dx * layoutPerWidgetX,
+                        deltaY: -delta.dy * layoutPerWidgetY,
                       );
                       return;
                     }
                     _controller.applyScrollDelta(
-                      -delta.dx * cssPerWidgetX,
-                      -delta.dy * cssPerWidgetY,
+                      -delta.dx * layoutPerWidgetX,
+                      -delta.dy * layoutPerWidgetY,
                     );
                   }
                 },
@@ -995,8 +1000,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   if (_controller.zoomScale > 1.02) return;
                   final Offset pxPerSec = details.velocity.pixelsPerSecond;
                   _controller.endDrag(
-                    velocityX: -pxPerSec.dx * cssPerWidgetX,
-                    velocityY: -pxPerSec.dy * cssPerWidgetY,
+                    velocityX: -pxPerSec.dx * layoutPerWidgetX,
+                    velocityY: -pxPerSec.dy * layoutPerWidgetY,
                   );
                 },
                 child: ListenableBuilder(
@@ -1141,11 +1146,13 @@ class BrowserCompositorPainter extends CustomPainter {
     final double scaleX = size.width / vpW;
     final double scaleY = size.height / vpH;
     final BrowserScrollNode? root = scene.rootScrollNode;
-    // Chromium viz quads are already positioned at `root.scrollX/scrollY`.
-    // During a 120fps local scroll/fling, translate by the predicted delta
-    // `(controller.scroll - root.scroll)` until the next viz commit catches up.
-    final double deltaX = controller.scrollX - (root?.scrollX ?? 0);
-    final double deltaY = controller.scrollY - (root?.scrollY ?? 0);
+    final double pageScale = scene.pageScale.clamp(0.1, 10.0);
+    // Chromium viz quads are already positioned in visual DIPs at
+    // `root.scrollX/scrollY` (which are in layout CSS px). Scale the scroll
+    // delta by `pageScale` so shrunk desktop pages (pageScale < 1) track the
+    // finger 1:1 on screen.
+    final double deltaX = (controller.scrollX - (root?.scrollX ?? 0)) * pageScale;
+    final double deltaY = (controller.scrollY - (root?.scrollY ?? 0)) * pageScale;
 
     canvas.save();
     canvas.clipRect(Offset.zero & size);
@@ -1158,8 +1165,8 @@ class BrowserCompositorPainter extends CustomPainter {
     // 1. Document-space tile underlay: keeps previously seen regions visible at
     //    120fps during flings and back-scrolls before Chromium re-commits them.
     if (underlayQuads.isNotEmpty) {
-      final double scrollX = controller.scrollX;
-      final double scrollY = controller.scrollY;
+      final double scrollX = controller.scrollX * pageScale;
+      final double scrollY = controller.scrollY * pageScale;
       for (final _CachedDocQuad cached in underlayQuads.values) {
         final double ux = cached.docX - scrollX;
         final double uy = cached.docY - scrollY;
