@@ -54,8 +54,12 @@ class _BrowserPaneState extends State<BrowserPane>
   String _imeBaseline = '';
   String? _lastSyncedFocusType;
   String? _lastSyncedFocusPlaceholder;
+  String? _lastSyncedFocusAutocomplete;
   String? _pendingImeText;
+  String? _lastReconciledSignature;
   Future<void>? _imeFlushFuture;
+  Timer? _imeRetryTimer;
+  Timer? _imeReconcileTimer;
   DateTime _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _dialogShowing = false;
@@ -105,6 +109,8 @@ class _BrowserPaneState extends State<BrowserPane>
   void dispose() {
     _scrollFlushTimer?.cancel();
     _mouseMoveFlushTimer?.cancel();
+    _imeRetryTimer?.cancel();
+    _imeReconcileTimer?.cancel();
     _rippleController.dispose();
     _ripplePagePoint.dispose();
     _urlController.dispose();
@@ -145,7 +151,11 @@ class _BrowserPaneState extends State<BrowserPane>
       _imeBaseline = '';
       _lastSyncedFocusType = null;
       _lastSyncedFocusPlaceholder = null;
+      _lastSyncedFocusAutocomplete = null;
       _pendingImeText = null;
+      _lastReconciledSignature = null;
+      _imeRetryTimer?.cancel();
+      _imeReconcileTimer?.cancel();
       _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
     }
     final BrowserTab? tab = store.activeTab;
@@ -163,8 +173,8 @@ class _BrowserPaneState extends State<BrowserPane>
       final bool inputChanged =
           newlyFocused ||
           focus.inputType != _lastSyncedFocusType ||
-          focus.placeholder != _lastSyncedFocusPlaceholder;
-      final bool shouldSyncValue = inputChanged || _syncNextRemoteFocus;
+          focus.placeholder != _lastSyncedFocusPlaceholder ||
+          focus.autocomplete != _lastSyncedFocusAutocomplete;
       // Never overwrite the local IME field with delayed focus-hook echoes
       // while the user is actively typing/deleting in the IME bar (including
       // multi-box OTP inputs where each remote box only holds 1 digit while
@@ -174,12 +184,18 @@ class _BrowserPaneState extends State<BrowserPane>
           _pendingImeText != null ||
           DateTime.now().difference(_lastLocalImeEditAt) <
               const Duration(milliseconds: 600);
+      final bool shouldSyncValue =
+          inputChanged || (_syncNextRemoteFocus && !recentlyEditedLocally);
 
       if (isPassword) {
         if (shouldSyncValue) {
           _syncNextRemoteFocus = false;
           _lastSyncedFocusType = 'password';
           _lastSyncedFocusPlaceholder = focus.placeholder;
+          _lastSyncedFocusAutocomplete = focus.autocomplete;
+          _lastReconciledSignature = null;
+          _imeRetryTimer?.cancel();
+          _imeReconcileTimer?.cancel();
           _imeBaseline = '';
           _imeController.clear();
         }
@@ -190,6 +206,10 @@ class _BrowserPaneState extends State<BrowserPane>
         _syncNextRemoteFocus = false;
         _lastSyncedFocusType = focus.inputType;
         _lastSyncedFocusPlaceholder = focus.placeholder;
+        _lastSyncedFocusAutocomplete = focus.autocomplete;
+        _lastReconciledSignature = null;
+        _imeRetryTimer?.cancel();
+        _imeReconcileTimer?.cancel();
         _imeBaseline = focus.value;
         if (_imeController.text != focus.value) {
           _imeController.value = TextEditingValue(
@@ -197,6 +217,13 @@ class _BrowserPaneState extends State<BrowserPane>
             selection: TextSelection.collapsed(offset: focus.value.length),
           );
         }
+      } else if (_imeFocus.hasFocus &&
+          !recentlyEditedLocally &&
+          focus.value != _imeController.text) {
+        // Remote value disagrees with local IME bar after all in-flight edits
+        // settled (e.g. dropped edit, autofill/suggestion mismatch, or caret
+        // drift). Automatically heal on non-OTP inputs once per mismatch pair.
+        _scheduleImeReconcile(store, delay: const Duration(milliseconds: 120));
       }
       // Request mobile keyboard ONLY when focus newly lands on a remote input
       // (or after tapping the viewport) — never re-open on every video frame
@@ -220,7 +247,11 @@ class _BrowserPaneState extends State<BrowserPane>
         _imeBaseline = '';
         _lastSyncedFocusType = null;
         _lastSyncedFocusPlaceholder = null;
+        _lastSyncedFocusAutocomplete = null;
         _pendingImeText = null;
+        _lastReconciledSignature = null;
+        _imeRetryTimer?.cancel();
+        _imeReconcileTimer?.cancel();
       }
     }
 
@@ -419,10 +450,70 @@ class _BrowserPaneState extends State<BrowserPane>
     }
   }
 
+  bool _isOtpLikeFocus(BrowserInputFocus? focus, String localText) {
+    final String? type = focus?.inputType ?? _lastVisibleFocus?.inputType;
+    if (type == 'one-time-code') return true;
+    final String? ac = focus?.autocomplete?.toLowerCase();
+    if (ac != null && ac.split(RegExp(r'\s+')).contains('one-time-code')) {
+      return true;
+    }
+    // Heuristic for unlabeled multi-box numeric OTP inputs where each remote
+    // box holds at most 1 digit while the local IME bar accumulates the code.
+    if (focus != null &&
+        focus.value.length <= 1 &&
+        localText.length > 1 &&
+        RegExp(r'^\d+$').hasMatch(localText) &&
+        (type == 'number' || type == 'tel' || focus.placeholder == '0')) {
+      return true;
+    }
+    return false;
+  }
+
   void _queueImeText(BrowserStore store, String text) {
+    _syncNextRemoteFocus = false;
+    _lastReconciledSignature = null;
+    _imeRetryTimer?.cancel();
+    _imeReconcileTimer?.cancel();
     _lastLocalImeEditAt = DateTime.now();
     _pendingImeText = text;
     unawaited(_flushImeQueue(store));
+  }
+
+  void _scheduleImeReconcile(
+    BrowserStore store, {
+    Duration delay = const Duration(milliseconds: 500),
+  }) {
+    _imeReconcileTimer?.cancel();
+    _imeReconcileTimer = Timer(delay, () {
+      _imeReconcileTimer = null;
+      if (!mounted) return;
+      if (_imeFlushFuture != null || _pendingImeText != null) return;
+      final BrowserInputFocus? focus = store.inputFocus;
+      if (focus == null || !focus.focused) return;
+      if (focus.inputType == 'password') return;
+      final String local = _imeController.text;
+      if (_isOtpLikeFocus(focus, local)) return;
+      if (focus.value == local) {
+        _imeBaseline = local;
+        return;
+      }
+      final String sig = '$local\u0000${focus.value}';
+      if (_lastReconciledSignature == sig) return;
+      _lastReconciledSignature = sig;
+      _imeBaseline = focus.value;
+      _lastLocalImeEditAt = DateTime.now();
+      unawaited(
+        store
+            .insertText(local, replaceAll: true)
+            .then((_) {
+              if (mounted) {
+                _imeBaseline = local;
+                _lastLocalImeEditAt = DateTime.now();
+              }
+            })
+            .catchError((Object _) {}),
+      );
+    });
   }
 
   Future<void> _flushImeQueue(BrowserStore store) {
@@ -434,6 +525,7 @@ class _BrowserPaneState extends State<BrowserPane>
   }
 
   Future<void> _drainImeQueue(BrowserStore store) async {
+    bool hadError = false;
     try {
       while (mounted && _pendingImeText != null) {
         final String next = _pendingImeText!;
@@ -449,49 +541,74 @@ class _BrowserPaneState extends State<BrowserPane>
         final int deletes = prev.length - prefix;
         final String insert = next.substring(prefix);
 
-        // Large bulk replacement or full clear of long text uses replaceAll
-        // in 1 RPC; normal typing, backspace, autocorrect, and OTP input send
-        // incremental Backspaces + keystrokes so single-char OTP boxes,
-        // keydown-driven React inputs, and passwords all work reliably.
-        final bool isOtpLike =
-            (_lastVisibleFocus?.inputType ?? store.inputFocus?.inputType) ==
-            'one-time-code';
-        if (!isOtpLike &&
+        final BrowserInputFocus? focus = store.inputFocus ?? _lastVisibleFocus;
+        final bool isPassword = focus?.inputType == 'password';
+        final bool isOtpLike = _isOtpLikeFocus(focus, next);
+        // Use atomic replaceAll for mid-string replacements / autocomplete
+        // rewrites / bulk clears on regular inputs so cursor position or
+        // keyboard suggestions can never drift from the remote input.
+        // Keep incremental Backspaces + keystrokes for normal typing,
+        // single-char backspaces, passwords, and OTP boxes.
+        final bool useReplaceAll =
+            !isOtpLike &&
+            !isPassword &&
             ((next.isEmpty && deletes > 6) ||
-                (deletes > 12 && insert.isNotEmpty))) {
-          await store.insertText(next, replaceAll: true);
-        } else {
-          final List<Future<void>> ops = <Future<void>>[];
-          for (int i = 0; i < deletes; i++) {
-            ops.add(
-              store.sendKey(
-                type: 'keyDown',
-                key: 'Backspace',
-                code: 'Backspace',
-                windowsVirtualKeyCode: 8,
-              ),
-            );
-            ops.add(
-              store.sendKey(
-                type: 'keyUp',
-                key: 'Backspace',
-                code: 'Backspace',
-                windowsVirtualKeyCode: 8,
-              ),
-            );
+                (deletes > 0 && insert.isNotEmpty) ||
+                insert.length > 4 ||
+                deletes > 12);
+        try {
+          if (useReplaceAll) {
+            await store.insertText(next, replaceAll: true);
+          } else {
+            final List<Future<void>> ops = <Future<void>>[];
+            for (int i = 0; i < deletes; i++) {
+              ops.add(
+                store.sendKey(
+                  type: 'keyDown',
+                  key: 'Backspace',
+                  code: 'Backspace',
+                  windowsVirtualKeyCode: 8,
+                ),
+              );
+              ops.add(
+                store.sendKey(
+                  type: 'keyUp',
+                  key: 'Backspace',
+                  code: 'Backspace',
+                  windowsVirtualKeyCode: 8,
+                ),
+              );
+            }
+            if (insert.isNotEmpty) {
+              ops.add(store.insertText(insert, replaceAll: false));
+            }
+            await Future.wait<void>(ops);
           }
-          if (insert.isNotEmpty) {
-            ops.add(store.insertText(insert, replaceAll: false));
-          }
-          await Future.wait<void>(ops);
+        } on Object {
+          // Preserve unsent text and retry shortly instead of silently
+          // dropping the user's edit on a transient transport error.
+          _pendingImeText ??= next;
+          hadError = true;
+          break;
         }
         _imeBaseline = next;
         _lastLocalImeEditAt = DateTime.now();
       }
-    } on Object {
-      // Ignore transient send errors; next edit retries cleanly.
     } finally {
       _imeFlushFuture = null;
+      if (mounted) {
+        if (hadError && _pendingImeText != null) {
+          _imeRetryTimer?.cancel();
+          _imeRetryTimer = Timer(const Duration(milliseconds: 350), () {
+            _imeRetryTimer = null;
+            if (mounted && _pendingImeText != null) {
+              unawaited(_flushImeQueue(store));
+            }
+          });
+        } else if (_imeFocus.hasFocus) {
+          _scheduleImeReconcile(store);
+        }
+      }
     }
   }
 
@@ -800,6 +917,16 @@ class _BrowserPaneState extends State<BrowserPane>
                     onSubmit: () {
                       unawaited(
                         _flushImeQueue(store).then((_) async {
+                          final BrowserInputFocus? focus = store.inputFocus;
+                          final String local = _imeController.text;
+                          if (focus != null &&
+                              focus.focused &&
+                              focus.inputType != 'password' &&
+                              !_isOtpLikeFocus(focus, local) &&
+                              focus.value != local) {
+                            await store.insertText(local, replaceAll: true);
+                            _imeBaseline = local;
+                          }
                           await store.sendKey(
                             type: 'keyDown',
                             key: 'Enter',
@@ -1823,13 +1950,24 @@ class _BrowserImeBar extends StatelessWidget {
     final SpeedDialColors sdColors = Theme.of(context).speedDialColors;
     final String type = inputFocus?.inputType ?? 'text';
     final bool isPassword = type == 'password';
+    final Set<String> acTokens =
+        inputFocus?.autocomplete
+            ?.toLowerCase()
+            .split(RegExp(r'\s+'))
+            .where((String t) => t.isNotEmpty)
+            .toSet() ??
+        const <String>{};
+    final bool isEmailOrUsername =
+        type == 'email' ||
+        acTokens.contains('email') ||
+        acTokens.contains('username');
     final TextInputType keyboardType = switch (type) {
       'email' => TextInputType.emailAddress,
       'number' || 'one-time-code' => TextInputType.number,
       'tel' => TextInputType.phone,
       'url' => TextInputType.url,
       'textarea' => TextInputType.multiline,
-      _ => TextInputType.text,
+      _ => isEmailOrUsername ? TextInputType.emailAddress : TextInputType.text,
     };
     final Iterable<String>? autofillHints = switch (type) {
       'email' => const <String>[AutofillHints.email, AutofillHints.username],
@@ -1837,14 +1975,18 @@ class _BrowserImeBar extends StatelessWidget {
       'one-time-code' => const <String>[AutofillHints.oneTimeCode],
       'tel' => const <String>[AutofillHints.telephoneNumber],
       'url' => const <String>[AutofillHints.url],
-      _ => switch (inputFocus?.autocomplete?.toLowerCase()) {
-        'username' => const <String>[AutofillHints.username],
-        'email' => const <String>[AutofillHints.email],
-        'current-password' => const <String>[AutofillHints.password],
-        'new-password' => const <String>[AutofillHints.newPassword],
-        'one-time-code' => const <String>[AutofillHints.oneTimeCode],
-        _ => null,
-      },
+      _ =>
+        acTokens.contains('email')
+            ? const <String>[AutofillHints.email, AutofillHints.username]
+            : acTokens.contains('username')
+            ? const <String>[AutofillHints.username, AutofillHints.email]
+            : acTokens.contains('current-password')
+            ? const <String>[AutofillHints.password]
+            : acTokens.contains('new-password')
+            ? const <String>[AutofillHints.newPassword]
+            : acTokens.contains('one-time-code')
+            ? const <String>[AutofillHints.oneTimeCode]
+            : null,
     };
 
     return SafeArea(
@@ -1864,7 +2006,8 @@ class _BrowserImeBar extends StatelessWidget {
                   controller: controller,
                   focusNode: focusNode,
                   obscureText: isPassword,
-                  autocorrect: !isPassword && type != 'url' && type != 'email',
+                  autocorrect:
+                      !isPassword && type != 'url' && !isEmailOrUsername,
                   enableSuggestions: !isPassword,
                   keyboardType: keyboardType,
                   autofillHints: autofillHints,

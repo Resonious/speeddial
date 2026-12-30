@@ -702,8 +702,14 @@ class BrowserTabController {
     el = el.shadowRoot.activeElement;
   }
   if (!el) return;
+  if (typeof el.focus === 'function') {
+    try { el.focus(); } catch (_) {}
+  }
   if (typeof el.select === 'function') {
     el.select();
+    if (typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {
+      try { el.setSelectionRange(0, el.value.length); } catch (_) {}
+    }
   } else if (el.isContentEditable) {
     const sel = window.getSelection();
     if (sel) {

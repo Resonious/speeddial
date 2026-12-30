@@ -721,4 +721,76 @@ void main() {
       expect(tap.y, closeTo(700, 30));
     },
   );
+
+  testWidgets(
+    'IME bar reconciles remote value drift and parses multi-token autocomplete',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      final String tabId = data.browser.activeTargetId!;
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'text',
+          autocomplete: 'username webauthn',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final Finder imeFinder = find.byKey(const Key('browser-ime-field'));
+      expect(imeFinder, findsOneWidget);
+      final TextField field = tester.widget<TextField>(imeFinder);
+      expect(field.autocorrect, isFalse);
+      expect(field.autofillHints, contains(AutofillHints.username));
+
+      // User types 'm', then taps an email autocomplete suggestion while remote
+      // only reflects 'm'.
+      fake.recordedBrowserText.clear();
+      await tester.enterText(imeFinder, 'm');
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.enterText(imeFinder, 'metreckk@gmail.com');
+      await tester.pump(const Duration(milliseconds: 20));
+
+      // Bulk suggestion (>4 chars) sends the full email atomically.
+      expect(fake.recordedBrowserText.last, 'metreckk@gmail.com');
+
+      // Now simulate remote still lagging/stuck at 'm' after edits settle:
+      // self-healing reconciliation pushes the full local value once.
+      fake.recordedBrowserText.clear();
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'text',
+          autocomplete: 'username webauthn',
+          value: 'm',
+          hasValue: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 650));
+
+      expect(fake.recordedBrowserText, equals(<String>['metreckk@gmail.com']));
+      expect(
+        tester.widget<TextField>(imeFinder).controller?.text,
+        'metreckk@gmail.com',
+      );
+    },
+  );
 }
