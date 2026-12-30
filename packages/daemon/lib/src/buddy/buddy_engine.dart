@@ -34,6 +34,25 @@ import 'watcher_runner.dart';
 const int _kErrInvalidParams = -32602;
 const int _kMaxHeartbeatBackoffHours = 4;
 
+/// Default silence window after a proactive Buddy turn emits a real
+/// non-`NO_REPLY` message (with no subsequent tool call or thought) before
+/// assuming the harness is wedged on a dangling background task, recovering
+/// that reply, and recycling the live client.
+const Duration kDefaultBuddyPostReplyStallTimeout = Duration(minutes: 2);
+
+/// Default inactivity window (zero transport updates of any kind) before a
+/// proactive Buddy turn is considered hung, cancelled, and recycled so it
+/// cannot block heartbeats, watchers, or user messages indefinitely.
+const Duration kDefaultBuddyProactiveInactivityTimeout = Duration(minutes: 10);
+
+/// Grace period after sending `session/cancel` to a stalled proactive turn
+/// before force-disposing the live client.
+const Duration kDefaultBuddyStallCancelGrace = Duration(seconds: 3);
+
+/// Grace period after user-initiated `cancel()` before force-disposing a
+/// wedged live client that ignores `session/cancel`.
+const Duration kDefaultBuddyCancelForceDisposeTimeout = Duration(seconds: 5);
+
 /// Prefix used to identify Buddy sessions on the internal MCP bridge.
 const String kBuddyMcpSessionPrefix = 'buddy:';
 
@@ -146,7 +165,11 @@ class _BuddyRuntime {
   bool mcpReloadPending = false;
   String? activeTurnId;
   BuddyTurnSource? activeTurnSource;
+  String? activeTurnLabel;
+  DateTime? activeTurnStartedAt;
   bool activeTurnSpoke = false;
+  Timer? cancelForceDisposeTimer;
+  void Function()? abortActivePrompt;
   int lastObservedDataVersion = 0;
 
   final Queue<_PendingUserTurn> pendingUserTurns = Queue<_PendingUserTurn>();
@@ -175,6 +198,12 @@ class BuddyEngine {
     GeminiLiveInteractionsClient? voiceClient,
     Map<String, String>? voiceProcessEnvironment,
     Duration voiceOrphanTimeout = kDefaultVoiceOrphanTimeout,
+    Duration postReplyStallTimeout = kDefaultBuddyPostReplyStallTimeout,
+    Duration proactiveInactivityTimeout =
+        kDefaultBuddyProactiveInactivityTimeout,
+    Duration stallCancelGrace = kDefaultBuddyStallCancelGrace,
+    Duration cancelForceDisposeTimeout =
+        kDefaultBuddyCancelForceDisposeTimeout,
     this.uploads,
     this.mcpServersForBuddy,
     this.voiceMcpFactory,
@@ -201,7 +230,15 @@ class BuddyEngine {
        // ignore: prefer_initializing_formals
        _voiceProcessEnvironment = voiceProcessEnvironment,
        // ignore: prefer_initializing_formals
-       _voiceOrphanTimeout = voiceOrphanTimeout;
+       _voiceOrphanTimeout = voiceOrphanTimeout,
+       // ignore: prefer_initializing_formals
+       _postReplyStallTimeout = postReplyStallTimeout,
+       // ignore: prefer_initializing_formals
+       _proactiveInactivityTimeout = proactiveInactivityTimeout,
+       // ignore: prefer_initializing_formals
+       _stallCancelGrace = stallCancelGrace,
+       // ignore: prefer_initializing_formals
+       _cancelForceDisposeTimeout = cancelForceDisposeTimeout;
 
   final DaemonStore _store;
   final ProviderRegistry _providers;
@@ -215,6 +252,10 @@ class BuddyEngine {
   final GeminiLiveInteractionsClient _voiceClient;
   final Map<String, String>? _voiceProcessEnvironment;
   final Duration _voiceOrphanTimeout;
+  final Duration _postReplyStallTimeout;
+  final Duration _proactiveInactivityTimeout;
+  final Duration _stallCancelGrace;
+  final Duration _cancelForceDisposeTimeout;
 
   UploadStore? uploads;
   BuddyMcpServersProvider? mcpServersForBuddy;
@@ -533,6 +574,8 @@ class BuddyEngine {
     if (runtime != null) {
       runtime.heartbeatTimer?.cancel();
       runtime.idleDisposeTimer?.cancel();
+      runtime.cancelForceDisposeTimer?.cancel();
+      runtime.cancelForceDisposeTimer = null;
       final _ActiveVoiceCall? call = runtime.activeCall;
       runtime.activeCall = null;
       if (call != null) {
@@ -779,8 +822,25 @@ class BuddyEngine {
     final _BuddyRuntime runtime = _requireRuntime(buddyId);
     if (!runtime.running) return;
     runtime.cancelling = true;
+    final String? turnIdAtCancel = runtime.activeTurnId;
     final AgentClient? client = runtime.client;
     final String? sessionId = runtime.providerSessionId;
+    if (turnIdAtCancel != null &&
+        _cancelForceDisposeTimeout > Duration.zero &&
+        runtime.cancelForceDisposeTimer == null) {
+      runtime.cancelForceDisposeTimer = Timer(_cancelForceDisposeTimeout, () {
+        runtime.cancelForceDisposeTimer = null;
+        if (_disposed ||
+            !runtime.running ||
+            runtime.activeTurnId != turnIdAtCancel) {
+          return;
+        }
+        unawaited(() async {
+          await _disposeLiveClient(runtime);
+          runtime.abortActivePrompt?.call();
+        }());
+      });
+    }
     if (client != null && !client.isClosed && sessionId != null) {
       try {
         await client.cancel(sessionId);
@@ -1119,6 +1179,8 @@ class BuddyEngine {
     for (final _BuddyRuntime runtime in _runtimes.values.toList()) {
       runtime.heartbeatTimer?.cancel();
       runtime.idleDisposeTimer?.cancel();
+      runtime.cancelForceDisposeTimer?.cancel();
+      runtime.cancelForceDisposeTimer = null;
       final _ActiveVoiceCall? call = runtime.activeCall;
       runtime.activeCall = null;
       if (call != null) {
@@ -2018,18 +2080,6 @@ class BuddyEngine {
     final int preTurnMaxMessageId = runtime.store.maxMessageId();
     final int preTurnDataVersion = runtime.store.dataVersion();
 
-    runtime.running = true;
-    runtime.cancelling = false;
-    runtime.activeTurnId = turnId;
-    runtime.activeTurnSource = source;
-    runtime.activeTurnSpoke = false;
-    runtime.toolCalls.clear();
-    runtime.idleDisposeTimer?.cancel();
-    runtime.lastError = null;
-    runtime.status = isProactive ? BuddyStatus.checking : BuddyStatus.running;
-    onBuddyUpdated?.call(_decorate(config));
-    onIdleChanged?.call();
-
     final String? primaryWatcherId = switch (source) {
       BuddyTurnSource.watcher when firedWatchers.isNotEmpty =>
         firedWatchers.first.watcherId,
@@ -2046,6 +2096,46 @@ class BuddyEngine {
             .join(', '),
       _ => null,
     };
+    final String originTitle = switch (source) {
+      BuddyTurnSource.heartbeat => 'Heartbeat check-in',
+      BuddyTurnSource.watcher =>
+        'Watcher · ${primaryWatcherName ?? 'trigger'}',
+      BuddyTurnSource.subSession =>
+        'Sub-session · ${primaryWatcherName ?? 'finished'}',
+      BuddyTurnSource.reflection => 'Efficiency reflection',
+      BuddyTurnSource.voiceCall => 'Voice call',
+      BuddyTurnSource.user => 'User',
+    };
+    final String shortOrigin = switch (source) {
+      BuddyTurnSource.heartbeat => 'Heartbeat',
+      BuddyTurnSource.watcher => 'Watcher',
+      BuddyTurnSource.subSession => 'Sub-session',
+      BuddyTurnSource.reflection => 'Reflection',
+      BuddyTurnSource.voiceCall => 'Voice call',
+      BuddyTurnSource.user => 'User',
+    };
+    final String originKind = switch (source) {
+      BuddyTurnSource.heartbeat => 'buddy_heartbeat',
+      BuddyTurnSource.watcher => 'buddy_watcher',
+      BuddyTurnSource.subSession => 'buddy_sub_session',
+      BuddyTurnSource.reflection => 'buddy_reflection',
+      BuddyTurnSource.voiceCall => 'buddy_voice_call',
+      BuddyTurnSource.user => 'buddy_user',
+    };
+
+    runtime.running = true;
+    runtime.cancelling = false;
+    runtime.activeTurnId = turnId;
+    runtime.activeTurnSource = source;
+    runtime.activeTurnLabel = isProactive ? originTitle : null;
+    runtime.activeTurnStartedAt = startedAt;
+    runtime.activeTurnSpoke = false;
+    runtime.toolCalls.clear();
+    runtime.idleDisposeTimer?.cancel();
+    runtime.lastError = null;
+    runtime.status = isProactive ? BuddyStatus.checking : BuddyStatus.running;
+    onBuddyUpdated?.call(_decorate(config));
+    onIdleChanged?.call();
 
     runtime.store.insertTurn(
       BuddyTurn(
@@ -2068,24 +2158,6 @@ class BuddyEngine {
     // Buddy decides to speak, or shown when user enables quiet-checks view).
     final String originActivityId = 'buddy-origin-$turnId';
     if (isProactive) {
-      final String originTitle = switch (source) {
-        BuddyTurnSource.heartbeat => 'Heartbeat check-in',
-        BuddyTurnSource.watcher =>
-          'Watcher · ${primaryWatcherName ?? 'trigger'}',
-        BuddyTurnSource.subSession =>
-          'Sub-session · ${primaryWatcherName ?? 'finished'}',
-        BuddyTurnSource.reflection => 'Efficiency reflection',
-        BuddyTurnSource.voiceCall => 'Voice call',
-        BuddyTurnSource.user => 'User',
-      };
-      final String originKind = switch (source) {
-        BuddyTurnSource.heartbeat => 'buddy_heartbeat',
-        BuddyTurnSource.watcher => 'buddy_watcher',
-        BuddyTurnSource.subSession => 'buddy_sub_session',
-        BuddyTurnSource.reflection => 'buddy_reflection',
-        BuddyTurnSource.voiceCall => 'buddy_voice_call',
-        BuddyTurnSource.user => 'buddy_user',
-      };
       final ({int seq, DateTime timestamp, SessionEvent event}) originEvt =
           runtime.store.appendEvent(
             turnId,
@@ -2161,6 +2233,114 @@ class BuddyEngine {
         // Still notify listeners with visible=false so "show quiet checks"
         // views can update live.
         onBuddyEvent?.call(runtime.id, persisted.seq, false, persisted.event);
+      }
+    }
+
+    void updateActiveTurnLabel(String nextLabel) {
+      if (!isProactive || flushedProactive || _disposed) return;
+      if (runtime.activeTurnLabel == nextLabel) return;
+      runtime.activeTurnLabel = nextLabel;
+      final StoredBuddyConfig? cfg = _store.getBuddyConfig(runtime.id);
+      if (cfg != null) {
+        onBuddyUpdated?.call(_decorate(cfg));
+      }
+    }
+
+    String latestNonEmptyMessage() {
+      for (int i = messageOrder.length - 1; i >= 0; i--) {
+        final String candidate = messagesById[messageOrder[i]]!
+            .toString()
+            .trim();
+        if (candidate.isNotEmpty) return candidate;
+      }
+      return '';
+    }
+
+    bool lastSubstantiveWasMessage = false;
+    bool stalledAfterReply = false;
+    bool stalledOnInactivity = false;
+    bool promptSettled = false;
+    Timer? watchdogTimer;
+    final Completer<void> promptSettledSignal = Completer<void>();
+    final Completer<PromptResult> promptAbort = Completer<PromptResult>();
+
+    void cancelWatchdog() {
+      watchdogTimer?.cancel();
+      watchdogTimer = null;
+    }
+
+    String inactivityTimeoutMessage() =>
+        'Proactive turn timed out after '
+        '${_formatWatchdogDuration(_proactiveInactivityTimeout)} '
+        'with no activity (a tool or background command may have hung).';
+
+    void onWatchdogFired({required bool afterReply}) {
+      watchdogTimer = null;
+      if (_disposed ||
+          promptSettled ||
+          stalledAfterReply ||
+          stalledOnInactivity) {
+        return;
+      }
+      if (afterReply) {
+        stalledAfterReply = true;
+      } else {
+        stalledOnInactivity = true;
+      }
+      unawaited(() async {
+        final AgentClient? liveClient = runtime.client;
+        final String? sid = runtime.providerSessionId;
+        if (liveClient != null && !liveClient.isClosed && sid != null) {
+          try {
+            await liveClient.cancel(sid);
+          } on Object {
+            // Best-effort cancel before recycling wedged process.
+          }
+        }
+        if (!promptSettled && _stallCancelGrace > Duration.zero) {
+          await Future.any<void>(<Future<void>>[
+            promptSettledSignal.future,
+            Future<void>.delayed(_stallCancelGrace),
+          ]);
+        }
+        await _disposeLiveClient(runtime);
+        if (!promptAbort.isCompleted) {
+          if (afterReply) {
+            promptAbort.complete(const PromptResult(stopReason: 'end_turn'));
+          } else {
+            promptAbort.completeError(
+              TimeoutException(inactivityTimeoutMessage()),
+            );
+          }
+        }
+      }());
+    }
+
+    void resetWatchdog() {
+      if (!isProactive ||
+          _disposed ||
+          promptSettled ||
+          stalledAfterReply ||
+          stalledOnInactivity) {
+        return;
+      }
+      cancelWatchdog();
+      final String latest = latestNonEmptyMessage();
+      final bool hasFinalReply =
+          !alwaysSilent &&
+          lastSubstantiveWasMessage &&
+          latest.isNotEmpty &&
+          !isNoReplyReply(latest);
+      if (hasFinalReply && _postReplyStallTimeout > Duration.zero) {
+        watchdogTimer = Timer(
+          _postReplyStallTimeout,
+          () => onWatchdogFired(afterReply: true),
+        );
+      } else if (_proactiveInactivityTimeout > Duration.zero) {
+        watchdogTimer = Timer(
+          _proactiveInactivityTimeout,
+          () => onWatchdogFired(afterReply: false),
+        );
       }
     }
 
@@ -2260,6 +2440,15 @@ class BuddyEngine {
               messageOrder.add(resolvedId);
               return StringBuffer();
             }).write(text);
+            lastSubstantiveWasMessage = true;
+            if (isProactive && !alwaysSilent) {
+              final String latest = latestNonEmptyMessage();
+              if (latest.length > kBuddyNoReplySentinel.length &&
+                  !isNoReplyReply(latest)) {
+                updateActiveTurnLabel('$shortOrigin · Writing reply…');
+              }
+            }
+            resetWatchdog();
             // Buffer proactive turns (heartbeat, watcher, sub_session,
             // reflection) until completion so pre-tool commentary never leaks
             // into visible chat when the final reply is NO_REPLY.
@@ -2268,6 +2457,8 @@ class BuddyEngine {
               forceBuffer: alwaysSilent || !flushedProactive,
             );
           case AcpAgentThoughtChunk(:final text, :final messageId):
+            lastSubstantiveWasMessage = false;
+            resetWatchdog();
             recordAndEmit(
               AgentThoughtChunkEvent(
                 text: text,
@@ -2277,11 +2468,16 @@ class BuddyEngine {
             );
           case AcpToolCall(:final toolCall):
             breakSyntheticContent();
+            lastSubstantiveWasMessage = false;
             final ToolCall mapped = toolCallFromAcp(
               toolCall,
               cwd: runtime.store.workspaceDir,
             );
             runtime.toolCalls[mapped.id] = mapped;
+            updateActiveTurnLabel(
+              _formatActiveToolLabel(shortOrigin, mapped.title),
+            );
+            resetWatchdog();
             recordAndEmit(
               ToolCallEvent(toolCall: boundInitialToolCallForEmit(mapped)),
               forceBuffer: !flushedProactive,
@@ -2301,12 +2497,15 @@ class BuddyEngine {
                     cwd: runtime.store.workspaceDir,
                   );
             runtime.toolCalls[merged.id] = merged;
+            resetWatchdog();
             recordAndEmit(
               ToolCallEvent(toolCall: trimToolCallUpdateForEmit(merged)),
               forceBuffer: !flushedProactive,
             );
           case AcpPlan():
             breakSyntheticContent();
+            lastSubstantiveWasMessage = false;
+            resetWatchdog();
             recordAndEmit(
               planEventFromAcp(update),
               forceBuffer: !flushedProactive,
@@ -2324,6 +2523,7 @@ class BuddyEngine {
             if (mapped.contextLimitTokens != null) {
               runtime.sessionContextLimit = mapped.contextLimitTokens;
             }
+            resetWatchdog();
             recordAndEmit(
               usageEvt,
               forceBuffer: !flushedProactive,
@@ -2336,6 +2536,7 @@ class BuddyEngine {
             :final details,
           ):
             if (activityIds.add(id)) breakSyntheticContent();
+            resetWatchdog();
             final AgentActivityStatus mappedStatus = switch (status) {
               'completed' => AgentActivityStatus.completed,
               'failed' => AgentActivityStatus.failed,
@@ -2358,29 +2559,76 @@ class BuddyEngine {
         }
       });
 
-      final PromptResult result = await client.prompt(
+      runtime.abortActivePrompt = () {
+        if (!promptAbort.isCompleted) {
+          promptAbort.complete(const PromptResult(stopReason: 'cancelled'));
+        }
+      };
+      resetWatchdog();
+      final Future<PromptResult> promptFuture = client.prompt(
         providerSessionId,
         promptBlocks,
       );
+      unawaited(
+        promptFuture.then(
+          (_) {
+            promptSettled = true;
+            if (!promptSettledSignal.isCompleted) {
+              promptSettledSignal.complete();
+            }
+          },
+          onError: (Object _, StackTrace _) {
+            promptSettled = true;
+            if (!promptSettledSignal.isCompleted) {
+              promptSettledSignal.complete();
+            }
+          },
+        ),
+      );
+      PromptResult result;
+      try {
+        result = await Future.any<PromptResult>(<Future<PromptResult>>[
+          promptFuture,
+          promptAbort.future,
+        ]);
+      } on Object {
+        if (stalledAfterReply) {
+          result = const PromptResult(stopReason: 'end_turn');
+        } else if (stalledOnInactivity) {
+          throw TimeoutException(inactivityTimeoutMessage());
+        } else if (runtime.cancelling) {
+          result = const PromptResult(stopReason: 'cancelled');
+        } else {
+          rethrow;
+        }
+      } finally {
+        cancelWatchdog();
+      }
+      if (stalledOnInactivity) {
+        await _disposeLiveClient(runtime);
+        throw TimeoutException(inactivityTimeoutMessage());
+      }
+      if (stalledAfterReply) {
+        await _disposeLiveClient(runtime);
+      }
 
       final String trimmedReply = assistantText.toString().trim();
-      String finalMessageText = '';
-      for (int i = messageOrder.length - 1; i >= 0; i--) {
-        final String candidate = messagesById[messageOrder[i]]!
-            .toString()
-            .trim();
-        if (candidate.isNotEmpty) {
-          finalMessageText = candidate;
-          break;
-        }
-      }
+      final String finalMessageText = latestNonEmptyMessage();
       final bool cancelled =
-          runtime.cancelling || result.stopReason == 'cancelled';
+          !stalledAfterReply &&
+          (runtime.cancelling || result.stopReason == 'cancelled');
+      final bool preserveCancelledProactiveReply =
+          isProactive &&
+          cancelled &&
+          !alwaysSilent &&
+          lastSubstantiveWasMessage &&
+          finalMessageText.isNotEmpty &&
+          !isNoReplyReply(finalMessageText);
       final bool nativeSpoke =
           !alwaysSilent &&
-          !(isProactive && cancelled) &&
           (isProactive
-              ? !isNoReplyReply(finalMessageText)
+              ? ((!cancelled || preserveCancelledProactiveReply) &&
+                    !isNoReplyReply(finalMessageText))
               : trimmedReply.isNotEmpty);
 
       if (nativeSpoke && !flushedProactive) {
@@ -2555,7 +2803,9 @@ class BuddyEngine {
       }
     } on Object catch (error) {
       finalStatus = runtime.cancelling ? 'cancelled' : 'error';
-      final String message = error.toString();
+      final String message = error is TimeoutException && error.message != null
+          ? error.message!
+          : error.toString();
       if (!runtime.cancelling) {
         runtime.lastError = message;
         if (source == BuddyTurnSource.heartbeat) {
@@ -2596,11 +2846,17 @@ class BuddyEngine {
         await _disposeLiveClient(runtime);
       }
     } finally {
+      cancelWatchdog();
+      runtime.cancelForceDisposeTimer?.cancel();
+      runtime.cancelForceDisposeTimer = null;
+      runtime.abortActivePrompt = null;
       await turnSub?.cancel();
       runtime.running = false;
       runtime.cancelling = false;
       runtime.activeTurnId = null;
       runtime.activeTurnSource = null;
+      runtime.activeTurnLabel = null;
+      runtime.activeTurnStartedAt = null;
 
       final StoredBuddyConfig? currentConfig = _store.getBuddyConfig(runtime.id);
       if (currentConfig != null && !_disposed) {
@@ -3339,6 +3595,9 @@ class BuddyEngine {
       activeWatcherCount: activeWatchers,
       memoCount: memoCount,
       activeSessionStartedAt: runtime?.activeSessionStartedAt,
+      activeTurnSource: runtime?.activeTurnSource,
+      activeTurnLabel: runtime?.activeTurnLabel,
+      activeTurnStartedAt: runtime?.activeTurnStartedAt,
       lastTurnAt: runtime?.lastTurnAt,
       nextHeartbeatAt: runtime?.nextHeartbeatAt,
       lastError: runtime?.lastError,
@@ -3578,5 +3837,28 @@ class BuddyEngine {
     if (value == null) return null;
     final String trimmed = value.trim();
     return trimmed.isEmpty ? null : trimmed;
+  }
+
+  static final RegExp _whitespacePattern = RegExp(r'\s+');
+
+  static String _formatActiveToolLabel(String originTitle, String toolTitle) {
+    final String collapsed = toolTitle.trim().replaceAll(
+      _whitespacePattern,
+      ' ',
+    );
+    if (collapsed.isEmpty) return originTitle;
+    const int maxToolChars = 48;
+    final String clipped = collapsed.length <= maxToolChars
+        ? collapsed
+        : '${collapsed.substring(0, maxToolChars - 1).trimRight()}…';
+    return '$originTitle · $clipped';
+  }
+
+  static String _formatWatchdogDuration(Duration d) {
+    if (d.inMinutes >= 1 && d.inSeconds % 60 == 0) {
+      return '${d.inMinutes}m';
+    }
+    if (d.inSeconds >= 1) return '${d.inSeconds}s';
+    return '${d.inMilliseconds}ms';
   }
 }

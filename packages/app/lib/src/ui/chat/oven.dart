@@ -10,6 +10,7 @@ import 'heat_shimmer.dart';
 import 'message_view.dart';
 import 'subagent_crew.dart';
 import 'timeline.dart' show Subagent;
+import 'tool_call_heat.dart';
 
 /// What the oven at the foot of the timeline is doing.
 enum TurnHeat {
@@ -86,6 +87,8 @@ class TurnFlameRow extends StatefulWidget {
     this.backgroundTasks = const <String>[],
     this.cwd,
     this.flameColor,
+    this.statusLabel,
+    this.since,
   });
 
   final TurnHeat heat;
@@ -110,6 +113,14 @@ class TurnFlameRow extends StatefulWidget {
 
   /// Optional custom flame color (used by Buddy timelines).
   final Color? flameColor;
+
+  /// Optional status line replacing [turnHeatLabel] while reachable (used by
+  /// Buddy proactive checks so the user sees what Buddy is checking).
+  final String? statusLabel;
+
+  /// Optional UTC start timestamp for the active turn; when set and reachable,
+  /// renders a muted [ElapsedTime] counter at the end of the row.
+  final DateTime? since;
 
   @override
   State<TurnFlameRow> createState() => _TurnFlameRowState();
@@ -154,6 +165,8 @@ class _TurnFlameRowState extends State<TurnFlameRow>
   late int _shownSeed = widget.seed;
   late List<Subagent> _shownCrew = widget.crew;
   late List<String> _shownBackgroundTasks = widget.backgroundTasks;
+  late String? _shownStatusLabel = widget.statusLabel;
+  late DateTime? _shownSince = widget.since;
   bool _crewOpen = false;
   bool _still = false;
 
@@ -182,6 +195,8 @@ class _TurnFlameRowState extends State<TurnFlameRow>
     _shownSeed = widget.seed;
     _shownCrew = widget.crew;
     _shownBackgroundTasks = widget.backgroundTasks;
+    _shownStatusLabel = widget.statusLabel;
+    _shownSince = widget.since;
     if (widget.unreachable != oldWidget.unreachable) _syncShimmer();
     if (_lit.isCompleted || _lit.status == AnimationStatus.forward) return;
     if (_still) {
@@ -226,11 +241,13 @@ class _TurnFlameRowState extends State<TurnFlameRow>
     final String? unreachable = widget.unreachable;
     final String label =
         unreachable ??
-        turnHeatLabel(
-          _shown,
-          _shownSeed,
-          backgroundTasks: _shownBackgroundTasks,
-        );
+        (_shownStatusLabel != null && _shownStatusLabel!.isNotEmpty
+            ? _shownStatusLabel!
+            : turnHeatLabel(
+                _shown,
+                _shownSeed,
+                backgroundTasks: _shownBackgroundTasks,
+              ));
     final List<Subagent> crew = _shownCrew;
     final Widget crewList = _crewOpen && crew.isNotEmpty
         ? SubagentList(subagents: crew, live: true, cwd: widget.cwd)
@@ -284,7 +301,9 @@ class _TurnFlameRowState extends State<TurnFlameRow>
                   // The old label fades out before the new one fades in,
                   // so the two words never overprint.
                   child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 320),
+                    duration: _still
+                        ? Duration.zero
+                        : const Duration(milliseconds: 320),
                     switchInCurve: const Interval(0.5, 1),
                     switchOutCurve: const Interval(0.5, 1),
                     layoutBuilder: _leftAligned,
@@ -303,6 +322,24 @@ class _TurnFlameRowState extends State<TurnFlameRow>
               ),
             ),
           ),
+          if (_shownSince != null && unreachable == null)
+            Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: FadeTransition(
+                opacity: _label,
+                child: ElapsedTime(
+                  key: const Key('turn-flame-elapsed'),
+                  since: _shownSince,
+                  running: widget.heat != TurnHeat.off,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: muted,
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (crew.isNotEmpty)
             FadeTransition(
               opacity: _label,

@@ -267,7 +267,10 @@ lib/src/buddy/      Multi-Buddy proactive companion engine (`BuddyEngine`, `Budd
                     `send_session_message` for spawning and replying to regular SpeedDial
                     sessions), wake automatically on delegated sub-session turn completion
                     (`sub_session` turn source) with configurable sub-session harness/model/thinking
-                    defaults (defaulting to Buddy's own setup), support full-duplex Gemini Live
+                    defaults (defaulting to Buddy's own setup), guard proactive turns against
+                    stalled/dangling background tasks (post-reply stall recovery, general
+                    inactivity timeout, reply-preserving cancel, and live active-turn status
+                    metadata), support full-duplex Gemini Live
                     Interactions voice calls (`buddies.call.*`: daemon mints interaction-scoped
                     ephemeral tokens while keeping `GEMINI_API_KEY` daemon-side, silently seeds
                     recent `buddy.db` history, proxies the Buddy's full SpeedDial + enabled MCP

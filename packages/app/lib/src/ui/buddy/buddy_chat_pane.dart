@@ -677,6 +677,16 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
           _items,
           sending: sending,
         );
+        final String? turnStatusLabel =
+            !dormant && buddy.status == BuddyStatus.checking
+                ? buddy.activeTurnLabel
+                : null;
+        final DateTime? turnSince =
+            !dormant &&
+                (buddy.status == BuddyStatus.checking ||
+                    buddy.status == BuddyStatus.running)
+            ? buddy.activeTurnStartedAt
+            : null;
         final String? unreachable = switch (conn) {
           ConnectionStatus.failed => 'Daemon unreachable',
           final ConnectionStatus link when link.outOfReach => 'Reconnecting…',
@@ -1061,6 +1071,8 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
                             ),
                             unreachable: unreachable,
                             flameColor: buddyColor,
+                            turnStatusLabel: turnStatusLabel,
+                            turnSince: turnSince,
                             openLocalFile: _openLocalFile,
                             onReply: (String quote, String reply) =>
                                 data.replies.add(

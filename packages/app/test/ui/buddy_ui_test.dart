@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
@@ -20,6 +19,7 @@ import 'package:speeddial_app/src/ui/chat/replies.dart';
 import 'package:speeddial_app/src/ui/chat/timeline.dart';
 import 'package:speeddial_app/src/ui/flame.dart';
 import 'package:speeddial_app/src/ui/home/fresh_arrival.dart';
+import 'package:speeddial_app/src/ui/home/home_cards.dart';
 import 'package:speeddial_app/src/ui/left/left_rail.dart';
 import 'package:speeddial_app/src/ui/shell.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
@@ -1898,6 +1898,132 @@ void main() {
         data.buddies.buddyById('test', errored.id)?.status,
         equals(BuddyStatus.idle),
       );
+    },
+  );
+
+  testWidgets(
+    'Buddy checking shows active turn label and elapsed time, falls back to Keeping warm, and hides elapsed while dormant',
+    (WidgetTester tester) async {
+      final _ControlledSendBuddyClient fake = _ControlledSendBuddyClient(
+        initialEvents: <SessionEvent>[
+          UserMessageEvent(
+            text: 'Build both apps',
+            seq: 1,
+            timestamp: DateTime.utc(2026, 12, 30, 7, 44),
+          ),
+        ],
+      );
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy base = data.buddies.buddiesFor('test').first;
+      final DateTime startedAt = DateTime.now().toUtc().subtract(
+        const Duration(seconds: 75),
+      );
+
+      // Checking with activeTurnLabel + activeTurnStartedAt shows the live
+      // check label and elapsed time in BuddyChatPane and on BuddyHomeCard.
+      final Buddy checkingLabeled = base.copyWith(
+        status: BuddyStatus.checking,
+        activeTurnSource: () => BuddyTurnSource.subSession,
+        activeTurnLabel: () => 'Sub-session · Writing reply…',
+        activeTurnStartedAt: () => startedAt,
+      );
+      data.buddies.rememberBuddy('test', checkingLabeled);
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: Scaffold(
+              body: Column(
+                children: <Widget>[
+                  HomeBuddyCard(
+                    buddy: checkingLabeled,
+                    daemonName: 'Local',
+                    dormant: false,
+                    now: DateTime.now(),
+                    onTap: () {},
+                  ),
+                  Expanded(
+                    child: BuddyChatPane(daemonId: 'test', buddyId: base.id),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        find.text('Sub-session · Writing reply…'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Local · Sub-session · Writing reply…'),
+        findsOneWidget,
+      );
+      expect(find.text('Keeping warm…'), findsNothing);
+      expect(find.byKey(const Key('turn-flame-elapsed')), findsOneWidget);
+      expect(find.textContaining('1m 1'), findsOneWidget);
+
+      // Daemon unreachable turns the flame row dormant and hides elapsed time.
+      data.connections.setStatus('test', ConnectionStatus.failed);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('Daemon unreachable'), findsWidgets);
+      expect(find.byKey(const Key('turn-flame-elapsed')), findsNothing);
+
+      // Reconnected without activeTurnLabel (older daemon) falls back cleanly.
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      data.buddies.rememberBuddy(
+        'test',
+        base.copyWith(
+          status: BuddyStatus.checking,
+          activeTurnSource: () => null,
+          activeTurnLabel: () => null,
+          activeTurnStartedAt: () => null,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Keeping warm…'), findsOneWidget);
+      expect(find.byKey(const Key('turn-flame-elapsed')), findsNothing);
+
+      // Reduced motion: checking and settling back to idle leave zero running
+      // animations.
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      data.buddies.rememberBuddy('test', checkingLabeled);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Sub-session · Writing reply…'),
+        findsOneWidget,
+      );
+      expect(tester.hasRunningAnimations, isFalse);
+
+      data.buddies.rememberBuddy(
+        'test',
+        base.copyWith(
+          status: BuddyStatus.idle,
+          activeTurnSource: () => null,
+          activeTurnLabel: () => null,
+          activeTurnStartedAt: () => null,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('turn-flame-elapsed')), findsNothing);
+      expect(tester.hasRunningAnimations, isFalse);
     },
   );
 }

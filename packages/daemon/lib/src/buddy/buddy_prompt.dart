@@ -94,6 +94,9 @@ String buildBuddySystemPrompt({
       'SpeedDial sessions: use the speeddial MCP tools `search_projects`, `start_session`, `send_session_message`, and `read_session_transcript` to delegate project work into regular SpeedDial sessions. You will automatically be notified when a session you started finishes a turn.',
     )
     ..writeln(
+      'Do not leave finite background shell commands or tasks running when you finish a turn — wait for them, kill stalled ones, or delegate long-running work via `start_session` or a watcher. A dangling background task can keep your turn open and delay delivery of your reply.',
+    )
+    ..writeln(
       'On heartbeat, watcher, or sub-session notifications, skip pre-tool commentary; if nothing needs the user\'s attention, reply with exactly: $kBuddyNoReplySentinel',
     );
 

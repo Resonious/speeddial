@@ -157,6 +157,14 @@ DateTime? _parseOptionalTimestamp(Object? value) {
   return DateTime.parse(value as String).toUtc();
 }
 
+BuddyTurnSource? _parseOptionalTurnSource(Object? value) {
+  if (value is! String || value.isEmpty) return null;
+  for (final BuddyTurnSource source in BuddyTurnSource.values) {
+    if (source.wire == value) return source;
+  }
+  return null;
+}
+
 List<String> _parseStringList(Object? value) {
   if (value is! List) return const <String>[];
   return List<String>.unmodifiable(value.cast<String>());
@@ -205,6 +213,9 @@ class Buddy {
     this.activeWatcherCount = 0,
     this.memoCount = 0,
     this.activeSessionStartedAt,
+    this.activeTurnSource,
+    this.activeTurnLabel,
+    this.activeTurnStartedAt,
     this.lastTurnAt,
     this.nextHeartbeatAt,
     this.lastError,
@@ -251,6 +262,15 @@ class Buddy {
   final int activeWatcherCount;
   final int memoCount;
   final DateTime? activeSessionStartedAt;
+
+  /// Non-null while a turn is actively running on the daemon.
+  final BuddyTurnSource? activeTurnSource;
+
+  /// Concise description of the active proactive check (e.g. origin + step).
+  final String? activeTurnLabel;
+
+  /// UTC timestamp when the active turn started, or null while idle.
+  final DateTime? activeTurnStartedAt;
   final DateTime? lastTurnAt;
   final DateTime? nextHeartbeatAt;
   final String? lastError;
@@ -286,6 +306,9 @@ class Buddy {
     int? activeWatcherCount,
     int? memoCount,
     DateTime? Function()? activeSessionStartedAt,
+    BuddyTurnSource? Function()? activeTurnSource,
+    String? Function()? activeTurnLabel,
+    DateTime? Function()? activeTurnStartedAt,
     DateTime? Function()? lastTurnAt,
     DateTime? Function()? nextHeartbeatAt,
     String? Function()? lastError,
@@ -331,6 +354,15 @@ class Buddy {
     activeSessionStartedAt: activeSessionStartedAt == null
         ? this.activeSessionStartedAt
         : activeSessionStartedAt(),
+    activeTurnSource: activeTurnSource == null
+        ? this.activeTurnSource
+        : activeTurnSource(),
+    activeTurnLabel: activeTurnLabel == null
+        ? this.activeTurnLabel
+        : activeTurnLabel(),
+    activeTurnStartedAt: activeTurnStartedAt == null
+        ? this.activeTurnStartedAt
+        : activeTurnStartedAt(),
     lastTurnAt: lastTurnAt == null ? this.lastTurnAt : lastTurnAt(),
     nextHeartbeatAt: nextHeartbeatAt == null
         ? this.nextHeartbeatAt
@@ -378,6 +410,9 @@ class Buddy {
     activeSessionStartedAt: _parseOptionalTimestamp(
       json['activeSessionStartedAt'],
     ),
+    activeTurnSource: _parseOptionalTurnSource(json['activeTurnSource']),
+    activeTurnLabel: json['activeTurnLabel'] as String?,
+    activeTurnStartedAt: _parseOptionalTimestamp(json['activeTurnStartedAt']),
     lastTurnAt: _parseOptionalTimestamp(json['lastTurnAt']),
     nextHeartbeatAt: _parseOptionalTimestamp(json['nextHeartbeatAt']),
     lastError: json['lastError'] as String?,
@@ -415,6 +450,9 @@ class Buddy {
     'activeWatcherCount': activeWatcherCount,
     'memoCount': memoCount,
     'activeSessionStartedAt': activeSessionStartedAt?.toUtc().toIso8601String(),
+    'activeTurnSource': activeTurnSource?.wire,
+    'activeTurnLabel': activeTurnLabel,
+    'activeTurnStartedAt': activeTurnStartedAt?.toUtc().toIso8601String(),
     'lastTurnAt': lastTurnAt?.toUtc().toIso8601String(),
     'nextHeartbeatAt': nextHeartbeatAt?.toUtc().toIso8601String(),
     'lastError': lastError,
@@ -454,6 +492,9 @@ class Buddy {
       other.activeWatcherCount == activeWatcherCount &&
       other.memoCount == memoCount &&
       other.activeSessionStartedAt == activeSessionStartedAt &&
+      other.activeTurnSource == activeTurnSource &&
+      other.activeTurnLabel == activeTurnLabel &&
+      other.activeTurnStartedAt == activeTurnStartedAt &&
       other.lastTurnAt == lastTurnAt &&
       other.nextHeartbeatAt == nextHeartbeatAt &&
       other.lastError == lastError &&
@@ -491,6 +532,9 @@ class Buddy {
     activeWatcherCount,
     memoCount,
     activeSessionStartedAt,
+    activeTurnSource,
+    activeTurnLabel,
+    activeTurnStartedAt,
     lastTurnAt,
     nextHeartbeatAt,
     lastError,

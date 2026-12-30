@@ -1179,6 +1179,17 @@ recorded as a silent turn and suppressed from the visible chat timeline and
 `ntfy`/mobile push notifications (even if earlier pre-tool commentary was
 emitted during the turn). Rows inserted directly by the agent into `messages`
 with `role = 'buddy'` are also detected and broadcast as visible Buddy messages.
+To prevent a hung tool or dangling background task from trapping a proactive
+turn indefinitely, the daemon runs two watchdogs: if a proactive turn emits a
+non-`NO_REPLY` final message with no subsequent tool call or thought and then
+produces no transport updates for 2 minutes, the daemon cancels and recycles
+the live agent process while recovering and delivering that reply; if a
+proactive turn produces no transport updates at all for 10 minutes, it is
+cancelled, recycled, and recorded as an error so queued work can continue.
+Cancelling a proactive turn (`buddies.cancel`) also preserves and flushes a
+non-`NO_REPLY` reply when that reply was already the turn's latest substantive
+output (pre-tool narration before a cancelled tool remains suppressed), and
+force-disposes a wedged agent process if it ignores `session/cancel`.
 
 ```ts
 BuddyStatus = "idle" | "running" | "checking" | "waking" | "on_call" | "paused" | "error"
@@ -1217,6 +1228,9 @@ Buddy = {
   activeWatcherCount: int,
   memoCount: int,
   activeSessionStartedAt: string | null,
+  activeTurnSource?: BuddyTurnSource | null, // non-null while a turn is actively running
+  activeTurnLabel?: string | null,           // concise label for an active proactive check (origin + current step)
+  activeTurnStartedAt?: string | null,       // ISO-8601 UTC timestamp when the active turn started
   lastTurnAt: string | null,
   nextHeartbeatAt: string | null,
   lastError: string | null,

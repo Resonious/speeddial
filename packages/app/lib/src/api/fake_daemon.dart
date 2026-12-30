@@ -3623,7 +3623,13 @@ class FakeDaemonClient implements DaemonClient {
     if (existing == null) {
       throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
     }
-    final Buddy checking = existing.copyWith(status: BuddyStatus.checking);
+    final DateTime startedAt = DateTime.now().toUtc();
+    final Buddy checking = existing.copyWith(
+      status: BuddyStatus.checking,
+      activeTurnSource: () => BuddyTurnSource.heartbeat,
+      activeTurnLabel: () => 'Heartbeat check-in',
+      activeTurnStartedAt: () => startedAt,
+    );
     _buddies[buddyId] = checking;
     _buddyUpdatesController.add(checking);
     unawaited(() async {
@@ -3649,6 +3655,9 @@ class FakeDaemonClient implements DaemonClient {
         status: _buddies[buddyId]!.paused
             ? BuddyStatus.paused
             : BuddyStatus.idle,
+        activeTurnSource: () => null,
+        activeTurnLabel: () => null,
+        activeTurnStartedAt: () => null,
         lastTurnAt: () => now,
         updatedAt: now,
       );

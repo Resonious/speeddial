@@ -2087,6 +2087,568 @@ void main() {
       }
     });
   });
+
+  group('BuddyEngine proactive stall resilience', () {
+    late DaemonStore store;
+    late ProviderRegistry providers;
+    late DateTime clock;
+
+    setUp(() {
+      clock = DateTime.utc(2026, 12, 30, 7, 45);
+      store = DaemonStore(':memory:');
+      providers = ProviderRegistry(
+        modelsProbe: (_) async => const <String>[],
+        catalogProbe: (_) async => const <String>[],
+      );
+    });
+
+    tearDown(() {
+      store.dispose();
+    });
+
+    AcpToolCall runningTool(String id, String title) => AcpToolCall(
+      toolCall: AcpToolCallData(
+        id: id,
+        title: title,
+        kind: 'execute',
+        status: 'running',
+        content: const <AcpToolCallContent>[],
+        locations: const <AcpToolCallLocation>[],
+        rawInput: const <String, Object?>{},
+        rawOutput: const <String, Object?>{},
+      ),
+    );
+
+    test('system prompt warns against leaving finite background tasks dangling', () {
+      final Buddy buddy = Buddy(
+        id: 'b-prompt',
+        name: 'VPT',
+        providerId: 'antigravity',
+        dbPath: '/tmp/buddy.db',
+        createdAt: DateTime.utc(2026, 12, 30),
+        updatedAt: DateTime.utc(2026, 12, 30),
+      );
+      final String prompt = buildBuddySystemPrompt(
+        buddy: buddy,
+        memos: const <BuddyMemo>[],
+        now: DateTime.utc(2026, 12, 30),
+      );
+      expect(prompt, contains('Do not leave finite background shell commands'));
+      expect(prompt, contains('delay delivery of your reply'));
+    });
+
+    test(
+      'recovers reply and recycles wedged client when proactive turn stalls after speaking',
+      () async {
+        final List<_ControllableBuddyAgentClient> spawned =
+            <_ControllableBuddyAgentClient>[];
+        final List<Buddy> buddySnapshots = <Buddy>[];
+        final List<String> proactiveReplies = <String>[];
+        final List<String> allReplies = <String>[];
+
+        final BuddyEngine stallEngine = BuddyEngine(
+          store: store,
+          providers: providers,
+          now: () => clock,
+          watcherPollInterval: const Duration(hours: 1),
+          postReplyStallTimeout: const Duration(milliseconds: 80),
+          proactiveInactivityTimeout: const Duration(seconds: 5),
+          stallCancelGrace: const Duration(milliseconds: 20),
+          onBuddyUpdated: buddySnapshots.add,
+          onProactiveReply: (_, String text) => proactiveReplies.add(text),
+          onReply: (_, String text) => allReplies.add(text),
+          agentSpawner: ({
+            required ProviderSpec spec,
+            required String cwd,
+            required Map<String, String>? environment,
+            required String? systemPromptAppend,
+            required AgentPermissionHandler requestPermission,
+            required AgentQuestionHandler requestQuestions,
+            required AcpReadTextFileHandler readTextFile,
+            required AcpWriteTextFileHandler writeTextFile,
+          }) {
+            final _ControllableBuddyAgentClient client =
+                _ControllableBuddyAgentClient();
+            spawned.add(client);
+            return client;
+          },
+        );
+        addTearDown(stallEngine.dispose);
+
+        final Buddy buddy = await stallEngine.createBuddy(
+          name: 'VPT',
+          providerId: 'omp',
+          heartbeatMinutes: 0,
+        );
+
+        final Completer<void> firstPromptStarted = Completer<void>();
+        final Completer<PromptResult> neverFinishingPrompt =
+            Completer<PromptResult>();
+        final List<
+          Future<PromptResult> Function(StreamController<AcpSessionUpdate>)
+        >
+        handlers =
+            <Future<PromptResult> Function(StreamController<AcpSessionUpdate>)>[
+              (StreamController<AcpSessionUpdate> stream) {
+                firstPromptStarted.complete();
+                stream.add(
+                  runningTool(
+                    'call-find',
+                    'find ~ -maxdepth 4 -name AuthKey_*.p8',
+                  ),
+                );
+                stream.add(
+                  const AcpAgentMessageChunk(
+                    text: 'Both builds hit the same local signing blocker.',
+                    messageId: 'step-86',
+                  ),
+                );
+                stream.add(const AcpUsageUpdate(size: 100000, used: 82900));
+                return neverFinishingPrompt.future;
+              },
+              (StreamController<AcpSessionUpdate> stream) async {
+                stream.add(
+                  const AcpAgentMessageChunk(
+                    text: 'Kicking off CI builds now!',
+                    messageId: 'step-2',
+                  ),
+                );
+                await Future<void>.delayed(Duration.zero);
+                return const PromptResult(stopReason: 'end_turn');
+              },
+            ];
+
+        stallEngine.notifySubSessionFinished(
+          SubSessionFinishedEvent(
+            sessionId: 'sess-1',
+            projectId: 'proj-1',
+            title: 'Build Staging vpt-technologist',
+            outcome: 'completed',
+            finalText: 'Signing cert expired',
+            finishedAt: clock,
+          ),
+          buddyId: buddy.id,
+        );
+
+        await _waitUntil(() => spawned.isNotEmpty);
+        spawned.first.onPrompt = handlers[0];
+        await firstPromptStarted.future;
+
+        await _waitUntil(
+          () =>
+              stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.idle &&
+              proactiveReplies.isNotEmpty,
+        );
+
+        expect(
+          proactiveReplies,
+          equals(<String>['Both builds hit the same local signing blocker.']),
+        );
+        expect(
+          allReplies,
+          equals(<String>['Both builds hit the same local signing blocker.']),
+        );
+        expect(spawned.first.cancelCalls, equals(1));
+        expect(spawned.first.isClosed, isTrue);
+
+        expect(
+          buddySnapshots.any(
+            (Buddy b) =>
+                b.status == BuddyStatus.checking &&
+                b.activeTurnSource == BuddyTurnSource.subSession &&
+                (b.activeTurnLabel ?? '').contains(
+                  'Sub-session · Build Staging vpt-technologist',
+                ) &&
+                b.activeTurnStartedAt != null,
+          ),
+          isTrue,
+        );
+        expect(
+          buddySnapshots.any(
+            (Buddy b) =>
+                b.status == BuddyStatus.checking &&
+                (b.activeTurnLabel ?? '').contains('Writing reply…'),
+          ),
+          isTrue,
+        );
+        final Buddy settled = stallEngine.getBuddy(buddy.id)!;
+        expect(settled.activeTurnSource, isNull);
+        expect(settled.activeTurnLabel, isNull);
+        expect(settled.activeTurnStartedAt, isNull);
+        expect(settled.unreadCount, equals(1));
+
+        final BuddyHistoryPage visible = stallEngine.history(buddy.id);
+        expect(
+          visible.events
+              .whereType<AgentMessageChunkEvent>()
+              .map((e) => e.text)
+              .join(),
+          contains('Both builds hit the same local signing blocker.'),
+        );
+        expect(stallEngine.listTurns(buddy.id).first.status, equals('completed'));
+        expect(stallEngine.listTurns(buddy.id).first.spoke, isTrue);
+
+        await stallEngine.sendMessage(buddy.id, text: 'Run CI');
+        await _waitUntil(() => spawned.length == 2);
+        spawned[1].onPrompt = handlers[1];
+        await _waitUntil(
+          () =>
+              stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.idle &&
+              allReplies.length == 2,
+        );
+        expect(allReplies.last, equals('Kicking off CI builds now!'));
+      },
+    );
+
+    test(
+      'does not trigger post-reply stall when a tool call starts after pre-tool commentary',
+      () async {
+        final List<_ControllableBuddyAgentClient> spawned =
+            <_ControllableBuddyAgentClient>[];
+        final List<String> proactiveReplies = <String>[];
+
+        final BuddyEngine stallEngine = BuddyEngine(
+          store: store,
+          providers: providers,
+          now: () => clock,
+          watcherPollInterval: const Duration(hours: 1),
+          postReplyStallTimeout: const Duration(milliseconds: 60),
+          proactiveInactivityTimeout: const Duration(seconds: 5),
+          stallCancelGrace: const Duration(milliseconds: 20),
+          onProactiveReply: (_, String text) => proactiveReplies.add(text),
+          agentSpawner: ({
+            required ProviderSpec spec,
+            required String cwd,
+            required Map<String, String>? environment,
+            required String? systemPromptAppend,
+            required AgentPermissionHandler requestPermission,
+            required AgentQuestionHandler requestQuestions,
+            required AcpReadTextFileHandler readTextFile,
+            required AcpWriteTextFileHandler writeTextFile,
+          }) {
+            final _ControllableBuddyAgentClient client =
+                _ControllableBuddyAgentClient();
+            spawned.add(client);
+            return client;
+          },
+        );
+        addTearDown(stallEngine.dispose);
+
+        final Buddy buddy = await stallEngine.createBuddy(
+          name: 'Watcher',
+          providerId: 'omp',
+          heartbeatMinutes: 0,
+        );
+        await stallEngine.nudge(buddy.id);
+        await _waitUntil(() => spawned.isNotEmpty);
+        spawned.first.onPrompt =
+            (StreamController<AcpSessionUpdate> stream) async {
+              stream.add(
+                const AcpAgentMessageChunk(
+                  text: 'Let me check the logs first.',
+                  messageId: 'pre-tool',
+                ),
+              );
+              stream.add(runningTool('call-slow', 'Check logs'));
+              await Future<void>.delayed(const Duration(milliseconds: 140));
+              stream.add(
+                const AcpAgentMessageChunk(
+                  text: 'NO_REPLY',
+                  messageId: 'final',
+                ),
+              );
+              await Future<void>.delayed(Duration.zero);
+              return const PromptResult(stopReason: 'end_turn');
+            };
+
+        await _waitUntil(
+          () =>
+              stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.idle &&
+              stallEngine.listTurns(buddy.id).first.status == 'completed',
+        );
+        expect(spawned.first.cancelCalls, equals(0));
+        expect(spawned.first.isClosed, isFalse);
+        expect(proactiveReplies, isEmpty);
+        expect(stallEngine.listTurns(buddy.id).first.spoke, isFalse);
+      },
+    );
+
+    test(
+      'proactive inactivity timeout cancels hung tool, records error, and unblocks queue',
+      () async {
+        final List<_ControllableBuddyAgentClient> spawned =
+            <_ControllableBuddyAgentClient>[];
+        final List<String> allReplies = <String>[];
+
+        final BuddyEngine stallEngine = BuddyEngine(
+          store: store,
+          providers: providers,
+          now: () => clock,
+          watcherPollInterval: const Duration(hours: 1),
+          postReplyStallTimeout: const Duration(milliseconds: 60),
+          proactiveInactivityTimeout: const Duration(milliseconds: 100),
+          stallCancelGrace: const Duration(milliseconds: 20),
+          onReply: (_, String text) => allReplies.add(text),
+          agentSpawner: ({
+            required ProviderSpec spec,
+            required String cwd,
+            required Map<String, String>? environment,
+            required String? systemPromptAppend,
+            required AgentPermissionHandler requestPermission,
+            required AgentQuestionHandler requestQuestions,
+            required AcpReadTextFileHandler readTextFile,
+            required AcpWriteTextFileHandler writeTextFile,
+          }) {
+            final _ControllableBuddyAgentClient client =
+                _ControllableBuddyAgentClient();
+            spawned.add(client);
+            return client;
+          },
+        );
+        addTearDown(stallEngine.dispose);
+
+        final Buddy buddy = await stallEngine.createBuddy(
+          name: 'HungTool',
+          providerId: 'omp',
+          heartbeatMinutes: 0,
+        );
+        await stallEngine.nudge(buddy.id);
+        await _waitUntil(() => spawned.isNotEmpty);
+        spawned.first.onPrompt = (StreamController<AcpSessionUpdate> stream) {
+          stream.add(runningTool('call-hung', 'find ~'));
+          return Completer<PromptResult>().future;
+        };
+
+        await _waitUntil(
+          () => stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.error,
+        );
+        final Buddy errored = stallEngine.getBuddy(buddy.id)!;
+        expect(errored.lastError, contains('Proactive turn timed out'));
+        expect(errored.activeTurnSource, isNull);
+        expect(errored.activeTurnLabel, isNull);
+        expect(spawned.first.isClosed, isTrue);
+        expect(stallEngine.listTurns(buddy.id).first.status, equals('error'));
+
+        await stallEngine.sendMessage(buddy.id, text: 'Are you back?');
+        await _waitUntil(() => spawned.length == 2);
+        spawned[1].onPrompt = (StreamController<AcpSessionUpdate> stream) async {
+          stream.add(const AcpAgentMessageChunk(text: 'Back!', messageId: 'm'));
+          await Future<void>.delayed(Duration.zero);
+          return const PromptResult(stopReason: 'end_turn');
+        };
+        await _waitUntil(
+          () =>
+              stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.idle &&
+              allReplies.contains('Back!'),
+        );
+      },
+    );
+
+    test(
+      'manual cancel preserves completed proactive reply even on wedged client, but suppresses pre-tool narration',
+      () async {
+        final List<_ControllableBuddyAgentClient> spawned =
+            <_ControllableBuddyAgentClient>[];
+        final BuddyEngine stallEngine = BuddyEngine(
+          store: store,
+          providers: providers,
+          now: () => clock,
+          watcherPollInterval: const Duration(hours: 1),
+          postReplyStallTimeout: const Duration(minutes: 5),
+          proactiveInactivityTimeout: const Duration(minutes: 10),
+          cancelForceDisposeTimeout: const Duration(milliseconds: 50),
+          agentSpawner: ({
+            required ProviderSpec spec,
+            required String cwd,
+            required Map<String, String>? environment,
+            required String? systemPromptAppend,
+            required AgentPermissionHandler requestPermission,
+            required AgentQuestionHandler requestQuestions,
+            required AcpReadTextFileHandler readTextFile,
+            required AcpWriteTextFileHandler writeTextFile,
+          }) {
+            final _ControllableBuddyAgentClient client =
+                _ControllableBuddyAgentClient();
+            spawned.add(client);
+            return client;
+          },
+        );
+        addTearDown(stallEngine.dispose);
+
+        final Buddy buddy = await stallEngine.createBuddy(
+          name: 'CancelTest',
+          providerId: 'omp',
+          heartbeatMinutes: 0,
+        );
+
+        final Completer<void> replyEmitted = Completer<void>();
+        await stallEngine.nudge(buddy.id);
+        await _waitUntil(() => spawned.isNotEmpty);
+        spawned.first.onPrompt = (StreamController<AcpSessionUpdate> stream) {
+          stream.add(
+            const AcpAgentMessageChunk(
+              text: 'Build failed due to expired cert.',
+              messageId: 'final-msg',
+            ),
+          );
+          replyEmitted.complete();
+          return Completer<PromptResult>().future;
+        };
+        await replyEmitted.future;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await stallEngine.cancel(buddy.id);
+
+        await _waitUntil(
+          () => stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.idle,
+        );
+        expect(spawned.first.isClosed, isTrue);
+        final BuddyHistoryPage visibleAfterReplyCancel = stallEngine.history(
+          buddy.id,
+        );
+        expect(
+          visibleAfterReplyCancel.events
+              .whereType<AgentMessageChunkEvent>()
+              .map((e) => e.text)
+              .join(),
+          contains('Build failed due to expired cert.'),
+        );
+
+        final Completer<void> toolStarted = Completer<void>();
+        await stallEngine.nudge(buddy.id);
+        await _waitUntil(() => spawned.length == 2);
+        spawned[1].onPrompt = (StreamController<AcpSessionUpdate> stream) {
+          stream.add(
+            const AcpAgentMessageChunk(
+              text: 'Hold on, checking logs...',
+              messageId: 'narration',
+            ),
+          );
+          stream.add(runningTool('call-2', 'Check logs'));
+          toolStarted.complete();
+          return Completer<PromptResult>().future;
+        };
+        await toolStarted.future;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await stallEngine.cancel(buddy.id);
+
+        await _waitUntil(
+          () =>
+              stallEngine.getBuddy(buddy.id)!.status == BuddyStatus.idle &&
+              stallEngine.listTurns(buddy.id).length == 2 &&
+              stallEngine.listTurns(buddy.id).first.status == 'cancelled',
+        );
+        final BuddyHistoryPage visibleAfterToolCancel = stallEngine.history(
+          buddy.id,
+        );
+        expect(
+          visibleAfterToolCancel.events
+              .whereType<AgentMessageChunkEvent>()
+              .map((e) => e.text)
+              .join(),
+          isNot(contains('Hold on, checking logs...')),
+        );
+      },
+    );
+  });
+}
+
+class _ControllableBuddyAgentClient implements AgentClient {
+  Future<PromptResult> Function(StreamController<AcpSessionUpdate> stream)?
+  onPrompt;
+
+  final Map<String, StreamController<AcpSessionUpdate>> _streams =
+      <String, StreamController<AcpSessionUpdate>>{};
+  int _sessionCounter = 0;
+  int cancelCalls = 0;
+  bool _closed = false;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  Future<InitializeResult> get initialized async => const InitializeResult(
+    protocolVersion: 1,
+    agentCapabilities: <String, Object?>{},
+    authMethods: <String>[],
+  );
+
+  @override
+  Stream<String> get stderrLines => const Stream<String>.empty();
+
+  @override
+  Future<void> authenticate(String methodId) async {}
+
+  @override
+  Future<({String sessionId, List<AcpConfigOption> configOptions})> newSession({
+    required String cwd,
+    List<Map<String, Object?>> mcpServers = const <Map<String, Object?>>[],
+    String? model,
+    String? provider,
+    SessionSandboxMode? sandboxMode,
+    bool yolo = false,
+    bool shortPrompt = false,
+  }) async {
+    final String sid = 'ctrl-session-${++_sessionCounter}';
+    _streams[sid] = StreamController<AcpSessionUpdate>.broadcast();
+    return (sessionId: sid, configOptions: const <AcpConfigOption>[]);
+  }
+
+  @override
+  Future<List<AcpConfigOption>> loadSession({
+    required String sessionId,
+    required String cwd,
+    SessionSandboxMode? sandboxMode,
+    List<Map<String, Object?>> mcpServers = const <Map<String, Object?>>[],
+    bool yolo = false,
+    bool shortPrompt = false,
+  }) async => const <AcpConfigOption>[];
+
+  @override
+  Future<List<AcpConfigOption>> setConfigOption(
+    String sessionId,
+    String configId,
+    String value,
+  ) async => const <AcpConfigOption>[];
+
+  @override
+  Stream<AcpSessionUpdate> sessionUpdates(String sessionId) =>
+      _streams[sessionId]!.stream;
+
+  @override
+  Future<PromptResult> prompt(
+    String sessionId,
+    List<Map<String, Object?>> promptBlocks,
+  ) async {
+    while (onPrompt == null) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    return onPrompt!(_streams[sessionId]!);
+  }
+
+  @override
+  Future<void> cancel(String sessionId) async {
+    cancelCalls += 1;
+  }
+
+  @override
+  bool get supportsSteering => false;
+
+  @override
+  Future<void> steer(
+    String sessionId,
+    List<Map<String, Object?>> promptBlocks,
+  ) async {
+    throw UnsupportedError('no steering');
+  }
+
+  @override
+  Future<void> dispose() async {
+    _closed = true;
+    for (final StreamController<AcpSessionUpdate> c in _streams.values) {
+      await c.close();
+    }
+    _streams.clear();
+  }
 }
 
 class _RecordingMcpBuddyAgentClient extends _FakeBuddyAgentClient {

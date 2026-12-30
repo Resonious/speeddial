@@ -32,6 +32,9 @@ void main() {
         activeWatcherCount: 3,
         memoCount: 4,
         activeSessionStartedAt: created,
+        activeTurnSource: BuddyTurnSource.subSession,
+        activeTurnLabel: 'Sub-session · Build Staging · Writing reply…',
+        activeTurnStartedAt: updated,
         lastTurnAt: updated,
         nextHeartbeatAt: nextHeartbeat,
         lastError: null,
@@ -42,6 +45,18 @@ void main() {
       final Buddy decoded = Buddy.fromJson(buddy.toJson());
       expect(decoded, equals(buddy));
       expect(decoded.hashCode, equals(buddy.hashCode));
+
+      // Older daemons or unknown activeTurnSource values decode gracefully.
+      final Map<String, Object?> legacy = Map<String, Object?>.of(
+        buddy.toJson(),
+      )
+        ..remove('activeTurnLabel')
+        ..remove('activeTurnStartedAt')
+        ..['activeTurnSource'] = 'future_source';
+      final Buddy decodedLegacy = Buddy.fromJson(legacy);
+      expect(decodedLegacy.activeTurnSource, isNull);
+      expect(decodedLegacy.activeTurnLabel, isNull);
+      expect(decodedLegacy.activeTurnStartedAt, isNull);
     });
 
     test('BuddyMemo JSON round-trip', () {

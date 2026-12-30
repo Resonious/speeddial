@@ -995,10 +995,18 @@ class Timeline extends StatefulWidget {
     this.catchingUp = false,
     this.historyReplacementRevision = 0,
     this.flameColor,
+    this.turnStatusLabel,
+    this.turnSince,
   });
 
   /// Optional custom color for the live [TurnFlameRow] (used by Buddies).
   final Color? flameColor;
+
+  /// Optional status label overriding [turnHeatLabel] in [TurnFlameRow].
+  final String? turnStatusLabel;
+
+  /// Optional start timestamp shown as elapsed time in [TurnFlameRow].
+  final DateTime? turnSince;
 
   /// The session's working directory: tool rows show paths under it as
   /// relative ones.
@@ -1432,6 +1440,8 @@ class _TimelineState extends State<Timeline> {
                 crew: liveCrew?.subagents ?? const <Subagent>[],
                 cwd: widget.cwd,
                 flameColor: widget.flameColor,
+                turnStatusLabel: widget.turnStatusLabel,
+                turnSince: widget.turnSince,
                 forkable: widget.onFork != null,
                 // The turn's flame row is the live end as much as the
                 // newest row (opening its subagents, say).
@@ -1849,6 +1859,8 @@ class _TimelineTail extends StatelessWidget {
     required this.crew,
     required this.cwd,
     required this.flameColor,
+    required this.turnStatusLabel,
+    required this.turnSince,
     required this.forkable,
     required this.onTouch,
   });
@@ -1863,6 +1875,8 @@ class _TimelineTail extends StatelessWidget {
   /// See [Timeline.cwd].
   final String? cwd;
   final Color? flameColor;
+  final String? turnStatusLabel;
+  final DateTime? turnSince;
   final bool forkable;
   final PointerDownEventListener onTouch;
 
@@ -1889,6 +1903,8 @@ class _TimelineTail extends StatelessWidget {
             backgroundTasks: backgroundTasks,
             cwd: cwd,
             flameColor: flameColor,
+            statusLabel: turnStatusLabel,
+            since: turnSince,
           ),
         ],
       ),

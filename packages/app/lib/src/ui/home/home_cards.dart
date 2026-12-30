@@ -361,7 +361,10 @@ class HomeBuddyCard extends StatelessWidget {
     return switch (buddy.status) {
       BuddyStatus.onCall => 'On a call',
       BuddyStatus.running => 'Speaking…',
-      BuddyStatus.checking => 'Checking in…',
+      BuddyStatus.checking =>
+        buddy.activeTurnLabel != null && buddy.activeTurnLabel!.isNotEmpty
+            ? buddy.activeTurnLabel!
+            : 'Checking in…',
       BuddyStatus.waking => 'Waking…',
       BuddyStatus.paused => 'Paused',
       BuddyStatus.error => 'Needs attention',
