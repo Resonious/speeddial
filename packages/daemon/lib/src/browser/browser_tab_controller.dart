@@ -329,11 +329,45 @@ class BrowserTabController {
           final double sy = next.scrollY.isFinite
               ? math.max(0, next.scrollY)
               : 0;
-          await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
-            'expression':
-                'window.scrollTo({left:${sx.toStringAsFixed(1)},top:${sy.toStringAsFixed(1)},behavior:"instant"})',
-            'silent': true,
-          });
+          final Map<String, Object?> evalRes = await _cdpCallSafeResult(
+            'Runtime.evaluate',
+            <String, Object?>{
+              'expression':
+                  '(() => {'
+                  'window.scrollTo({left:${sx.toStringAsFixed(1)},top:${sy.toStringAsFixed(1)},behavior:"instant"});'
+                  'const vv = window.visualViewport;'
+                  'return [window.scrollX||0, window.scrollY||0, vv?vv.offsetLeft||0:0, vv?vv.offsetTop||0:0];'
+                  '})()',
+              'returnByValue': true,
+              'silent': true,
+            },
+          );
+          // On mobile viewports with wide non-responsive content (e.g. a 900px
+          // page inside a 411px visual viewport), horizontal/vertical overflow
+          // lives in Chromium's inner visualViewport rather than window.scrollX/Y.
+          // Dispatch the unsatisfied delta via mouseWheel so inner visualViewport
+          // pans smoothly to the exact target offset.
+          final Object? resultObj = evalRes['result'];
+          final Object? val = resultObj is Map ? resultObj['value'] : null;
+          if (val is List && val.length >= 4) {
+            final double actualX =
+                ((val[0] as num?)?.toDouble() ?? 0) +
+                ((val[2] as num?)?.toDouble() ?? 0);
+            final double actualY =
+                ((val[1] as num?)?.toDouble() ?? 0) +
+                ((val[3] as num?)?.toDouble() ?? 0);
+            final double remX = sx - actualX;
+            final double remY = sy - actualY;
+            if (remX.abs() > 1.5 || remY.abs() > 1.5) {
+              await _cdpCallSafe('Input.dispatchMouseEvent', <String, Object?>{
+                'type': 'mouseWheel',
+                'x': (_tab.width / 2).roundToDouble(),
+                'y': (_tab.height / 2).roundToDouble(),
+                'deltaX': remX,
+                'deltaY': remY,
+              });
+            }
+          }
         }
         if (next.pageScale != null && next.pageScale!.isFinite) {
           await _cdpCallSafe('Emulation.setPageScaleFactor', <String, Object?>{
@@ -1152,6 +1186,18 @@ class BrowserTabController {
       }
     } on Object {
       // Best-effort history refresh.
+    }
+  }
+
+  Future<Map<String, Object?>> _cdpCallSafeResult(
+    String method, [
+    Map<String, Object?> params = const <String, Object?>{},
+  ]) async {
+    if (_cdp.isClosed) return const <String, Object?>{};
+    try {
+      return await _cdp.call(method, params, sessionId);
+    } on Object {
+      return const <String, Object?>{};
     }
   }
 
