@@ -101,6 +101,8 @@ class BrowserTabController {
   BrowserTab get tab => _tab;
   BrowserFrame? get latestFrame => _latestFrame;
   bool get hasSubscribers => _subscribers.isNotEmpty;
+  List<BrowserTabSubscriber> get subscribers =>
+      _subscribers.values.toList(growable: false);
   bool get _hasFrameSubscribers =>
       _subscribers.values.any((BrowserTabSubscriber s) => !s.compositorOnly);
 

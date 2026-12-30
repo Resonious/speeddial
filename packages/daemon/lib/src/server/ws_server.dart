@@ -1101,30 +1101,49 @@ class SpeedDialServer {
       'buddies.call.refreshToken' => _buddiesCallRefreshToken(params),
       'buddies.call.end' => _buddiesCallEnd(params),
       'browser.status' => _browserStatus(),
-      'browser.launch' => _browserLaunch(params),
-      'browser.stop' => _browserStop(),
-      'browser.tabs.create' => _browserTabsCreate(params),
-      'browser.tabs.close' => _browserTabsClose(params),
-      'browser.tabs.activate' => _browserTabsActivate(params),
-      'browser.navigate' => _browserNavigate(params),
-      'browser.setViewport' => _browserSetViewport(params),
-      'browser.subscribe' => _browserSubscribe(client, params),
-      'browser.compositor.subscribe' => _browserCompositorSubscribe(
-        client,
-        params,
+      'browser.launch' => _runBrowserRpc(() => _browserLaunch(params)),
+      'browser.stop' => _runBrowserRpc(_browserStop),
+      'browser.tabs.create' => _runBrowserRpc(() => _browserTabsCreate(params)),
+      'browser.tabs.close' => _runBrowserRpc(() => _browserTabsClose(params)),
+      'browser.tabs.activate' => _runBrowserRpc(
+        () => _browserTabsActivate(params),
       ),
-      'browser.compositor.scroll' => _browserCompositorScroll(params),
+      'browser.navigate' => _runBrowserRpc(() => _browserNavigate(params)),
+      'browser.setViewport' => _runBrowserRpc(
+        () => _browserSetViewport(params),
+      ),
+      'browser.subscribe' => _runBrowserRpc(
+        () => _browserSubscribe(client, params),
+      ),
+      'browser.compositor.subscribe' => _runBrowserRpc(
+        () => _browserCompositorSubscribe(client, params),
+      ),
+      'browser.compositor.scroll' => _runBrowserRpc(
+        () => _browserCompositorScroll(params),
+      ),
       'browser.compositor.ack' => _browserCompositorAck(client, params),
       'browser.compositor.evict' => _browserCompositorEvict(client, params),
-      'browser.unsubscribe' => _browserUnsubscribe(client, params),
+      'browser.unsubscribe' => _runBrowserRpc(
+        () => _browserUnsubscribe(client, params),
+      ),
       'browser.ackFrame' => _browserAckFrame(client, params),
-      'browser.input.pointer' => _browserInputPointer(params),
-      'browser.input.key' => _browserInputKey(params),
-      'browser.input.insertText' => _browserInputInsertText(params),
-      'browser.input.blur' => _browserInputBlur(params),
-      'browser.dialog.handle' => _browserDialogHandle(params),
-      'browser.fileChooser.respond' => _browserFileChooserRespond(params),
-      'browser.attention.resolve' => _browserAttentionResolve(params),
+      'browser.input.pointer' => _runBrowserRpc(
+        () => _browserInputPointer(params),
+      ),
+      'browser.input.key' => _runBrowserRpc(() => _browserInputKey(params)),
+      'browser.input.insertText' => _runBrowserRpc(
+        () => _browserInputInsertText(params),
+      ),
+      'browser.input.blur' => _runBrowserRpc(() => _browserInputBlur(params)),
+      'browser.dialog.handle' => _runBrowserRpc(
+        () => _browserDialogHandle(params),
+      ),
+      'browser.fileChooser.respond' => _runBrowserRpc(
+        () => _browserFileChooserRespond(params),
+      ),
+      'browser.attention.resolve' => _runBrowserRpc(
+        () => _browserAttentionResolve(params),
+      ),
       _ => throw DaemonError(
         _kErrInvalidParams,
         'Unknown method: $method', // Unreachable: the peer answers -32601.
@@ -4090,6 +4109,17 @@ class SpeedDialServer {
   // -------------------------------------------------------------------------
   // browser.* RPC methods
   // -------------------------------------------------------------------------
+
+  Future<Object?> _runBrowserRpc(Future<Object?> Function() action) async {
+    try {
+      return await action();
+    } on DaemonError {
+      rethrow;
+    } on Object catch (error) {
+      stderr.writeln('[browser] RPC error: $error');
+      throw DaemonError(-32010, '$error');
+    }
+  }
 
   Object? _browserStatus() => <String, Object?>{
     'status': _browser.status().toJson(),

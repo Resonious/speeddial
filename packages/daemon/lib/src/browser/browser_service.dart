@@ -468,15 +468,18 @@ class BrowserService {
     int modifiers = 0,
   }) async {
     await ensureRunning();
-    await _requireTab(targetId).dispatchPointer(
-      kind: kind,
-      x: x,
-      y: y,
-      deltaX: deltaX,
-      deltaY: deltaY,
-      button: button,
-      clickCount: clickCount,
-      modifiers: modifiers,
+    await _withTabRetry(
+      targetId,
+      (BrowserTabController tab) => tab.dispatchPointer(
+        kind: kind,
+        x: x,
+        y: y,
+        deltaX: deltaX,
+        deltaY: deltaY,
+        button: button,
+        clickCount: clickCount,
+        modifiers: modifiers,
+      ),
     );
   }
 
@@ -490,13 +493,16 @@ class BrowserService {
     int modifiers = 0,
   }) async {
     await ensureRunning();
-    await _requireTab(targetId).dispatchKey(
-      type: type,
-      key: key,
-      code: code,
-      text: text,
-      windowsVirtualKeyCode: windowsVirtualKeyCode,
-      modifiers: modifiers,
+    await _withTabRetry(
+      targetId,
+      (BrowserTabController tab) => tab.dispatchKey(
+        type: type,
+        key: key,
+        code: code,
+        text: text,
+        windowsVirtualKeyCode: windowsVirtualKeyCode,
+        modifiers: modifiers,
+      ),
     );
   }
 
@@ -506,7 +512,51 @@ class BrowserService {
     bool replaceAll = false,
   }) async {
     await ensureRunning();
-    await _requireTab(targetId).insertText(text, replaceAll: replaceAll);
+    await _withTabRetry(
+      targetId,
+      (BrowserTabController tab) =>
+          tab.insertText(text, replaceAll: replaceAll),
+    );
+  }
+
+  static bool _isDetachedSessionError(Object error) {
+    if (error is! CdpException) return false;
+    final String msg = error.message.toLowerCase();
+    return msg.contains('session with given id not found') ||
+        msg.contains('target closed') ||
+        msg.contains('session closed');
+  }
+
+  Future<T> _withTabRetry<T>(
+    String targetId,
+    Future<T> Function(BrowserTabController tab) action,
+  ) async {
+    final BrowserTabController tab = _requireTab(targetId);
+    try {
+      return await action(tab);
+    } on Object catch (error) {
+      if (!_isDetachedSessionError(error) || _cdp == null || _cdp!.isClosed) {
+        rethrow;
+      }
+      final BrowserTab prev = tab.tab;
+      final List<BrowserTabSubscriber> prevSubs = tab.subscribers;
+      await _removeTab(targetId);
+      final BrowserTabController reattached = await _ensureTabAttached(
+        targetId,
+        url: prev.url,
+        title: prev.title,
+      );
+      await reattached.setViewport(
+        mode: prev.viewportMode,
+        width: prev.width,
+        height: prev.height,
+        deviceScaleFactor: prev.deviceScaleFactor,
+      );
+      for (final BrowserTabSubscriber sub in prevSubs) {
+        await reattached.subscribe(sub);
+      }
+      return action(reattached);
+    }
   }
 
   Future<void> blurInput(String targetId) async {
@@ -860,6 +910,40 @@ class BrowserService {
         final String? id = event.params['targetId'] as String?;
         if (id != null) {
           unawaited(_removeTab(id));
+        }
+      case 'Target.detachedFromTarget':
+        final String? detachedSid = event.params['sessionId'] as String?;
+        final String? detachedTid =
+            (event.params['targetId'] as String?) ??
+            (detachedSid != null ? _tabsBySessionId[detachedSid]?.targetId : null);
+        if (detachedTid != null && _tabsByTargetId.containsKey(detachedTid)) {
+          final BrowserTabController oldTab = _tabsByTargetId[detachedTid]!;
+          final BrowserTab prev = oldTab.tab;
+          final List<BrowserTabSubscriber> prevSubs = oldTab.subscribers;
+          unawaited(
+            _removeTab(detachedTid).then((_) async {
+              if (_disposed || _cdp == null || _cdp!.isClosed) return;
+              try {
+                final BrowserTabController reattached = await _ensureTabAttached(
+                  detachedTid,
+                  url: prev.url,
+                  title: prev.title,
+                );
+                await reattached.setViewport(
+                  mode: prev.viewportMode,
+                  width: prev.width,
+                  height: prev.height,
+                  deviceScaleFactor: prev.deviceScaleFactor,
+                );
+                for (final BrowserTabSubscriber sub in prevSubs) {
+                  await reattached.subscribe(sub);
+                }
+                _emitStatus();
+              } on Object {
+                // Target no longer exists; leave removed.
+              }
+            }),
+          );
         }
       case 'Browser.downloadWillBegin':
         final String? guid = event.params['guid'] as String?;
