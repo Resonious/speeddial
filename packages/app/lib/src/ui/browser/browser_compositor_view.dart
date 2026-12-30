@@ -46,7 +46,6 @@ class BrowserCompositorController extends ChangeNotifier {
   double _viewportHeight = kBrowserDefaultDesktopHeight.toDouble();
   double _zoomScale = 1.0;
   Offset _zoomOffset = Offset.zero;
-  double _lastSyncedScale = 1.0;
 
   bool _dragging = false;
   bool _reduceMotion = false;
@@ -130,7 +129,6 @@ class BrowserCompositorController extends ChangeNotifier {
     _maxScrollY = 0;
     _zoomScale = 1.0;
     _zoomOffset = Offset.zero;
-    _lastSyncedScale = 1.0;
     _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
     notifyListeners();
   }
@@ -140,18 +138,6 @@ class BrowserCompositorController extends ChangeNotifier {
     _zoomScale = 1.0;
     _zoomOffset = Offset.zero;
     notifyListeners();
-    if (_lastSyncedScale != 1.0 && !_offline) {
-      _lastSyncedScale = 1.0;
-      onScrollSync(
-        scrollNodeId: 0,
-        scrollX: _scrollX,
-        scrollY: _scrollY,
-        velocityX: 0,
-        velocityY: 0,
-        phase: 'end',
-        pageScale: 1.0,
-      );
-    }
   }
 
   void setZoom(double scale, Offset offset) {
@@ -161,28 +147,15 @@ class BrowserCompositorController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void commitSettledZoom() {
-    if (_offline) return;
-    final double quantized = (_zoomScale <= 1.03)
-        ? 1.0
-        : double.parse(_zoomScale.clamp(1.0, 3.0).toStringAsFixed(2));
-    if ((quantized - _lastSyncedScale).abs() >= 0.08) {
-      _lastSyncedScale = quantized;
-      onScrollSync(
-        scrollNodeId: 0,
-        scrollX: _scrollX,
-        scrollY: _scrollY,
-        velocityX: 0,
-        velocityY: 0,
-        phase: 'end',
-        pageScale: quantized,
-      );
-    }
-  }
-
   void beginDrag() {
     _stopFling(sendEnd: false);
     _dragging = true;
+  }
+
+  /// Cancels an active single-finger drag without starting a fling or sending
+  /// a scroll end (used when a second finger lands to transition into pinch).
+  void cancelDrag() {
+    _dragging = false;
   }
 
   void applyScrollDelta(
@@ -666,11 +639,39 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
     return false;
   }
 
-  Offset _clampZoomOffset(Offset raw, double scale, Size viewportSize) {
+  Offset _clampZoomOffset(
+    Offset raw,
+    double scale,
+    Size viewportSize,
+    Size fitted,
+    Offset fittedOrigin,
+  ) {
     if (scale <= 1.0) return Offset.zero;
-    final double minX = viewportSize.width * (1 - scale);
-    final double minY = viewportSize.height * (1 - scale);
-    return Offset(raw.dx.clamp(minX, 0.0), raw.dy.clamp(minY, 0.0));
+    // Clamp so the scaled fitted page stays inside the viewport without
+    // letting the user drag letterboxed desktop views into giant black bars.
+    final double scaledW = fitted.width * scale;
+    final double scaledH = fitted.height * scale;
+
+    double clampedX;
+    if (scaledW <= viewportSize.width) {
+      clampedX = (viewportSize.width - scaledW) / 2 - fittedOrigin.dx * scale;
+    } else {
+      final double maxX = -fittedOrigin.dx * scale;
+      final double minX =
+          viewportSize.width - (fittedOrigin.dx + fitted.width) * scale;
+      clampedX = raw.dx.clamp(minX, maxX);
+    }
+
+    double clampedY;
+    if (scaledH <= viewportSize.height) {
+      clampedY = (viewportSize.height - scaledH) / 2 - fittedOrigin.dy * scale;
+    } else {
+      final double maxY = -fittedOrigin.dy * scale;
+      final double minY =
+          viewportSize.height - (fittedOrigin.dy + fitted.height) * scale;
+      clampedY = raw.dy.clamp(minY, maxY);
+    }
+    return Offset(clampedX, clampedY);
   }
 
   @override
@@ -758,7 +759,13 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                       event.localPosition - contentFocal * nextScale;
                   _controller.setZoom(
                     nextScale,
-                    _clampZoomOffset(rawOffset, nextScale, viewportSize),
+                    _clampZoomOffset(
+                      rawOffset,
+                      nextScale,
+                      viewportSize,
+                      fitted,
+                      fittedOrigin,
+                    ),
                   );
                   return;
                 }
@@ -769,6 +776,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                       _controller.zoomOffset + event.localPanDelta,
                       _controller.zoomScale,
                       viewportSize,
+                      fitted,
+                      fittedOrigin,
                     ),
                   );
                   return;
@@ -796,8 +805,6 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                 _trackpadPinching = false;
                 if (_controller.zoomScale <= 1.03) {
                   _controller.resetZoom();
-                } else {
-                  _controller.commitSettledZoom();
                 }
               },
               child: GestureDetector(
@@ -870,6 +877,12 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                       details.pointerCount >= 2 ||
                       (details.scale - 1.0).abs() > 0.01;
                   if (isPinch) {
+                    if (!_gestureWasPinch) {
+                      _controller.cancelDrag();
+                      _gestureStartScale = _controller.zoomScale;
+                      _gestureStartOffset = _controller.zoomOffset;
+                      _gestureStartFocal = details.localFocalPoint;
+                    }
                     _gestureWasPinch = true;
                     _gesturePassThrough = false;
                     final double nextScale =
@@ -881,7 +894,13 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                         details.localFocalPoint - contentFocal * nextScale;
                     _controller.setZoom(
                       nextScale,
-                      _clampZoomOffset(rawOffset, nextScale, viewportSize),
+                      _clampZoomOffset(
+                        rawOffset,
+                        nextScale,
+                        viewportSize,
+                        fitted,
+                        fittedOrigin,
+                      ),
                     );
                     return;
                   }
@@ -901,14 +920,26 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                       _gestureStartFocal = details.localFocalPoint;
                       return;
                     }
-                    _controller.setZoom(
+                    final Offset rawNext =
+                        _controller.zoomOffset + details.focalPointDelta;
+                    final Offset clamped = _clampZoomOffset(
+                      rawNext,
                       _controller.zoomScale,
-                      _clampZoomOffset(
-                        _controller.zoomOffset + details.focalPointDelta,
-                        _controller.zoomScale,
-                        viewportSize,
-                      ),
+                      viewportSize,
+                      fitted,
+                      fittedOrigin,
                     );
+                    _controller.setZoom(_controller.zoomScale, clamped);
+                    // When panning hits the top/bottom edge of the zoomed page,
+                    // forward the leftover vertical delta to document scroll so
+                    // you can keep reading down a page while zoomed in.
+                    final double leftoverDy = rawNext.dy - clamped.dy;
+                    if (leftoverDy.abs() > 0.25) {
+                      _controller.applyScrollDelta(
+                        0,
+                        (-leftoverDy / _controller.zoomScale) * cssPerWidgetY,
+                      );
+                    }
                     return;
                   }
 
@@ -958,8 +989,6 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   if (wasPinch) {
                     if (_controller.zoomScale <= 1.03) {
                       _controller.resetZoom();
-                    } else {
-                      _controller.commitSettledZoom();
                     }
                     return;
                   }

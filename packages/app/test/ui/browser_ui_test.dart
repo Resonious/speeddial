@@ -643,6 +643,32 @@ void main() {
 
       expect(fake.recordedBrowserScrolls, isNotEmpty);
       expect(fake.recordedBrowserScrolls.last.scrollY, greaterThan(0));
+
+      // Pinch-to-zoom scales locally in Impeller without double-scaling on
+      // Chromium or emitting spurious scroll jumps on finger lift.
+      fake.recordedBrowserScrolls.clear();
+      final TestGesture g1 = await tester.startGesture(
+        center - const Offset(20, 0),
+        pointer: 10,
+      );
+      final TestGesture g2 = await tester.startGesture(
+        center + const Offset(20, 0),
+        pointer: 11,
+      );
+      await tester.pump();
+      await g1.moveBy(const Offset(-50, 0));
+      await g2.moveBy(const Offset(50, 0));
+      await tester.pump();
+      await g1.up();
+      await g2.up();
+      await tester.pump();
+
+      expect(find.byKey(const Key('browser-reset-zoom')), findsOneWidget);
+      expect(fake.recordedBrowserScrolls, isEmpty);
+
+      await tester.tap(find.byKey(const Key('browser-reset-zoom')));
+      await tester.pump();
+      expect(find.byKey(const Key('browser-reset-zoom')), findsNothing);
     },
   );
 }
