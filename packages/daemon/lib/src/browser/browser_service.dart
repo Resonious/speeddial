@@ -122,6 +122,8 @@ class BrowserService {
       <String, BrowserTabController>{};
   final Map<String, BrowserTabController> _tabsBySessionId =
       <String, BrowserTabController>{};
+  final Map<String, Future<BrowserTabController>> _attachingTargets =
+      <String, Future<BrowserTabController>>{};
   final Map<String, ({String targetId, String filename})> _downloadsByGuid =
       <String, ({String targetId, String filename})>{};
   final List<_PendingAttention> _attentions = <_PendingAttention>[];
@@ -237,6 +239,7 @@ class BrowserService {
     );
     _tabsByTargetId.clear();
     _tabsBySessionId.clear();
+    _attachingTargets.clear();
     for (final BrowserTabController tab in tabs) {
       await tab.dispose();
     }
@@ -841,6 +844,32 @@ class BrowserService {
       existing.updateTargetInfo(url: url, title: title);
       return existing;
     }
+    final Future<BrowserTabController>? inFlight = _attachingTargets[targetId];
+    if (inFlight != null) {
+      final BrowserTabController tab = await inFlight;
+      tab.updateTargetInfo(url: url, title: title);
+      return tab;
+    }
+    final Future<BrowserTabController> future = _attachTabLocked(
+      targetId,
+      url: url,
+      title: title,
+    );
+    _attachingTargets[targetId] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_attachingTargets[targetId], future)) {
+        _attachingTargets.remove(targetId);
+      }
+    }
+  }
+
+  Future<BrowserTabController> _attachTabLocked(
+    String targetId, {
+    String? url,
+    String? title,
+  }) async {
     final CdpClient? cdp = _cdp;
     if (cdp == null || cdp.isClosed) {
       throw DaemonError(-32010, 'Browser is not running');

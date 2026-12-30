@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -38,6 +39,12 @@ struct SharedState {
     latest_scene: Option<SpeedDialSceneCommit>,
     latest_tiles: HashMap<String, EncodedTile>,
     latest_dpr: f32,
+    /// Active Chromium `viz::Display` connections mapped to their last seen
+    /// viewport pixel area (`w * h`). Only the largest active display (the main
+    /// browser window) is encoded and broadcast; secondary popup/tooltip
+    /// displays are drained concurrently so they never backpressure Chromium's
+    /// shared viz compositor thread.
+    display_areas: HashMap<u64, u64>,
 }
 
 impl SharedState {
@@ -47,7 +54,24 @@ impl SharedState {
             latest_scene: None,
             latest_tiles: HashMap::new(),
             latest_dpr: 1.0,
+            display_areas: HashMap::new(),
         }
+    }
+
+    fn update_display_area(&mut self, conn_id: u64, area: u64) -> bool {
+        self.display_areas.insert(conn_id, area);
+        let best = self
+            .display_areas
+            .iter()
+            .max_by(|(id_a, area_a), (id_b, area_b)| {
+                area_a.cmp(area_b).then_with(|| id_b.cmp(id_a))
+            })
+            .map(|(id, _)| *id);
+        best == Some(conn_id)
+    }
+
+    fn remove_display(&mut self, conn_id: u64) {
+        self.display_areas.remove(&conn_id);
     }
 
     fn format_scene_for_subscriber(
@@ -265,7 +289,9 @@ fn main() -> io::Result<()> {
         });
     }
 
-    let mut total_frames_seen: u64 = 0;
+    let total_frames_seen = Arc::new(AtomicU64::new(0));
+    let next_conn_id = Arc::new(AtomicU64::new(1));
+    let cfg = Arc::new(cfg);
 
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -275,103 +301,148 @@ fn main() -> io::Result<()> {
                 continue;
             }
         };
-        let mut reader = BufReader::new(stream);
-        let mut engine = SidecarEngine::new(cfg.target_id.clone());
-        eprintln!("[viz-sidecar] Chromium viz connection accepted");
+        let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let shared_conn = Arc::clone(&shared);
+        let cfg_conn = Arc::clone(&cfg);
+        let frames_conn = Arc::clone(&total_frames_seen);
 
-        loop {
-            let msg = match read_message(&mut reader) {
-                Ok(Some(m)) => m,
-                Ok(None) => {
-                    eprintln!("[viz-sidecar] Chromium viz disconnected");
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("[viz-sidecar] protocol read error: {e}");
-                    break;
-                }
-            };
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut engine = SidecarEngine::new(cfg_conn.target_id.clone());
+            eprintln!("[viz-sidecar] Chromium viz connection #{conn_id} accepted");
 
-            match msg {
-                VizMessage::Hello(h) => {
-                    let kind = if h.renderer_kind == 1 { "software" } else { "gpu" };
-                    eprintln!("[viz-sidecar] HELLO pid={} renderer={}", h.pid, kind);
-                }
-                VizMessage::ResourcePixels(res) => {
-                    let rid = res.resource_id;
-                    let w = res.width;
-                    let h = res.height;
-                    if let Err(e) = engine.ingest_resource(res) {
-                        eprintln!("[viz-sidecar] encode error rid={rid} ({w}x{h}): {e}");
+            loop {
+                let msg = match read_message(&mut reader) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => {
+                        eprintln!("[viz-sidecar] Chromium viz connection #{conn_id} disconnected");
+                        break;
                     }
-                }
-                VizMessage::ResourceRelease(ids) => {
-                    engine.release_resources(&ids);
-                }
-                VizMessage::SceneFrame(scene) => {
-                    total_frames_seen += 1;
-                    let (_tiles, commit, stats) = engine.process_scene(&scene);
-                    if stats.frame_seq <= 5 || stats.new_tiles_sent > 0 || (stats.frame_seq % 120) == 0 {
+                    Err(e) => {
+                        eprintln!("[viz-sidecar] protocol read error on #{conn_id}: {e}");
+                        break;
+                    }
+                };
+
+                match msg {
+                    VizMessage::Hello(h) => {
+                        let kind = if h.renderer_kind == 1 { "software" } else { "gpu" };
                         eprintln!(
-                            "[viz-sidecar] frame={} content={}x{}@{}x quads={} (solid={} tile={} tex={} dyn={}) scroll_nodes={} hit_regions={} tiles_sent={} ({:.1} KB) cache_hits={}",
-                            stats.frame_seq,
-                            stats.content_w,
-                            stats.content_h,
-                            scene.device_scale_factor,
-                            stats.total_quads,
-                            stats.solid_quads,
-                            stats.tile_quads,
-                            stats.texture_quads,
-                            stats.dynamic_video_quads,
-                            stats.scroll_nodes,
-                            stats.hit_regions,
-                            stats.new_tiles_sent,
-                            (stats.new_tile_bytes as f64) / 1024.0,
-                            stats.cache_hit_tiles,
+                            "[viz-sidecar] HELLO conn=#{conn_id} pid={} renderer={}",
+                            h.pid, kind
                         );
                     }
+                    VizMessage::ResourcePixels(res) => {
+                        let rid = res.resource_id;
+                        let w = res.width;
+                        let h = res.height;
+                        if let Err(e) = engine.ingest_resource(res) {
+                            eprintln!("[viz-sidecar] encode error rid={rid} ({w}x{h}): {e}");
+                        }
+                    }
+                    VizMessage::ResourceRelease(ids) => {
+                        engine.release_resources(&ids);
+                    }
+                    VizMessage::SceneFrame(scene) => {
+                        let area = (scene.viewport_width as u64) * (scene.viewport_height as u64);
+                        let is_primary = shared_conn
+                            .lock()
+                            .map(|mut g| g.update_display_area(conn_id, area))
+                            .unwrap_or(true);
+                        if !is_primary {
+                            continue;
+                        }
 
-                    // Build map of tiles referenced by this scene so every
-                    // subscriber (including late joiners) gets missing tiles.
-                    let mut referenced_tiles = HashMap::new();
-                    for quad in &commit.quads {
-                        if let Some(ref tid) = quad.tile_id {
-                            if !referenced_tiles.contains_key(tid) {
-                                if let Some(enc) = engine.get_encoded_tile(tid) {
-                                    referenced_tiles.insert(tid.clone(), enc.clone());
+                        let seen = frames_conn.fetch_add(1, Ordering::Relaxed) + 1;
+                        let (_tiles, commit, stats) = engine.process_scene(&scene);
+                        if stats.frame_seq <= 5 || stats.new_tiles_sent > 0 || (stats.frame_seq % 120) == 0 {
+                            eprintln!(
+                                "[viz-sidecar] frame={} conn=#{conn_id} content={}x{}@{}x quads={} (solid={} tile={} tex={} dyn={}) scroll_nodes={} hit_regions={} tiles_sent={} ({:.1} KB) cache_hits={}",
+                                stats.frame_seq,
+                                stats.content_w,
+                                stats.content_h,
+                                scene.device_scale_factor,
+                                stats.total_quads,
+                                stats.solid_quads,
+                                stats.tile_quads,
+                                stats.texture_quads,
+                                stats.dynamic_video_quads,
+                                stats.scroll_nodes,
+                                stats.hit_regions,
+                                stats.new_tiles_sent,
+                                (stats.new_tile_bytes as f64) / 1024.0,
+                                stats.cache_hit_tiles,
+                            );
+                        }
+
+                        // Build map of tiles referenced by this scene so every
+                        // subscriber (including late joiners) gets missing tiles.
+                        let mut referenced_tiles = HashMap::new();
+                        for quad in &commit.quads {
+                            if let Some(ref tid) = quad.tile_id {
+                                if !referenced_tiles.contains_key(tid) {
+                                    if let Some(enc) = engine.get_encoded_tile(tid) {
+                                        referenced_tiles.insert(tid.clone(), enc.clone());
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if let Ok(mut guard) = shared.lock() {
-                        guard.broadcast_scene(commit, &referenced_tiles, scene.device_scale_factor.max(0.1));
-                    }
+                        if let Ok(mut guard) = shared_conn.lock() {
+                            guard.broadcast_scene(
+                                commit,
+                                &referenced_tiles,
+                                scene.device_scale_factor.max(0.1),
+                            );
+                        }
 
-                    if let Some(ref dir) = cfg.dump_dir {
-                        if stats.frame_seq <= 5 || stats.new_tiles_sent > 0 {
-                            if let Ok(Some(png_bytes)) = engine.composite_scene_to_png(&scene) {
-                                let path = dir.join(format!("frame_{:04}.png", stats.frame_seq));
-                                let _ = fs::write(&path, png_bytes);
+                        if let Some(ref dir) = cfg_conn.dump_dir {
+                            if stats.frame_seq <= 5 || stats.new_tiles_sent > 0 {
+                                if let Ok(Some(png_bytes)) = engine.composite_scene_to_png(&scene) {
+                                    let path = dir.join(format!("frame_{:04}.png", stats.frame_seq));
+                                    let _ = fs::write(&path, png_bytes);
+                                }
                             }
                         }
-                    }
 
-                    if let Some(max) = cfg.max_frames {
-                        if total_frames_seen >= max {
-                            eprintln!(
-                                "[viz-sidecar] Reached --max-frames={max} (resource_uploads={}, dedup_hits={}, encoded_cache={}); exiting cleanly.",
-                                engine.total_resource_uploads,
-                                engine.total_dedup_hits,
-                                engine.encoded_cache_count(),
-                            );
-                            return Ok(());
+                        if let Some(max) = cfg_conn.max_frames {
+                            if seen >= max {
+                                eprintln!(
+                                    "[viz-sidecar] Reached --max-frames={max} (resource_uploads={}, dedup_hits={}, encoded_cache={}); exiting cleanly.",
+                                    engine.total_resource_uploads,
+                                    engine.total_dedup_hits,
+                                    engine.encoded_cache_count(),
+                                );
+                                std::process::exit(0);
+                            }
                         }
                     }
                 }
             }
-        }
+
+            if let Ok(mut guard) = shared_conn.lock() {
+                guard.remove_display(conn_id);
+            }
+        });
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_largest_active_display_and_ignores_popups() {
+        let mut state = SharedState::new();
+        // Main browser window (822x1402) is primary.
+        assert!(state.update_display_area(1, 822 * 1402));
+        // Secondary autofill/tooltip popup (400x200) is NOT primary.
+        assert!(!state.update_display_area(2, 400 * 200));
+        assert!(state.update_display_area(1, 822 * 1402));
+        // Closing primary promotes remaining display cleanly.
+        state.remove_display(1);
+        assert!(state.update_display_area(2, 400 * 200));
+    }
 }
