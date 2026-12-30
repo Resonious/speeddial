@@ -62,6 +62,8 @@ class BrowserCompositorController extends ChangeNotifier {
   Timer? _syncTimer;
   DateTime _lastSyncSentAt = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  double _lastServerScrollX = 0;
+  double _lastServerScrollY = 0;
   double _pendingVelX = 0;
   double _pendingVelY = 0;
   bool _disposed = false;
@@ -95,15 +97,24 @@ class BrowserCompositorController extends ChangeNotifier {
 
     double nextX = _scrollX;
     double nextY = _scrollY;
+    final bool serverMoved =
+        (root.scrollX - _lastServerScrollX).abs() > 2.0 ||
+        (root.scrollY - _lastServerScrollY).abs() > 2.0;
+    _lastServerScrollX = root.scrollX;
+    _lastServerScrollY = root.scrollY;
+
     if (!isInteracting) {
       final bool serverCaughtUp =
-          (root.scrollX - _scrollX).abs() <= 2.5 &&
-          (root.scrollY - _scrollY).abs() <= 2.5;
+          (root.scrollX - _scrollX).abs() <= 4.0 &&
+          (root.scrollY - _scrollY).abs() <= 4.0;
       if (serverCaughtUp) {
         _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
         nextX = root.scrollX;
         nextY = root.scrollY;
-      } else if (DateTime.now().isAfter(_scrollGraceUntil)) {
+      } else if (serverMoved && DateTime.now().isAfter(_scrollGraceUntil)) {
+        // Only adopt a different server scroll offset when the page itself
+        // actively moved after our local scroll grace window expired — never
+        // snap backwards to an unchanged stale pre-scroll frame over slow 5G.
         nextX = root.scrollX;
         nextY = root.scrollY;
       }
@@ -127,6 +138,8 @@ class BrowserCompositorController extends ChangeNotifier {
     _scrollY = 0;
     _maxScrollX = 0;
     _maxScrollY = 0;
+    _lastServerScrollX = 0;
+    _lastServerScrollY = 0;
     _zoomScale = 1.0;
     _zoomOffset = Offset.zero;
     _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -374,7 +387,7 @@ class BrowserCompositorController extends ChangeNotifier {
   }
 
   void _bumpScrollGrace() {
-    _scrollGraceUntil = DateTime.now().add(const Duration(milliseconds: 600));
+    _scrollGraceUntil = DateTime.now().add(const Duration(milliseconds: 1500));
   }
 
   void _scheduleSync() {
@@ -464,8 +477,11 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   int _lastVpW = 0;
   int _lastVpH = 0;
   int _lastRecordedSeq = -1;
-  final LinkedHashMap<String, _CachedDocQuad> _underlayQuads =
-      LinkedHashMap<String, _CachedDocQuad>();
+  final LinkedHashMap<String, BrowserCompositorCachedQuad> _underlayQuads =
+      LinkedHashMap<String, BrowserCompositorCachedQuad>();
+  final Map<String, ({double docX, double docY, String cellKey})>
+  _tileLastDocPos = <String, ({double docX, double docY, String cellKey})>{};
+  final Set<String> _nonStaticTileIds = <String>{};
   static const int _kMaxUnderlayQuads = 96;
   double _gestureStartScale = 1.0;
   Offset _gestureStartOffset = Offset.zero;
@@ -551,6 +567,7 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
     } else if (_lastTabUrl != tabUrl) {
       _lastTabUrl = tabUrl;
       _clearUnderlay();
+      _controller.reset();
     }
     final BrowserSceneCommit? scene = widget.store.currentScene;
     if (scene != null) {
@@ -561,6 +578,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
 
   void _clearUnderlay() {
     _underlayQuads.clear();
+    _tileLastDocPos.clear();
+    _nonStaticTileIds.clear();
     _lastRecordedSeq = -1;
     _lastVpW = 0;
     _lastVpH = 0;
@@ -569,6 +588,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   void _recordUnderlayScene(BrowserSceneCommit scene) {
     if (scene.viewportWidth != _lastVpW || scene.viewportHeight != _lastVpH) {
       _underlayQuads.clear();
+      _tileLastDocPos.clear();
+      _nonStaticTileIds.clear();
       _lastVpW = scene.viewportWidth;
       _lastVpH = scene.viewportHeight;
     }
@@ -583,16 +604,43 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
       if (quad.kind != 'tile' || quad.tileId == null || quad.scrollNodeId < 0) {
         continue;
       }
-      // Skip tiny/clipped UI fragments; cache real content tiles in document space.
+      // Skip tiny/clipped/translucent fragments; translucent scroll-linked
+      // fade-ins would otherwise leave ghost copies in document space.
       if (quad.width < 48 || quad.height < 48) continue;
       if (quad.clipX != null) continue;
+      if ((quad.opacity ?? 1.0) < 0.99) continue;
+
+      final String tileId = quad.tileId!;
+      if (_nonStaticTileIds.contains(tileId)) continue;
+
       final double docX = quad.x + sx;
       final double docY = quad.y + sy;
       final String cellKey =
           '${(docX / 32).round()}_${(docY / 32).round()}_${(quad.width / 32).round()}_${(quad.height / 32).round()}';
+
+      // A true document-scrolling tile keeps an invariant (docX, docY) across
+      // scrolls. If the exact same tileId shifts in document space, it belongs
+      // to a `position: fixed`, `position: sticky`, or animated layer (e.g. a
+      // sticky top navbar) — purge it so it never stamps repeated copies.
+      final ({double docX, double docY, String cellKey})? prev =
+          _tileLastDocPos[tileId];
+      if (prev != null &&
+          ((prev.docX - docX).abs() > 4.0 || (prev.docY - docY).abs() > 4.0)) {
+        _nonStaticTileIds.add(tileId);
+        _tileLastDocPos.remove(tileId);
+        _underlayQuads.removeWhere(
+          (String _, BrowserCompositorCachedQuad q) => q.tileId == tileId,
+        );
+        continue;
+      }
+      _tileLastDocPos[tileId] = (docX: docX, docY: docY, cellKey: cellKey);
+      if (_tileLastDocPos.length > 256) {
+        _tileLastDocPos.remove(_tileLastDocPos.keys.first);
+      }
+
       _underlayQuads.remove(cellKey);
-      _underlayQuads[cellKey] = _CachedDocQuad(
-        tileId: quad.tileId!,
+      _underlayQuads[cellKey] = BrowserCompositorCachedQuad(
+        tileId: tileId,
         docX: docX,
         docY: docY,
         width: quad.width,
@@ -1091,8 +1139,8 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   }
 }
 
-class _CachedDocQuad {
-  const _CachedDocQuad({
+class BrowserCompositorCachedQuad {
+  const BrowserCompositorCachedQuad({
     required this.tileId,
     required this.docX,
     required this.docY,
@@ -1130,7 +1178,7 @@ class BrowserCompositorPainter extends CustomPainter {
 
   final BrowserStore store;
   final BrowserCompositorController controller;
-  final LinkedHashMap<String, _CachedDocQuad> underlayQuads;
+  final LinkedHashMap<String, BrowserCompositorCachedQuad> underlayQuads;
 
   final Paint _bgPaint = Paint()..style = PaintingStyle.fill;
   final Paint _solidPaint = Paint()..style = PaintingStyle.fill;
@@ -1167,7 +1215,7 @@ class BrowserCompositorPainter extends CustomPainter {
     if (underlayQuads.isNotEmpty) {
       final double scrollX = controller.scrollX * pageScale;
       final double scrollY = controller.scrollY * pageScale;
-      for (final _CachedDocQuad cached in underlayQuads.values) {
+      for (final BrowserCompositorCachedQuad cached in underlayQuads.values) {
         final double ux = cached.docX - scrollX;
         final double uy = cached.docY - scrollY;
         if (ux + cached.width <= 0 ||

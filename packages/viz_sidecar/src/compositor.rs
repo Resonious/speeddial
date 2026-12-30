@@ -16,6 +16,10 @@ use serde::Serialize;
 use crate::protocol::{DrawQuadMsg, QuadPayload, RectI, ResourcePixelsMsg, SceneFrameMsg};
 
 const MAX_ENCODED_CACHE_TILES: usize = 256;
+// Lossless WebP on text/UI 256x256 tiles is typically 1-12 KB. Only dense
+// photographs and smooth gradients exceed this threshold and benefit from
+// high-quality (q=85) JPEG for 8-15x smaller mobile cellular payloads.
+const PHOTO_JPEG_WEBP_THRESHOLD_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StoredResource {
@@ -798,6 +802,10 @@ fn blend_pixel(
     canvas[idx + 3] = (sa as u32 + (da * inv_a) / 255).min(255) as u8;
 }
 
+fn is_fully_opaque(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|px| px[3] == 255)
+}
+
 fn encode_stored_resource(res: &StoredResource, tile_id: String) -> io::Result<EncodedTile> {
     let (format, bytes) = if res.is_video {
         (
@@ -806,7 +814,23 @@ fn encode_stored_resource(res: &StoredResource, tile_id: String) -> io::Result<E
         )
     } else {
         match encode_rgba_webp(res.width, res.height, &res.pixels) {
-            Ok(webp) => ("webp".to_string(), webp),
+            Ok(webp) => {
+                if webp.len() > PHOTO_JPEG_WEBP_THRESHOLD_BYTES
+                    && is_fully_opaque(&res.pixels)
+                {
+                    if let Ok(jpeg) = encode_rgba_jpeg(res.width, res.height, &res.pixels, 85) {
+                        if jpeg.len() * 2 < webp.len() {
+                            ("jpeg".to_string(), jpeg)
+                        } else {
+                            ("webp".to_string(), webp)
+                        }
+                    } else {
+                        ("webp".to_string(), webp)
+                    }
+                } else {
+                    ("webp".to_string(), webp)
+                }
+            }
             Err(_) => (
                 "png".to_string(),
                 encode_rgba_png(res.width, res.height, &res.pixels)?,
