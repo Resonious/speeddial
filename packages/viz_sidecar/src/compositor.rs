@@ -1,0 +1,915 @@
+//! Content-addressed tile store, lossless WebP + dynamic JPEG encoder,
+//! SpeedDial protocol translator (with content-surface cropping), and
+//! reference software compositor.
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::time::Instant;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use image_webp::{ColorType as WebpColorType, WebPEncoder};
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
+use serde::Serialize;
+
+use crate::protocol::{DrawQuadMsg, QuadPayload, RectI, ResourcePixelsMsg, SceneFrameMsg};
+
+const MAX_ENCODED_CACHE_TILES: usize = 256;
+
+#[derive(Debug, Clone)]
+pub struct StoredResource {
+    pub resource_id: u32,
+    pub tile_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_video: bool,
+    pub pixels: Vec<u8>,
+    pub update_times: VecDeque<Instant>,
+}
+
+impl StoredResource {
+    /// Returns approximate update frequency in Hz over the last 1 second.
+    pub fn recent_hz(&self, now: Instant) -> usize {
+        self.update_times
+            .iter()
+            .filter(|t| now.duration_since(**t).as_millis() <= 1000)
+            .count()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedTile {
+    pub tile_id: String,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    pub base64_data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedDialTileNotification {
+    pub target_id: String,
+    pub tile_id: String,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f32,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedDialScrollNode {
+    pub id: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i32>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub max_scroll_x: f32,
+    pub max_scroll_y: f32,
+    pub content_width: f32,
+    pub content_height: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedDialHitRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub scroll_node_id: i32,
+    pub pass_through: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedDialSceneQuad {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    pub scroll_node_id: i32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_y: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_w: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_h: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_y: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_w: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_h: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedDialSceneCommit {
+    pub target_id: String,
+    pub seq: u64,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub device_scale_factor: f32,
+    pub page_scale: f32,
+    pub background_color: u32,
+    pub scroll_nodes: Vec<SpeedDialScrollNode>,
+    pub hit_regions: Vec<SpeedDialHitRegion>,
+    pub quads: Vec<SpeedDialSceneQuad>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct FrameStats {
+    pub frame_seq: u64,
+    pub content_w: i32,
+    pub content_h: i32,
+    pub total_quads: usize,
+    pub solid_quads: usize,
+    pub tile_quads: usize,
+    pub texture_quads: usize,
+    pub render_pass_quads: usize,
+    pub dynamic_video_quads: usize,
+    pub scroll_nodes: usize,
+    pub hit_regions: usize,
+    pub new_tiles_sent: usize,
+    pub cache_hit_tiles: usize,
+    pub new_tile_bytes: usize,
+}
+
+pub struct SidecarEngine {
+    target_id: String,
+    resources: HashMap<u32, StoredResource>,
+    encoded_cache: HashMap<String, EncodedTile>,
+    encoded_lru: VecDeque<String>,
+    pub client_known_tiles: HashSet<String>,
+    pub total_resource_uploads: u64,
+    pub total_dedup_hits: u64,
+}
+
+impl SidecarEngine {
+    pub fn new(target_id: impl Into<String>) -> Self {
+        Self {
+            target_id: target_id.into(),
+            resources: HashMap::new(),
+            encoded_cache: HashMap::new(),
+            encoded_lru: VecDeque::new(),
+            client_known_tiles: HashSet::new(),
+            total_resource_uploads: 0,
+            total_dedup_hits: 0,
+        }
+    }
+
+    pub fn ingest_resource(&mut self, msg: ResourcePixelsMsg) -> io::Result<(String, bool)> {
+        self.total_resource_uploads += 1;
+        let now = Instant::now();
+        let mut update_times = self
+            .resources
+            .remove(&msg.resource_id)
+            .map(|r| r.update_times)
+            .unwrap_or_default();
+        update_times.push_back(now);
+        while update_times.len() > 30 {
+            update_times.pop_front();
+        }
+        let recent_hz = update_times
+            .iter()
+            .filter(|t| now.duration_since(**t).as_millis() <= 1000)
+            .count();
+        let is_dynamic = msg.is_video || recent_hz >= 6;
+
+        let tile_id = content_tile_id(msg.width, msg.height, is_dynamic, &msg.pixels);
+        let cache_hit = self.encoded_cache.contains_key(&tile_id);
+        if cache_hit {
+            self.total_dedup_hits += 1;
+        } else {
+            // Static UI/text tiles -> lossless WebP (crisp Retina text, ~35%
+            // smaller than PNG). High-Hz video/canvas quads -> fast lossy JPEG.
+            let (format, bytes) = if is_dynamic {
+                ("jpeg".to_string(), encode_rgba_jpeg(msg.width, msg.height, &msg.pixels, 76)?)
+            } else {
+                match encode_rgba_webp(msg.width, msg.height, &msg.pixels) {
+                    Ok(webp) => ("webp".to_string(), webp),
+                    Err(_) => ("png".to_string(), encode_rgba_png(msg.width, msg.height, &msg.pixels)?),
+                }
+            };
+            let base64_data = BASE64.encode(&bytes);
+            self.encoded_cache.insert(
+                tile_id.clone(),
+                EncodedTile {
+                    tile_id: tile_id.clone(),
+                    format,
+                    width: msg.width,
+                    height: msg.height,
+                    bytes,
+                    base64_data,
+                },
+            );
+            self.encoded_lru.push_back(tile_id.clone());
+            while self.encoded_cache.len() > MAX_ENCODED_CACHE_TILES {
+                if let Some(oldest) = self.encoded_lru.pop_front() {
+                    self.encoded_cache.remove(&oldest);
+                }
+            }
+        }
+
+        self.resources.insert(
+            msg.resource_id,
+            StoredResource {
+                resource_id: msg.resource_id,
+                tile_id: tile_id.clone(),
+                width: msg.width,
+                height: msg.height,
+                is_video: msg.is_video,
+                pixels: msg.pixels,
+                update_times,
+            },
+        );
+
+        Ok((tile_id, cache_hit))
+    }
+
+    pub fn release_resources(&mut self, ids: &[u32]) {
+        for id in ids {
+            self.resources.remove(id);
+        }
+    }
+
+    pub fn ack_evicted_tiles(&mut self, evicted: &[String]) {
+        for id in evicted {
+            self.client_known_tiles.remove(id);
+        }
+    }
+
+    pub fn resource_count(&self) -> usize {
+        self.resources.len()
+    }
+
+    pub fn encoded_cache_count(&self) -> usize {
+        self.encoded_cache.len()
+    }
+
+    pub fn get_encoded_tile(&self, tile_id: &str) -> Option<&EncodedTile> {
+        self.encoded_cache.get(tile_id)
+    }
+
+    pub fn set_target_id(&mut self, target_id: String) {
+        self.target_id = target_id;
+    }
+
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    fn effective_content_rect(scene: &SceneFrameMsg) -> RectI {
+        if scene.content_rect.w > 0 && scene.content_rect.h > 0 {
+            scene.content_rect
+        } else {
+            RectI {
+                x: 0,
+                y: 0,
+                w: scene.viewport_width as i32,
+                h: scene.viewport_height as i32,
+            }
+        }
+    }
+
+    /// Translates an `SDVZ` `SceneFrameMsg` into SpeedDial's `BrowserTile`s
+    /// (deduplicated against `client_known_tiles`) + `BrowserSceneCommit`,
+    /// cropped to the web content surface (`content_rect`) and ordered
+    /// back-to-front for direct Flutter Impeller painting.
+    pub fn process_scene(
+        &mut self,
+        scene: &SceneFrameMsg,
+    ) -> (Vec<SpeedDialTileNotification>, SpeedDialSceneCommit, FrameStats) {
+        let crop = Self::effective_content_rect(scene);
+        let mut stats = FrameStats {
+            frame_seq: scene.frame_seq,
+            content_w: crop.w,
+            content_h: crop.h,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let dpr = if scene.device_scale_factor > 0.0 {
+            scene.device_scale_factor
+        } else {
+            1.0
+        };
+        let crop_x_css = (crop.x as f32) / dpr;
+        let crop_y_css = (crop.y as f32) / dpr;
+        let crop_w_css = (crop.w as f32) / dpr;
+        let crop_h_css = (crop.h as f32) / dpr;
+
+        let mut uploads = Vec::new();
+        let mut out_quads = Vec::new();
+
+        if let Some(root_pass) = scene.render_passes.last() {
+            // Chromium viz quad_list is front-to-back; reverse to paint back-to-front.
+            for quad in root_pass.quads.iter().rev() {
+                stats.total_quads += 1;
+                let (raw_x, raw_y, dst_w, dst_h) = map_quad_to_target(quad, dpr);
+                if dst_w <= 0.0 || dst_h <= 0.0 {
+                    continue;
+                }
+                let dst_x = raw_x - crop_x_css;
+                let dst_y = raw_y - crop_y_css;
+                // Drop quads completely outside the cropped web content area
+                // (e.g. Chrome's top infobar / tab bar / window chrome).
+                if dst_x + dst_w <= 0.0
+                    || dst_y + dst_h <= 0.0
+                    || dst_x >= crop_w_css
+                    || dst_y >= crop_h_css
+                {
+                    continue;
+                }
+
+                let (clip_x, clip_y, clip_w, clip_h) = if let Some(clip) = quad.clip_rect {
+                    let cx0 = ((clip.x as f32) / dpr - crop_x_css).max(0.0);
+                    let cy0 = ((clip.y as f32) / dpr - crop_y_css).max(0.0);
+                    let cx1 = (((clip.x + clip.w) as f32) / dpr - crop_x_css).min(crop_w_css);
+                    let cy1 = (((clip.y + clip.h) as f32) / dpr - crop_y_css).min(crop_h_css);
+                    if cx1 <= cx0 || cy1 <= cy0 {
+                        continue;
+                    }
+                    // Skip clip fields if clip covers the entire quad anyway.
+                    if cx0 <= dst_x && cy0 <= dst_y && cx1 >= dst_x + dst_w && cy1 >= dst_y + dst_h {
+                        (None, None, None, None)
+                    } else {
+                        (Some(cx0), Some(cy0), Some(cx1 - cx0), Some(cy1 - cy0))
+                    }
+                } else {
+                    (None, None, None, None)
+                };
+
+                let opacity = if quad.opacity < 0.999 {
+                    Some(quad.opacity.clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+
+                match quad.payload {
+                    QuadPayload::Solid { argb } => {
+                        stats.solid_quads += 1;
+                        out_quads.push(SpeedDialSceneQuad {
+                            kind: "solid".to_string(),
+                            tile_id: None,
+                            color: Some(argb),
+                            scroll_node_id: 0,
+                            x: dst_x,
+                            y: dst_y,
+                            width: dst_w,
+                            height: dst_h,
+                            src_x: None,
+                            src_y: None,
+                            src_w: None,
+                            src_h: None,
+                            clip_x,
+                            clip_y,
+                            clip_w,
+                            clip_h,
+                            opacity,
+                        });
+                    }
+                    QuadPayload::Tile {
+                        resource_id,
+                        tex_coord_rect,
+                    }
+                    | QuadPayload::Texture {
+                        resource_id,
+                        uv_rect: tex_coord_rect,
+                        ..
+                    } => {
+                        if matches!(quad.payload, QuadPayload::Tile { .. }) {
+                            stats.tile_quads += 1;
+                        } else {
+                            stats.texture_quads += 1;
+                        }
+                        if let Some(res) = self.resources.get(&resource_id) {
+                            if res.is_video || quad.is_video() || res.recent_hz(now) >= 6 {
+                                stats.dynamic_video_quads += 1;
+                            }
+                            let tile_id = res.tile_id.clone();
+                            if self.client_known_tiles.contains(&tile_id) {
+                                stats.cache_hit_tiles += 1;
+                            } else if let Some(encoded) = self.encoded_cache.get(&tile_id) {
+                                stats.new_tiles_sent += 1;
+                                stats.new_tile_bytes += encoded.bytes.len();
+                                self.client_known_tiles.insert(tile_id.clone());
+                                uploads.push(SpeedDialTileNotification {
+                                    target_id: self.target_id.clone(),
+                                    tile_id: tile_id.clone(),
+                                    format: encoded.format.clone(),
+                                    width: encoded.width,
+                                    height: encoded.height,
+                                    dpr,
+                                    data: encoded.base64_data.clone(),
+                                });
+                            }
+
+                            let qw = (quad.rect.w as f32).max(1.0);
+                            let qh = (quad.rect.h as f32).max(1.0);
+                            let vx_off = (quad.visible_rect.x - quad.rect.x) as f32;
+                            let vy_off = (quad.visible_rect.y - quad.rect.y) as f32;
+                            let sx = (tex_coord_rect.x + (vx_off / qw) * tex_coord_rect.w)
+                                .clamp(0.0, res.width as f32);
+                            let sy = (tex_coord_rect.y + (vy_off / qh) * tex_coord_rect.h)
+                                .clamp(0.0, res.height as f32);
+                            let sw = (((quad.visible_rect.w as f32) / qw) * tex_coord_rect.w)
+                                .clamp(0.0, (res.width as f32) - sx);
+                            let sh = (((quad.visible_rect.h as f32) / qh) * tex_coord_rect.h)
+                                .clamp(0.0, (res.height as f32) - sy);
+                            let full_tile = sx <= 0.01
+                                && sy <= 0.01
+                                && (sw - res.width as f32).abs() <= 0.5
+                                && (sh - res.height as f32).abs() <= 0.5;
+
+                            out_quads.push(SpeedDialSceneQuad {
+                                kind: "tile".to_string(),
+                                tile_id: Some(tile_id),
+                                color: None,
+                                scroll_node_id: 0,
+                                x: dst_x,
+                                y: dst_y,
+                                width: dst_w,
+                                height: dst_h,
+                                src_x: if full_tile { None } else { Some(sx) },
+                                src_y: if full_tile { None } else { Some(sy) },
+                                src_w: if full_tile { None } else { Some(sw) },
+                                src_h: if full_tile { None } else { Some(sh) },
+                                clip_x,
+                                clip_y,
+                                clip_w,
+                                clip_h,
+                                opacity,
+                            });
+                        }
+                    }
+                    QuadPayload::RenderPass { .. } => {
+                        stats.render_pass_quads += 1;
+                    }
+                }
+            }
+        }
+
+        let vp_w_css = crop_w_css.round().max(1.0) as u32;
+        let vp_h_css = crop_h_css.round().max(1.0) as u32;
+
+        let scroll_nodes: Vec<SpeedDialScrollNode> = if scene.scroll_nodes.is_empty() {
+            vec![SpeedDialScrollNode {
+                id: 0,
+                parent_id: None,
+                x: 0.0,
+                y: 0.0,
+                width: vp_w_css as f32,
+                height: vp_h_css as f32,
+                scroll_x: scene.root_scroll_x,
+                scroll_y: scene.root_scroll_y,
+                max_scroll_x: 0.0,
+                max_scroll_y: 0.0,
+                content_width: vp_w_css as f32,
+                content_height: vp_h_css as f32,
+            }]
+        } else {
+            scene
+                .scroll_nodes
+                .iter()
+                .map(|sn| SpeedDialScrollNode {
+                    id: sn.id,
+                    parent_id: if sn.parent_id >= 0 {
+                        Some(sn.parent_id)
+                    } else {
+                        None
+                    },
+                    x: sn.x,
+                    y: sn.y,
+                    width: sn.width,
+                    height: sn.height,
+                    scroll_x: sn.scroll_x,
+                    scroll_y: sn.scroll_y,
+                    max_scroll_x: sn.max_scroll_x,
+                    max_scroll_y: sn.max_scroll_y,
+                    content_width: sn.content_width,
+                    content_height: sn.content_height,
+                })
+                .collect()
+        };
+
+        let hit_regions: Vec<SpeedDialHitRegion> = scene
+            .hit_regions
+            .iter()
+            .map(|hr| SpeedDialHitRegion {
+                x: hr.x,
+                y: hr.y,
+                width: hr.width,
+                height: hr.height,
+                scroll_node_id: hr.scroll_node_id,
+                pass_through: hr.pass_through,
+            })
+            .collect();
+
+        stats.scroll_nodes = scroll_nodes.len();
+        stats.hit_regions = hit_regions.len();
+
+        let commit = SpeedDialSceneCommit {
+            target_id: self.target_id.clone(),
+            seq: scene.frame_seq,
+            viewport_width: vp_w_css,
+            viewport_height: vp_h_css,
+            device_scale_factor: dpr,
+            page_scale: scene.page_scale_factor.max(0.1),
+            background_color: scene.root_bg_argb,
+            scroll_nodes,
+            hit_regions,
+            quads: out_quads,
+        };
+
+        (uploads, commit, stats)
+    }
+
+    /// Reference software compositor: renders the cropped web content area of
+    /// `scene` into a PNG for visual verification.
+    pub fn composite_scene_to_png(&self, scene: &SceneFrameMsg) -> io::Result<Option<Vec<u8>>> {
+        let Some(root_pass) = scene.render_passes.last() else {
+            return Ok(None);
+        };
+        let crop = Self::effective_content_rect(scene);
+        let out_w = crop.w.max(0) as u32;
+        let out_h = crop.h.max(0) as u32;
+        if out_w == 0 || out_h == 0 || out_w > 4096 || out_h > 4096 {
+            return Ok(None);
+        }
+
+        let mut canvas = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        fill_argb(&mut canvas, scene.root_bg_argb);
+
+        for quad in root_pass.quads.iter().rev() {
+            let (raw_x, raw_y, dw, dh) = map_quad_to_target(quad, 1.0);
+            let dx = raw_x - (crop.x as f32);
+            let dy = raw_y - (crop.y as f32);
+            let mut x0 = dx.floor() as i32;
+            let mut y0 = dy.floor() as i32;
+            let mut x1 = (dx + dw).ceil() as i32;
+            let mut y1 = (dy + dh).ceil() as i32;
+
+            if let Some(clip) = quad.clip_rect {
+                x0 = x0.max(clip.x - crop.x);
+                y0 = y0.max(clip.y - crop.y);
+                x1 = x1.min(clip.x + clip.w - crop.x);
+                y1 = y1.min(clip.y + clip.h - crop.y);
+            }
+            x0 = x0.clamp(0, out_w as i32);
+            y0 = y0.clamp(0, out_h as i32);
+            x1 = x1.clamp(0, out_w as i32);
+            y1 = y1.clamp(0, out_h as i32);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+
+            match quad.payload {
+                QuadPayload::Solid { argb } => {
+                    let a = (((argb >> 24) & 0xFF) as f32 * quad.opacity).round() as u8;
+                    let r = ((argb >> 16) & 0xFF) as u8;
+                    let g = ((argb >> 8) & 0xFF) as u8;
+                    let b = (argb & 0xFF) as u8;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            blend_pixel(&mut canvas, out_w, x as u32, y as u32, r, g, b, a, false);
+                        }
+                    }
+                }
+                QuadPayload::Tile {
+                    resource_id,
+                    tex_coord_rect,
+                }
+                | QuadPayload::Texture {
+                    resource_id,
+                    uv_rect: tex_coord_rect,
+                    ..
+                } => {
+                    let Some(res) = self.resources.get(&resource_id) else {
+                        continue;
+                    };
+                    if res.width == 0 || res.height == 0 {
+                        continue;
+                    }
+                    let qx = quad.rect.x as f32;
+                    let qy = quad.rect.y as f32;
+                    let qw = (quad.rect.w as f32).max(1.0);
+                    let qh = (quad.rect.h as f32).max(1.0);
+                    let vx_off = (quad.visible_rect.x as f32) - qx;
+                    let vy_off = (quad.visible_rect.y as f32) - qy;
+
+                    for y in y0..y1 {
+                        let ty = ((y as f32) - dy) / dh.max(1.0);
+                        let sy_f = tex_coord_rect.y
+                            + ((vy_off + ty * (quad.visible_rect.h as f32)) / qh)
+                                * tex_coord_rect.h;
+                        let sy = (sy_f.floor() as i32).clamp(0, (res.height as i32) - 1) as u32;
+                        for x in x0..x1 {
+                            let tx = ((x as f32) - dx) / dw.max(1.0);
+                            let sx_f = tex_coord_rect.x
+                                + ((vx_off + tx * (quad.visible_rect.w as f32)) / qw)
+                                    * tex_coord_rect.w;
+                            let sx =
+                                (sx_f.floor() as i32).clamp(0, (res.width as i32) - 1) as u32;
+                            let si = ((sy as usize) * (res.width as usize) + (sx as usize)) * 4;
+                            let r = res.pixels[si];
+                            let g = res.pixels[si + 1];
+                            let b = res.pixels[si + 2];
+                            let a = ((res.pixels[si + 3] as f32) * quad.opacity).round() as u8;
+                            blend_pixel(&mut canvas, out_w, x as u32, y as u32, r, g, b, a, true);
+                        }
+                    }
+                }
+                QuadPayload::RenderPass { .. } => {}
+            }
+        }
+
+        let png_bytes = encode_rgba_png(out_w, out_h, &canvas)?;
+        Ok(Some(png_bytes))
+    }
+}
+
+fn map_quad_to_target(quad: &DrawQuadMsg, dpr: f32) -> (f32, f32, f32, f32) {
+    let r = quad.visible_rect;
+    let m = &quad.transform;
+    let pts = [
+        transform_pt(m, r.x as f32, r.y as f32),
+        transform_pt(m, (r.x + r.w) as f32, r.y as f32),
+        transform_pt(m, r.x as f32, (r.y + r.h) as f32),
+        transform_pt(m, (r.x + r.w) as f32, (r.y + r.h) as f32),
+    ];
+    let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    (
+        min_x / dpr,
+        min_y / dpr,
+        (max_x - min_x).max(0.0) / dpr,
+        (max_y - min_y).max(0.0) / dpr,
+    )
+}
+
+fn transform_pt(m: &[f32; 16], x: f32, y: f32) -> (f32, f32) {
+    let nx = m[0] * x + m[4] * y + m[12];
+    let ny = m[1] * x + m[5] * y + m[13];
+    let nw = m[3] * x + m[7] * y + m[15];
+    if nw.abs() > 1e-6 && (nw - 1.0).abs() > 1e-6 {
+        (nx / nw, ny / nw)
+    } else {
+        (nx, ny)
+    }
+}
+
+fn fill_argb(canvas: &mut [u8], argb: u32) {
+    let a = ((argb >> 24) & 0xFF) as u8;
+    let r = ((argb >> 16) & 0xFF) as u8;
+    let g = ((argb >> 8) & 0xFF) as u8;
+    let b = (argb & 0xFF) as u8;
+    for px in canvas.chunks_exact_mut(4) {
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+        px[3] = a;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_pixel(
+    canvas: &mut [u8],
+    width: u32,
+    x: u32,
+    y: u32,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+    premul: bool,
+) {
+    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    if sa == 255 {
+        canvas[idx] = sr;
+        canvas[idx + 1] = sg;
+        canvas[idx + 2] = sb;
+        canvas[idx + 3] = 255;
+        return;
+    }
+    if sa == 0 {
+        return;
+    }
+    let inv_a = 255 - sa as u32;
+    let dr = canvas[idx] as u32;
+    let dg = canvas[idx + 1] as u32;
+    let db = canvas[idx + 2] as u32;
+    let da = canvas[idx + 3] as u32;
+    let (r, g, b) = if premul {
+        (
+            (sr as u32 + (dr * inv_a) / 255).min(255) as u8,
+            (sg as u32 + (dg * inv_a) / 255).min(255) as u8,
+            (sb as u32 + (db * inv_a) / 255).min(255) as u8,
+        )
+    } else {
+        let a = sa as u32;
+        (
+            ((sr as u32 * a + dr * inv_a) / 255).min(255) as u8,
+            ((sg as u32 * a + dg * inv_a) / 255).min(255) as u8,
+            ((sb as u32 * a + db * inv_a) / 255).min(255) as u8,
+        )
+    };
+    canvas[idx] = r;
+    canvas[idx + 1] = g;
+    canvas[idx + 2] = b;
+    canvas[idx + 3] = (sa as u32 + (da * inv_a) / 255).min(255) as u8;
+}
+
+pub fn encode_rgba_webp(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let encoder = WebPEncoder::new(&mut out);
+    encoder
+        .encode(rgba, width, height, WebpColorType::Rgba8)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    Ok(out)
+}
+
+pub fn encode_rgba_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new(&mut out, quality);
+    encoder
+        .encode(rgba, width as u16, height as u16, JpegColorType::Rgba)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(out)
+}
+
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    Ok(out)
+}
+
+fn content_tile_id(width: u32, height: u32, is_dynamic: bool, pixels: &[u8]) -> String {
+    let mut h1: u64 = if is_dynamic {
+        0x9e3779b97f4a7c15
+    } else {
+        0xcbf29ce484222325
+    };
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for b in width.to_le_bytes().into_iter().chain(height.to_le_bytes()) {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= b as u64;
+        h2 = h2.wrapping_mul(0x100000001b3).rotate_left(7);
+    }
+    for &b in pixels {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = (h2 ^ (b as u64)).wrapping_mul(0x100000001b3);
+    }
+    format!("v_{h1:016x}{h2:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{HitRegionMeta, RectF, RenderPassMsg, ScrollNodeMeta};
+
+    #[test]
+    fn encodes_webp_static_and_jpeg_video_and_crops_content_rect() {
+        let mut engine = SidecarEngine::new("tab-1");
+        let pixels = vec![0xAA; 16 * 16 * 4];
+        let (id1, hit1) = engine
+            .ingest_resource(ResourcePixelsMsg {
+                resource_id: 1,
+                width: 16,
+                height: 16,
+                pixel_format: 1,
+                is_video: false,
+                pixels: pixels.clone(),
+            })
+            .unwrap();
+        assert!(!hit1);
+        assert_eq!(engine.encoded_cache.get(&id1).unwrap().format, "webp");
+
+        let (vid_id, _) = engine
+            .ingest_resource(ResourcePixelsMsg {
+                resource_id: 2,
+                width: 16,
+                height: 16,
+                pixel_format: 1,
+                is_video: true,
+                pixels,
+            })
+            .unwrap();
+        assert_eq!(engine.encoded_cache.get(&vid_id).unwrap().format, "jpeg");
+
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let scene = SceneFrameMsg {
+            frame_seq: 1,
+            timestamp_us: 1000,
+            viewport_width: 390,
+            viewport_height: 760,
+            device_scale_factor: 1.0,
+            page_scale_factor: 1.0,
+            root_scroll_x: 0.0,
+            root_scroll_y: 40.0,
+            root_bg_argb: 0xFF0D1117,
+            content_rect: RectI { x: 0, y: 40, w: 390, h: 720 },
+            scroll_nodes: vec![ScrollNodeMeta {
+                id: 0,
+                parent_id: -1,
+                x: 0.0,
+                y: 0.0,
+                width: 390.0,
+                height: 720.0,
+                scroll_x: 0.0,
+                scroll_y: 40.0,
+                max_scroll_x: 0.0,
+                max_scroll_y: 1280.0,
+                content_width: 390.0,
+                content_height: 2000.0,
+            }],
+            hit_regions: vec![HitRegionMeta {
+                x: 20.0,
+                y: 80.0,
+                width: 200.0,
+                height: 120.0,
+                scroll_node_id: 0,
+                pass_through: true,
+            }],
+            render_passes: vec![RenderPassMsg {
+                pass_id: 1,
+                output_rect: RectI { x: 0, y: 0, w: 390, h: 760 },
+                damage_rect: RectI { x: 0, y: 0, w: 390, h: 760 },
+                transform_to_root: identity,
+                has_transparent_bg: false,
+                quads: vec![
+                    // Infobar quad at y=0..40 -> must be cropped out!
+                    DrawQuadMsg {
+                        flags: 0,
+                        blend_mode: 0,
+                        opacity: 1.0,
+                        rect: RectI { x: 0, y: 0, w: 390, h: 40 },
+                        visible_rect: RectI { x: 0, y: 0, w: 390, h: 40 },
+                        clip_rect: None,
+                        transform: identity,
+                        payload: QuadPayload::Solid { argb: 0xFFFFFFFF },
+                    },
+                    // Web content tile at y=40..56 -> shifted to y=0..16!
+                    DrawQuadMsg {
+                        flags: 0,
+                        blend_mode: 0,
+                        opacity: 1.0,
+                        rect: RectI { x: 0, y: 40, w: 16, h: 16 },
+                        visible_rect: RectI { x: 0, y: 40, w: 16, h: 16 },
+                        clip_rect: None,
+                        transform: identity,
+                        payload: QuadPayload::Tile {
+                            resource_id: 1,
+                            tex_coord_rect: RectF { x: 0.0, y: 0.0, w: 16.0, h: 16.0 },
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let (uploads, commit, _) = engine.process_scene(&scene);
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].format, "webp");
+        assert_eq!(commit.viewport_height, 720);
+        assert_eq!(commit.quads.len(), 1);
+        assert_eq!(commit.quads[0].y, 0.0);
+        assert_eq!(commit.scroll_nodes[0].max_scroll_y, 1280.0);
+        assert_eq!(commit.hit_regions.len(), 1);
+    }
+}

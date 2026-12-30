@@ -15,6 +15,8 @@ import '../paths.dart';
 import 'browser_tab_controller.dart';
 import 'cdp_client.dart';
 import 'cdp_lazy_proxy.dart';
+import 'viz_browser_installer.dart';
+import 'viz_sidecar_bridge.dart';
 
 /// Handle returned by a [BrowserLauncher] representing one running Chromium.
 class LaunchedBrowser {
@@ -23,12 +25,14 @@ class LaunchedBrowser {
     required this.browserWebSocketUrl,
     required this.stop,
     this.onExit,
+    this.vizBridge,
   });
 
   final int debugPort;
   final Uri browserWebSocketUrl;
   final Future<void> Function() stop;
   final Future<void>? onExit;
+  final VizSidecarBridge? vizBridge;
 }
 
 /// Strategy for launching Chromium; overridden in tests to connect to an
@@ -119,12 +123,18 @@ class BrowserService {
 
   bool get isRunning => _launched != null && _cdp != null && !_cdp!.isClosed;
 
+  bool get isVizCompositorActive {
+    final VizSidecarBridge? bridge = _launched?.vizBridge;
+    return isRunning && bridge != null && !bridge.isDisposed;
+  }
+
   /// Current browser status snapshot.
   BrowserStatus status() {
     final bool available = isAvailable;
     return BrowserStatus(
       available: available,
       running: isRunning,
+      vizCompositor: isVizCompositorActive,
       executable: _executable,
       profileId: _profileId,
       cdpProxyUrl: _proxy.url,
@@ -271,9 +281,11 @@ class BrowserService {
       'Target.activateTarget',
       <String, Object?>{'targetId': targetId},
     );
+    _launched?.vizBridge?.setActiveTargetId(targetId);
     if (tab.hasSubscribers) {
       await tab.syncWindowBounds();
     }
+    _launched?.vizBridge?.requestSync();
     return tab.tab;
   }
 
@@ -325,8 +337,94 @@ class BrowserService {
     return (tab: tab.tab, frame: frame);
   }
 
+  /// Subscribes [clientId] to native `viz` compositor tiles + scenes for
+  /// [targetId] when the `viz-sidecar` pipeline is active, falling back
+  /// transparently to standard CDP screencast when running stock Chrome.
+  Future<({BrowserTab tab, bool compositorActive, BrowserFrame? frame})>
+  subscribeCompositor({
+    required String targetId,
+    required BrowserTabSubscriber subscriber,
+    required void Function(BrowserTile tile) onTile,
+    required void Function(BrowserSceneCommit scene) onScene,
+    void Function(String targetId, List<String> tileIds)? onTilesEvict,
+  }) async {
+    await ensureRunning();
+    final VizSidecarBridge? bridge = _launched?.vizBridge;
+    if (bridge == null || bridge.isDisposed) {
+      final ({BrowserTab tab, BrowserFrame? frame}) fallback = await subscribe(
+        targetId: targetId,
+        subscriber: subscriber,
+      );
+      return (tab: fallback.tab, compositorActive: false, frame: fallback.frame);
+    }
+
+    final BrowserTabController tab = _requireTab(targetId);
+    try {
+      await _cdp!.call(
+        'Target.activateTarget',
+        <String, Object?>{'targetId': targetId},
+      );
+    } on Object {
+      // Best-effort tab activation before streaming.
+    }
+    await tab.subscribe(
+      BrowserTabSubscriber(
+        clientId: subscriber.clientId,
+        maxWidth: subscriber.maxWidth,
+        maxHeight: subscriber.maxHeight,
+        quality: subscriber.quality,
+        maxFps: subscriber.maxFps,
+        compositorOnly: true,
+        onFrame: subscriber.onFrame,
+        onInputFocus: subscriber.onInputFocus,
+        onDialog: subscriber.onDialog,
+        onFileChooser: subscriber.onFileChooser,
+        onDownload: subscriber.onDownload,
+        onAgentActivity: subscriber.onAgentActivity,
+      ),
+    );
+    bridge.subscribe(
+      VizCompositorSubscriber(
+        clientId: subscriber.clientId,
+        targetId: targetId,
+        onTile: onTile,
+        onScene: onScene,
+        onTilesEvict: onTilesEvict,
+      ),
+    );
+    return (tab: tab.tab, compositorActive: true, frame: null);
+  }
+
+  /// Synchronizes a compositor client's 120fps local scroll/zoom state back to
+  /// Chromium so newly exposed tiles are rasterized immediately.
+  Future<void> compositorScroll({
+    required String targetId,
+    int scrollNodeId = 0,
+    required double scrollX,
+    required double scrollY,
+    double? pageScale,
+  }) async {
+    await ensureRunning();
+    await _requireTab(targetId).syncCompositorScroll(
+      scrollNodeId: scrollNodeId,
+      scrollX: scrollX,
+      scrollY: scrollY,
+      pageScale: pageScale,
+    );
+  }
+
+  /// Records tile IDs evicted from [clientId]'s GPU cache so they are
+  /// re-uploaded if referenced by a future scene commit.
+  void reportCompositorEviction({
+    required String clientId,
+    required List<String> tileIds,
+  }) {
+    _launched?.vizBridge?.reportClientEviction(clientId, tileIds);
+  }
+
   /// Unsubscribes [clientId] from [targetId] (or all tabs if [targetId] is null).
   Future<void> unsubscribe(String clientId, {String? targetId}) async {
+    _launched?.vizBridge?.unsubscribe(clientId, targetId: targetId);
     if (targetId != null) {
       await _tabsByTargetId[targetId]?.unsubscribe(clientId);
       return;
@@ -871,6 +969,16 @@ class BrowserService {
       }
     }
 
+    // Prefer SpeedDial's installed viz-compositor Chromium bundle on Linux when
+    // both `chrome` and `speeddial-viz-sidecar` are present.
+    if (Platform.isLinux) {
+      final VizBrowserInstallation? viz = resolveInstalledVizBrowser(
+        homeOverride: homeOverride,
+        extraEnvironment: extraEnvironment,
+      );
+      if (viz != null) return viz.chromePath;
+    }
+
     const List<String> pathCandidates = <String>[
       'google-chrome',
       'google-chrome-stable',
@@ -994,12 +1102,15 @@ class BrowserService {
     required String userDataDir,
     required bool headless,
     required bool useVirtualDisplay,
+    bool enableVizExport = false,
     bool? isLinuxOverride,
   }) {
     final bool isLinux = isLinuxOverride ?? Platform.isLinux;
     return <String>[
       if (headless && !useVirtualDisplay) '--headless=new',
       if (useVirtualDisplay && isLinux) '--ozone-platform=x11',
+      if (enableVizExport) '--disable-gpu',
+      if (enableVizExport) '--disable-gpu-sandbox',
       '--remote-debugging-port=0',
       '--remote-debugging-address=127.0.0.1',
       '--user-data-dir=$userDataDir',
@@ -1187,13 +1298,31 @@ class BrowserService {
     required String userDataDir,
     required bool headless,
   }) async {
-    // Reattach if a live Chromium with CDP is already running on this profile.
-    final LaunchedBrowser? existing = await tryConnectExistingProfile(
-      userDataDir,
-    );
-    if (existing != null) return existing;
+    final VizBrowserInstallation? vizInstall = Platform.isLinux
+        ? resolveInstalledVizBrowser()
+        : null;
+    final bool useVizSidecar =
+        vizInstall != null &&
+        p.canonicalize(vizInstall.chromePath) == p.canonicalize(executable);
+
+    // Reattach if a live Chromium with CDP is already running on this profile
+    // (skip reattach when launching viz-chrome so we always attach a fresh
+    // SPEEDDIAL_VIZ_SOCKET sidecar).
+    if (!useVizSidecar) {
+      final LaunchedBrowser? existing = await tryConnectExistingProfile(
+        userDataDir,
+      );
+      if (existing != null) return existing;
+    }
 
     _cleanupStaleSingletonLocks(userDataDir);
+
+    VizSidecarBridge? vizBridge;
+    if (useVizSidecar) {
+      vizBridge = await VizSidecarBridge.start(
+        sidecarExecutable: vizInstall.sidecarPath,
+      );
+    }
 
     final ({String display, Future<void> Function() stop})? virtualDisplay =
         headless ? await _startVirtualDisplay() : null;
@@ -1201,12 +1330,18 @@ class BrowserService {
       userDataDir: userDataDir,
       headless: headless,
       useVirtualDisplay: virtualDisplay != null,
+      enableVizExport: vizBridge != null,
     );
     Map<String, String>? env;
-    if (virtualDisplay != null) {
-      env = Map<String, String>.from(Platform.environment)
-        ..['DISPLAY'] = virtualDisplay.display
-        ..remove('WAYLAND_DISPLAY');
+    if (virtualDisplay != null || vizBridge != null) {
+      env = Map<String, String>.from(Platform.environment);
+      if (virtualDisplay != null) {
+        env['DISPLAY'] = virtualDisplay.display;
+        env.remove('WAYLAND_DISPLAY');
+      }
+      if (vizBridge != null) {
+        env['SPEEDDIAL_VIZ_SOCKET'] = vizBridge.vizSocketPath;
+      }
     }
 
     final Process process;
@@ -1214,6 +1349,7 @@ class BrowserService {
       process = await Process.start(executable, args, environment: env);
     } on Object {
       await virtualDisplay?.stop();
+      await vizBridge?.dispose();
       rethrow;
     }
     final Completer<Uri> wsReady = Completer<Uri>();
@@ -1259,6 +1395,11 @@ class BrowserService {
       } on Object {
         // Ignore teardown failures.
       }
+      try {
+        await vizBridge?.dispose();
+      } on Object {
+        // Ignore teardown failures.
+      }
     });
     unawaited(exitFuture.catchError((Object _) {}));
 
@@ -1270,6 +1411,7 @@ class BrowserService {
       await stdoutSub.cancel();
       process.kill();
       await virtualDisplay?.stop();
+      await vizBridge?.dispose();
       // If Chrome exited with code 0 because an existing instance handled the
       // singleton handoff, try reattaching to its DevToolsActivePort once.
       if (earlyExitCode == 0) {
@@ -1284,6 +1426,7 @@ class BrowserService {
     return LaunchedBrowser(
       debugPort: wsUri.port,
       browserWebSocketUrl: wsUri,
+      vizBridge: vizBridge,
       onExit: exitFuture,
       stop: () async {
         await stderrSub.cancel();
@@ -1295,6 +1438,7 @@ class BrowserService {
           process.kill(ProcessSignal.sigkill);
         }
         await virtualDisplay?.stop();
+        await vizBridge?.dispose();
       },
     );
   }

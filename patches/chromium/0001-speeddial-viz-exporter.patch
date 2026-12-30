@@ -1,0 +1,993 @@
+diff --git a/cc/trees/layer_tree_host_impl.cc b/cc/trees/layer_tree_host_impl.cc
+index 84217377b6..1d579a641c 100644
+--- a/cc/trees/layer_tree_host_impl.cc
++++ b/cc/trees/layer_tree_host_impl.cc
+@@ -8,6 +8,8 @@
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <bit>
++#include <cstdlib>
+ #include <iterator>
+ #include <limits>
+ #include <map>
+@@ -2699,6 +2701,187 @@ viz::RegionCaptureBounds LayerTreeHostImpl::CollectRegionCaptureBounds() {
+   return bounds;
+ }
+ 
++
++namespace {
++
++void AppendSdU16(std::vector<uint8_t>& out, uint16_t v) {
++  out.push_back(static_cast<uint8_t>(v & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
++}
++
++void AppendSdU32(std::vector<uint8_t>& out, uint32_t v) {
++  out.push_back(static_cast<uint8_t>(v & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
++}
++
++void AppendSdI32(std::vector<uint8_t>& out, int32_t v) {
++  AppendSdU32(out, static_cast<uint32_t>(v));
++}
++
++void AppendSdF32(std::vector<uint8_t>& out, float v) {
++  AppendSdU32(out, std::bit_cast<uint32_t>(v));
++}
++
++void PopulateSpeedDialMeta(const LayerTreeImpl& tree,
++                           std::vector<uint8_t>& out) {
++  const char* env_sock = std::getenv("SPEEDDIAL_VIZ_SOCKET");
++  if (!env_sock || env_sock[0] == '\0') {
++    return;
++  }
++  const ScrollNode* outer = tree.OuterViewportScrollNode();
++  const ScrollNode* inner = tree.InnerViewportScrollNode();
++  if (!outer || !inner) {
++    return;
++  }
++
++  struct SdScrollNode {
++    int32_t id;
++    int32_t parent_id;
++    float x, y, w, h;
++    float sx, sy;
++    float max_x, max_y;
++    float cw, ch;
++  };
++  struct SdHitRegion {
++    float x, y, w, h;
++    int32_t scroll_node_id;
++    uint32_t flags;
++  };
++
++  std::vector<SdScrollNode> scroll_nodes;
++  const gfx::SizeF vp = tree.ScrollableViewportSize();
++  const gfx::SizeF content = tree.ScrollableSize();
++  const gfx::PointF total_scroll = tree.TotalScrollOffset();
++  scroll_nodes.push_back(SdScrollNode{
++      .id = 0,
++      .parent_id = -1,
++      .x = 0.0f,
++      .y = 0.0f,
++      .w = vp.width(),
++      .h = vp.height(),
++      .sx = total_scroll.x(),
++      .sy = total_scroll.y(),
++      .max_x = std::max(0.0f, content.width() - vp.width()),
++      .max_y = std::max(0.0f, content.height() - vp.height()),
++      .cw = std::max(vp.width(), content.width()),
++      .ch = std::max(vp.height(), content.height()),
++  });
++
++  const ScrollTree& scroll_tree = tree.property_trees()->scroll_tree();
++  const TransformTree& transform_tree = tree.property_trees()->transform_tree();
++  const float dpr = std::max(0.1f, tree.device_scale_factor());
++
++  for (size_t i = 0; i < scroll_tree.size() && scroll_nodes.size() < 16; ++i) {
++    const ScrollNode& node = scroll_tree.Node(static_cast<int>(i));
++    if (node.id == outer->id || node.id == inner->id) {
++      continue;
++    }
++    if (!node.user_scrollable_horizontal && !node.user_scrollable_vertical) {
++      continue;
++    }
++    const gfx::PointF max_off = scroll_tree.MaxScrollOffset(node.id);
++    if (max_off.x() < 1.0f && max_off.y() < 1.0f) {
++      continue;
++    }
++    const gfx::Size cbounds = scroll_tree.container_bounds(node.id);
++    if (cbounds.width() < 24 || cbounds.height() < 24) {
++      continue;
++    }
++    const gfx::PointF cur_off =
++        scroll_tree.current_scroll_offset(node.element_id);
++    gfx::RectF rect_f(0.0f, 0.0f, static_cast<float>(cbounds.width()),
++                      static_cast<float>(cbounds.height()));
++    if (node.transform_id >= 0 &&
++        static_cast<size_t>(node.transform_id) < transform_tree.size()) {
++      rect_f = transform_tree.ToScreen(node.transform_id).MapRect(rect_f);
++      rect_f.InvScale(dpr);
++    }
++    scroll_nodes.push_back(SdScrollNode{
++        .id = node.id,
++        .parent_id = 0,
++        .x = rect_f.x(),
++        .y = rect_f.y(),
++        .w = rect_f.width(),
++        .h = rect_f.height(),
++        .sx = cur_off.x(),
++        .sy = cur_off.y(),
++        .max_x = std::max(0.0f, max_off.x()),
++        .max_y = std::max(0.0f, max_off.y()),
++        .cw = static_cast<float>(std::max(cbounds.width(), node.bounds.width())),
++        .ch = static_cast<float>(std::max(cbounds.height(), node.bounds.height())),
++    });
++  }
++
++  std::vector<SdHitRegion> hit_regions;
++  for (const LayerImpl* layer : tree) {
++    if (!layer || !layer->has_touch_action_regions()) {
++      continue;
++    }
++    const Region& none_region =
++        layer->touch_action_region().GetRegionForTouchAction(TouchAction::kNone);
++    for (gfx::Rect r : none_region) {
++      if (hit_regions.size() >= 32) {
++        break;
++      }
++      gfx::RectF mapped = layer->ScreenSpaceTransform().MapRect(gfx::RectF(r));
++      mapped.InvScale(dpr);
++      if (mapped.width() < 8.0f || mapped.height() < 8.0f) {
++        continue;
++      }
++      if (mapped.right() <= 0.0f || mapped.bottom() <= 0.0f ||
++          mapped.x() >= vp.width() || mapped.y() >= vp.height()) {
++        continue;
++      }
++      hit_regions.push_back(SdHitRegion{
++          .x = std::max(0.0f, mapped.x()),
++          .y = std::max(0.0f, mapped.y()),
++          .w = std::min(vp.width(), mapped.right()) - std::max(0.0f, mapped.x()),
++          .h = std::min(vp.height(), mapped.bottom()) - std::max(0.0f, mapped.y()),
++          .scroll_node_id = 0,
++          .flags = 1u,  // passThrough
++      });
++    }
++    if (hit_regions.size() >= 32) {
++      break;
++    }
++  }
++
++  out.clear();
++  out.reserve(8 + scroll_nodes.size() * 48 + hit_regions.size() * 24);
++  out.push_back('S');
++  out.push_back('D');
++  out.push_back('M');
++  out.push_back('1');
++  AppendSdU16(out, static_cast<uint16_t>(scroll_nodes.size()));
++  AppendSdU16(out, static_cast<uint16_t>(hit_regions.size()));
++  for (const auto& sn : scroll_nodes) {
++    AppendSdI32(out, sn.id);
++    AppendSdI32(out, sn.parent_id);
++    AppendSdF32(out, sn.x);
++    AppendSdF32(out, sn.y);
++    AppendSdF32(out, sn.w);
++    AppendSdF32(out, sn.h);
++    AppendSdF32(out, sn.sx);
++    AppendSdF32(out, sn.sy);
++    AppendSdF32(out, sn.max_x);
++    AppendSdF32(out, sn.max_y);
++    AppendSdF32(out, sn.cw);
++    AppendSdF32(out, sn.ch);
++  }
++  for (const auto& hr : hit_regions) {
++    AppendSdF32(out, hr.x);
++    AppendSdF32(out, hr.y);
++    AppendSdF32(out, hr.w);
++    AppendSdF32(out, hr.h);
++    AppendSdI32(out, hr.scroll_node_id);
++    AppendSdU32(out, hr.flags);
++  }
++}
++
++}  // namespace
++
+ viz::CompositorFrameMetadata LayerTreeHostImpl::MakeCompositorFrameMetadata(
+     const FrameData& frame) {
+   viz::CompositorFrameMetadata metadata;
+@@ -2726,6 +2909,7 @@ viz::CompositorFrameMetadata LayerTreeHostImpl::MakeCompositorFrameMetadata(
+   }
+ 
+   metadata.root_background_color = active_tree_->background_color();
++  PopulateSpeedDialMeta(*active_tree_, metadata.speeddial_meta);
+   metadata.may_throttle_if_undrawn_frames = may_throttle_if_undrawn_frames_;
+ 
+   presentation_time_callbacks_.RegisterMainThreadCallbacks(
+diff --git a/components/viz/common/quads/compositor_frame_metadata.cc b/components/viz/common/quads/compositor_frame_metadata.cc
+index a3d7ab6010..59bfc9797e 100644
+--- a/components/viz/common/quads/compositor_frame_metadata.cc
++++ b/components/viz/common/quads/compositor_frame_metadata.cc
+@@ -166,7 +166,8 @@ CompositorFrameMetadata::CompositorFrameMetadata(
+       offset_tag_definitions(other.offset_tag_definitions),
+       offset_tag_values(other.offset_tag_values),
+       frame_interval_inputs(other.frame_interval_inputs),
+-      tracked_element_rects(other.tracked_element_rects) {
++      tracked_element_rects(other.tracked_element_rects),
++      speeddial_meta(other.speeddial_meta) {
+   if (other.delegated_ink_metadata) {
+     delegated_ink_metadata = std::make_unique<gfx::DelegatedInkMetadata>(
+         *other.delegated_ink_metadata.get());
+diff --git a/components/viz/common/quads/compositor_frame_metadata.h b/components/viz/common/quads/compositor_frame_metadata.h
+index 27baa698d1..8b6b9d207e 100644
+--- a/components/viz/common/quads/compositor_frame_metadata.h
++++ b/components/viz/common/quads/compositor_frame_metadata.h
+@@ -253,6 +253,7 @@ class VIZ_COMMON_EXPORT CompositorFrameMetadata {
+   // Tracked element rects for the frame. The tracked elements are in the
+   // coordinate space of the root render pass.
+   TrackedElementRects tracked_element_rects;
++  std::vector<uint8_t> speeddial_meta;
+ 
+  private:
+   CompositorFrameMetadata(const CompositorFrameMetadata& other);
+diff --git a/components/viz/service/BUILD.gn b/components/viz/service/BUILD.gn
+index b78f6e05fb..7bc3a9931f 100644
+--- a/components/viz/service/BUILD.gn
++++ b/components/viz/service/BUILD.gn
+@@ -65,6 +65,8 @@ viz_component("service") {
+     "display/direct_renderer.h",
+     "display/display.cc",
+     "display/display.h",
++    "display/speeddial_viz_exporter.cc",
++    "display/speeddial_viz_exporter.h",
+     "display/display_client.h",
+     "display/display_compositor_memory_and_task_controller.cc",
+     "display/display_compositor_memory_and_task_controller.h",
+diff --git a/components/viz/service/display/display.cc b/components/viz/service/display/display.cc
+index 3565da8fd7..db520fff9d 100644
+--- a/components/viz/service/display/display.cc
++++ b/components/viz/service/display/display.cc
+@@ -960,6 +960,11 @@ bool Display::DrawAndSwap(const DrawAndSwapParams& params) {
+     overlay_processor_->SetFrameSequenceNumber(frame_sequence_number_);
+     overlay_processor_->SetIsPageFullscreen(frame.page_fullscreen_mode);
+     renderer_->SetIsPageFullscreen(frame.page_fullscreen_mode);
++    if (speeddial_viz_exporter_.is_enabled()) {
++      speeddial_viz_exporter_.ExportFrame(
++          frame, resource_provider_.get(), surface_manager_.get(),
++          current_surface_id_, device_scale_factor_, current_surface_size);
++    }
+     renderer_->DrawFrame(&frame.render_pass_list, device_scale_factor_,
+                          current_surface_size, display_color_spaces_,
+                          std::move(frame.surface_damage_rect_list_),
+diff --git a/components/viz/service/display/display.h b/components/viz/service/display/display.h
+index d1a8b99ee8..359af8c6bc 100644
+--- a/components/viz/service/display/display.h
++++ b/components/viz/service/display/display.h
+@@ -29,6 +29,7 @@
+ #include "components/viz/service/display/display_compositor_memory_and_task_controller.h"
+ #include "components/viz/service/display/display_resource_provider.h"
+ #include "components/viz/service/display/display_scheduler.h"
++#include "components/viz/service/display/speeddial_viz_exporter.h"
+ #include "components/viz/service/display/output_surface_client.h"
+ #include "components/viz/service/display/overdraw_tracker.h"
+ #include "components/viz/service/display/overlay_processor_interface.h"
+@@ -365,6 +366,7 @@ class VIZ_SERVICE_EXPORT Display : public DisplaySchedulerClient,
+   std::vector<ui::LatencyInfo> stored_latency_info_;
+   std::unique_ptr<OcclusionCuller> occlusion_culler_;
+   std::unique_ptr<OverdrawTracker> overdraw_tracker_;
++  SpeedDialVizExporter speeddial_viz_exporter_;
+ 
+   // |pending_presentation_group_timings_| stores a
+   // Display::PresentationGroupTiming for each group currently waiting for
+diff --git a/components/viz/service/display/speeddial_viz_exporter.cc b/components/viz/service/display/speeddial_viz_exporter.cc
+new file mode 100644
+index 0000000000..484a44b09d
+--- /dev/null
++++ b/components/viz/service/display/speeddial_viz_exporter.cc
+@@ -0,0 +1,588 @@
++// Copyright 2026 SpeedDial Authors.
++// Experimental viz compositor frame + tile exporter for Moonshot B (SDVZ v2).
++
++#include "components/viz/service/display/speeddial_viz_exporter.h"
++
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cerrno>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#include "base/compiler_specific.h"
++#include "base/logging.h"
++#include "base/time/time.h"
++#include "components/viz/common/quads/aggregated_render_pass.h"
++#include "components/viz/common/quads/aggregated_render_pass_draw_quad.h"
++#include "components/viz/common/quads/compositor_frame.h"
++#include "components/viz/common/quads/compositor_render_pass.h"
++#include "components/viz/common/quads/draw_quad.h"
++#include "components/viz/common/quads/shared_quad_state.h"
++#include "components/viz/common/quads/solid_color_draw_quad.h"
++#include "components/viz/common/quads/surface_draw_quad.h"
++#include "components/viz/common/quads/texture_draw_quad.h"
++#include "components/viz/common/quads/tile_draw_quad.h"
++#include "components/viz/service/display/aggregated_frame.h"
++#include "components/viz/service/display/display_resource_provider.h"
++#include "components/viz/service/display/display_resource_provider_software.h"
++#include "components/viz/service/surfaces/surface.h"
++#include "components/viz/service/surfaces/surface_manager.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkImage.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/rect_conversions.h"
++#include "ui/gfx/geometry/rect_f.h"
++
++namespace viz {
++
++namespace {
++
++constexpr uint8_t kProtocolVersion = 2;
++constexpr uint8_t kMsgHello = 1;
++constexpr uint8_t kMsgResourcePixels = 2;
++constexpr uint8_t kMsgSceneFrame = 3;
++constexpr uint8_t kMsgResourceRelease = 4;
++
++constexpr uint8_t kQuadSolid = 1;
++constexpr uint8_t kQuadTile = 2;
++constexpr uint8_t kQuadTexture = 3;
++constexpr uint8_t kQuadRenderPass = 4;
++
++constexpr uint8_t kQuadFlagHasClip = 1 << 0;
++constexpr uint8_t kQuadFlagNeedsBlending = 1 << 1;
++constexpr uint8_t kQuadFlagIsVideo = 1 << 2;
++
++void AppendU8(std::vector<uint8_t>& out, uint8_t v) {
++  out.push_back(v);
++}
++
++void AppendU16(std::vector<uint8_t>& out, uint16_t v) {
++  out.push_back(static_cast<uint8_t>(v & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
++}
++
++void AppendU32(std::vector<uint8_t>& out, uint32_t v) {
++  out.push_back(static_cast<uint8_t>(v & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
++  out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
++}
++
++void AppendI32(std::vector<uint8_t>& out, int32_t v) {
++  AppendU32(out, static_cast<uint32_t>(v));
++}
++
++void AppendU64(std::vector<uint8_t>& out, uint64_t v) {
++  for (int i = 0; i < 8; ++i) {
++    out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
++  }
++}
++
++void AppendF32(std::vector<uint8_t>& out, float v) {
++  AppendU32(out, std::bit_cast<uint32_t>(v));
++}
++
++void AppendRect(std::vector<uint8_t>& out, const gfx::Rect& r) {
++  AppendI32(out, r.x());
++  AppendI32(out, r.y());
++  AppendI32(out, r.width());
++  AppendI32(out, r.height());
++}
++
++void AppendTransform(std::vector<uint8_t>& out, const gfx::Transform& t) {
++  std::array<float, 16> m{};
++  t.GetColMajorF(m);
++  for (float v : m) {
++    AppendF32(out, v);
++  }
++}
++
++uint32_t SkColor4fToArgb(const SkColor4f& c) {
++  return c.toSkColor();
++}
++
++uint64_t HashBytes(const std::vector<uint8_t>& data) {
++  uint64_t hash = 14695981039346656037ULL;
++  for (uint8_t b : data) {
++    hash ^= b;
++    hash *= 1099511628211ULL;
++  }
++  return hash;
++}
++
++struct ContentSurfaceMatch {
++  gfx::Rect content_rect;
++  float page_scale = 1.0f;
++  float scroll_x = 0.0f;
++  float scroll_y = 0.0f;
++  uint32_t bg_argb = 0xFFFFFFFFu;
++  std::vector<uint8_t> speeddial_meta;
++  int area = 0;
++  bool has_meta = false;
++};
++
++void FindWebContentSurface(SurfaceManager* surface_manager,
++                           const SurfaceId& surface_id,
++                           const gfx::Transform& to_root,
++                           int depth,
++                           ContentSurfaceMatch& best) {
++  if (!surface_manager || !surface_id.is_valid() || depth > 5) {
++    return;
++  }
++  Surface* surface = surface_manager->GetSurfaceForId(surface_id);
++  if (!surface || !surface->HasActiveFrame()) {
++    return;
++  }
++
++  const CompositorFrame& cf = surface->GetActiveFrame();
++  const CompositorFrameMetadata& md = cf.metadata;
++
++  if (depth > 0) {
++    const gfx::Rect mapped = gfx::ToEnclosedRect(
++        to_root.MapRect(gfx::RectF(cf.size_in_pixels())));
++    const int area = std::max(0, mapped.width()) * std::max(0, mapped.height());
++    const bool has_meta = !md.speeddial_meta.empty();
++    if ((has_meta && (!best.has_meta || area > best.area)) ||
++        (!best.has_meta && area > best.area)) {
++      best.content_rect = mapped;
++      best.page_scale = md.page_scale_factor > 0.0f ? md.page_scale_factor : 1.0f;
++      best.scroll_x = md.root_scroll_offset.x();
++      best.scroll_y = md.root_scroll_offset.y();
++      best.bg_argb = SkColor4fToArgb(md.root_background_color);
++      best.speeddial_meta = md.speeddial_meta;
++      best.area = area;
++      best.has_meta = has_meta;
++    }
++  }
++
++  for (const auto& pass : cf.render_pass_list) {
++    const gfx::Transform pass_to_root = to_root * pass->transform_to_root_target;
++    for (const DrawQuad* quad : pass->quad_list) {
++      if (quad->material != DrawQuad::Material::kSurfaceContent) {
++        continue;
++      }
++      const auto* sq = SurfaceDrawQuad::MaterialCast(quad);
++      const Surface* child =
++          surface_manager->GetLatestInFlightSurface(sq->surface_range);
++      if (!child) {
++        continue;
++      }
++      const gfx::Transform quad_to_root =
++          pass_to_root *
++          (sq->shared_quad_state ? sq->shared_quad_state->quad_to_target_transform
++                                 : gfx::Transform());
++      FindWebContentSurface(surface_manager, child->surface_id(), quad_to_root,
++                            depth + 1, best);
++    }
++  }
++}
++
++}  // namespace
++
++SpeedDialVizExporter::SpeedDialVizExporter() {
++  const char* env_path = std::getenv("SPEEDDIAL_VIZ_SOCKET");
++  if (env_path && env_path[0] != '\0') {
++    socket_path_ = env_path;
++    enabled_ = true;
++  }
++}
++
++SpeedDialVizExporter::~SpeedDialVizExporter() {
++  Disconnect();
++}
++
++bool SpeedDialVizExporter::EnsureConnected(bool is_software) {
++  if (!enabled_) {
++    return false;
++  }
++  if (sock_fd_ >= 0) {
++    return true;
++  }
++
++  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (fd < 0) {
++    return false;
++  }
++
++  sockaddr_un addr{};
++  addr.sun_family = AF_UNIX;
++  if (socket_path_.size() >= sizeof(addr.sun_path)) {
++    ::close(fd);
++    enabled_ = false;
++    return false;
++  }
++  UNSAFE_TODO(
++      std::memcpy(addr.sun_path, socket_path_.data(), socket_path_.size() + 1));
++
++  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
++    ::close(fd);
++    return false;
++  }
++
++  sock_fd_ = fd;
++  sent_hello_ = false;
++  exported_resources_.clear();
++
++  std::vector<uint8_t> hello;
++  hello.reserve(8);
++  AppendU32(hello, static_cast<uint32_t>(::getpid()));
++  AppendU8(hello, is_software ? 1 : 2);
++  AppendU8(hello, 0);
++  AppendU16(hello, 0);
++  if (!SendMessage(kMsgHello, hello)) {
++    Disconnect();
++    return false;
++  }
++  sent_hello_ = true;
++  return true;
++}
++
++void SpeedDialVizExporter::Disconnect() {
++  if (sock_fd_ >= 0) {
++    ::close(sock_fd_);
++    sock_fd_ = -1;
++  }
++  sent_hello_ = false;
++  exported_resources_.clear();
++}
++
++bool SpeedDialVizExporter::WriteAll(const uint8_t* data, size_t size) {
++  size_t offset = 0;
++  while (offset < size) {
++    ssize_t n = UNSAFE_TODO(
++        ::send(sock_fd_, data + offset, size - offset, MSG_NOSIGNAL));
++    if (n < 0) {
++      if (errno == EINTR) {
++        continue;
++      }
++      return false;
++    }
++    if (n == 0) {
++      return false;
++    }
++    offset += static_cast<size_t>(n);
++  }
++  return true;
++}
++
++bool SpeedDialVizExporter::SendMessage(uint8_t msg_type,
++                                       const std::vector<uint8_t>& payload) {
++  if (sock_fd_ < 0) {
++    return false;
++  }
++  std::array<uint8_t, 12> hdr{};
++  hdr[0] = 'S';
++  hdr[1] = 'D';
++  hdr[2] = 'V';
++  hdr[3] = 'Z';
++  hdr[4] = kProtocolVersion;
++  hdr[5] = msg_type;
++  hdr[6] = 0;
++  hdr[7] = 0;
++  uint32_t len = static_cast<uint32_t>(payload.size());
++  hdr[8] = static_cast<uint8_t>(len & 0xFF);
++  hdr[9] = static_cast<uint8_t>((len >> 8) & 0xFF);
++  hdr[10] = static_cast<uint8_t>((len >> 16) & 0xFF);
++  hdr[11] = static_cast<uint8_t>((len >> 24) & 0xFF);
++
++  if (!WriteAll(hdr.data(), hdr.size())) {
++    return false;
++  }
++  if (!payload.empty() && !WriteAll(payload.data(), payload.size())) {
++    return false;
++  }
++  return true;
++}
++
++void SpeedDialVizExporter::ExportFrame(
++    const AggregatedFrame& frame,
++    DisplayResourceProvider* resource_provider,
++    SurfaceManager* surface_manager,
++    const SurfaceId& root_surface_id,
++    float device_scale_factor,
++    const gfx::Size& viewport_size) {
++  if (!enabled_ || !resource_provider || frame.render_pass_list.empty()) {
++    return;
++  }
++
++  const bool is_software = resource_provider->IsSoftware();
++  if (!EnsureConnected(is_software)) {
++    return;
++  }
++
++  ++frame_seq_;
++
++  // 1. Export newly seen or mutated software tile/texture pixel buffers.
++  DisplayResourceProviderSoftware* sw_provider =
++      is_software
++          ? static_cast<DisplayResourceProviderSoftware*>(resource_provider)
++          : nullptr;
++
++  if (sw_provider) {
++    for (const auto& pass : frame.render_pass_list) {
++      for (const DrawQuad* quad : pass->quad_list) {
++        if (quad->material != DrawQuad::Material::kTiledContent &&
++            quad->material != DrawQuad::Material::kTextureContent) {
++          continue;
++        }
++        if (quad->resource_id == kInvalidResourceId) {
++          continue;
++        }
++        const uint32_t rid = quad->resource_id.GetUnsafeValue();
++        auto it = exported_resources_.find(rid);
++        if (it != exported_resources_.end() &&
++            it->second.last_seen_seq == frame_seq_) {
++          continue;
++        }
++
++        DisplayResourceProviderSoftware::ScopedReadLockSkImage lock(
++            sw_provider, quad->resource_id);
++        if (!lock.valid()) {
++          continue;
++        }
++        const SkImage* image = lock.sk_image();
++        const int w = image->width();
++        const int h = image->height();
++        if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
++          continue;
++        }
++
++        const size_t row_bytes = static_cast<size_t>(w) * 4u;
++        const size_t byte_len = row_bytes * static_cast<size_t>(h);
++        scratch_pixels_.resize(byte_len);
++        const SkImageInfo dst_info = SkImageInfo::Make(
++            w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
++        if (!image->readPixels(nullptr, dst_info, scratch_pixels_.data(),
++                               row_bytes, 0, 0)) {
++          continue;
++        }
++
++        const uint64_t hash = HashBytes(scratch_pixels_);
++        if (it != exported_resources_.end() && it->second.pixel_hash == hash &&
++            it->second.width == static_cast<uint32_t>(w) &&
++            it->second.height == static_cast<uint32_t>(h)) {
++          it->second.last_seen_seq = frame_seq_;
++          continue;
++        }
++
++        const bool is_video =
++            quad->material == DrawQuad::Material::kTextureContent &&
++            TextureDrawQuad::MaterialCast(quad)->is_video_frame;
++
++        scratch_payload_.clear();
++        scratch_payload_.reserve(16 + byte_len);
++        AppendU32(scratch_payload_, rid);
++        AppendU32(scratch_payload_, static_cast<uint32_t>(w));
++        AppendU32(scratch_payload_, static_cast<uint32_t>(h));
++        AppendU8(scratch_payload_, 1);  // RGBA8_PREMUL
++        AppendU8(scratch_payload_, is_video ? 1 : 0);
++        AppendU16(scratch_payload_, 0);
++        scratch_payload_.insert(scratch_payload_.end(), scratch_pixels_.begin(),
++                                scratch_pixels_.end());
++
++        if (!SendMessage(kMsgResourcePixels, scratch_payload_)) {
++          Disconnect();
++          return;
++        }
++        exported_resources_[rid] = ExportedResource{
++            .pixel_hash = hash,
++            .width = static_cast<uint32_t>(w),
++            .height = static_cast<uint32_t>(h),
++            .last_seen_seq = frame_seq_,
++        };
++      }
++    }
++  }
++
++  // 2. Locate embedded web content surface for exact content_rect cropping
++  //    (strips Chrome infobar/chrome) and cc::ScrollTree + TouchActionRegion.
++  ContentSurfaceMatch content_match;
++  content_match.content_rect = gfx::Rect(viewport_size);
++  if (surface_manager && root_surface_id.is_valid()) {
++    if (Surface* root_surf = surface_manager->GetSurfaceForId(root_surface_id);
++        root_surf && root_surf->HasActiveFrame()) {
++      const auto& md = root_surf->GetActiveFrameMetadata();
++      content_match.bg_argb = SkColor4fToArgb(md.root_background_color);
++    }
++    FindWebContentSurface(surface_manager, root_surface_id, gfx::Transform(), 0,
++                          content_match);
++  }
++
++  // 3. Serialize SDVZ v2 MSG_SCENE_FRAME.
++  scratch_payload_.clear();
++  scratch_payload_.reserve(8192);
++  AppendU64(scratch_payload_, frame_seq_);
++  AppendU64(scratch_payload_,
++            static_cast<uint64_t>(
++                base::TimeTicks::Now().since_origin().InMicroseconds()));
++  AppendU32(scratch_payload_,
++            static_cast<uint32_t>(std::max(0, viewport_size.width())));
++  AppendU32(scratch_payload_,
++            static_cast<uint32_t>(std::max(0, viewport_size.height())));
++  AppendF32(scratch_payload_, device_scale_factor);
++  AppendF32(scratch_payload_, content_match.page_scale);
++  AppendF32(scratch_payload_, content_match.scroll_x);
++  AppendF32(scratch_payload_, content_match.scroll_y);
++  AppendU32(scratch_payload_, content_match.bg_argb);
++  // SDVZ v2: content_rect (in root display pixels) + opaque SDM1 metadata blob.
++  AppendRect(scratch_payload_, content_match.content_rect);
++  const size_t meta_len = content_match.speeddial_meta.size();
++  AppendU32(scratch_payload_, static_cast<uint32_t>(meta_len));
++  if (meta_len > 0) {
++    scratch_payload_.insert(scratch_payload_.end(),
++                            content_match.speeddial_meta.begin(),
++                            content_match.speeddial_meta.end());
++  }
++
++  AppendU32(scratch_payload_,
++            static_cast<uint32_t>(frame.render_pass_list.size()));
++
++  for (const auto& pass : frame.render_pass_list) {
++    AppendU64(scratch_payload_, pass->id.GetUnsafeValue());
++    AppendRect(scratch_payload_, pass->output_rect);
++    AppendRect(scratch_payload_, pass->damage_rect);
++    AppendTransform(scratch_payload_, pass->transform_to_root_target);
++    AppendU8(scratch_payload_, pass->has_transparent_background ? 1 : 0);
++    AppendU8(scratch_payload_, 0);
++    AppendU16(scratch_payload_, 0);
++
++    const size_t count_offset = scratch_payload_.size();
++    AppendU32(scratch_payload_, 0);
++    uint32_t emitted_quads = 0;
++
++    for (const DrawQuad* quad : pass->quad_list) {
++      uint8_t material_code = 0;
++      switch (quad->material) {
++        case DrawQuad::Material::kSolidColor:
++          material_code = kQuadSolid;
++          break;
++        case DrawQuad::Material::kTiledContent:
++          material_code = kQuadTile;
++          break;
++        case DrawQuad::Material::kTextureContent:
++          material_code = kQuadTexture;
++          break;
++        case DrawQuad::Material::kAggregatedRenderPass:
++          material_code = kQuadRenderPass;
++          break;
++        default:
++          continue;
++      }
++
++      const SharedQuadState* sqs = quad->shared_quad_state;
++      uint8_t flags = 0;
++      gfx::Rect clip_rect;
++      if (sqs && sqs->clip_rect.has_value()) {
++        flags |= kQuadFlagHasClip;
++        clip_rect = *sqs->clip_rect;
++      }
++      if (quad->needs_blending) {
++        flags |= kQuadFlagNeedsBlending;
++      }
++      if (quad->material == DrawQuad::Material::kTextureContent &&
++          TextureDrawQuad::MaterialCast(quad)->is_video_frame) {
++        flags |= kQuadFlagIsVideo;
++      }
++
++      AppendU8(scratch_payload_, material_code);
++      AppendU8(scratch_payload_, flags);
++      AppendU8(scratch_payload_,
++               sqs ? static_cast<uint8_t>(sqs->blend_mode) : 0);
++      AppendU8(scratch_payload_, 0);
++      AppendF32(scratch_payload_, sqs ? sqs->opacity : 1.0f);
++      AppendRect(scratch_payload_, quad->rect);
++      AppendRect(scratch_payload_, quad->visible_rect);
++      AppendRect(scratch_payload_, clip_rect);
++      AppendTransform(scratch_payload_,
++                      sqs ? sqs->quad_to_target_transform : gfx::Transform());
++
++      if (material_code == kQuadSolid) {
++        const auto* solid = SolidColorDrawQuad::MaterialCast(quad);
++        AppendU32(scratch_payload_, SkColor4fToArgb(solid->color));
++        for (int i = 0; i < 5; ++i) {
++          AppendU32(scratch_payload_, 0);
++        }
++      } else if (material_code == kQuadTile) {
++        const auto* tile = TileDrawQuad::MaterialCast(quad);
++        AppendU32(scratch_payload_, tile->resource_id.GetUnsafeValue());
++        AppendF32(scratch_payload_, tile->tex_coord_rect.x());
++        AppendF32(scratch_payload_, tile->tex_coord_rect.y());
++        AppendF32(scratch_payload_, tile->tex_coord_rect.width());
++        AppendF32(scratch_payload_, tile->tex_coord_rect.height());
++        AppendU32(scratch_payload_, 0);
++      } else if (material_code == kQuadTexture) {
++        const auto* tex = TextureDrawQuad::MaterialCast(quad);
++        const uint32_t rid = tex->resource_id.GetUnsafeValue();
++        gfx::Size res_size;
++        if (auto it = exported_resources_.find(rid);
++            it != exported_resources_.end()) {
++          res_size = gfx::Size(static_cast<int>(it->second.width),
++                               static_cast<int>(it->second.height));
++        }
++        const gfx::RectF uv = res_size.IsEmpty()
++                                  ? gfx::RectF(0, 0, 1, 1)
++                                  : tex->GetUnnormalizedTexCoords(res_size);
++        AppendU32(scratch_payload_, rid);
++        AppendF32(scratch_payload_, uv.x());
++        AppendF32(scratch_payload_, uv.y());
++        AppendF32(scratch_payload_, uv.width());
++        AppendF32(scratch_payload_, uv.height());
++        AppendU32(scratch_payload_, SkColor4fToArgb(tex->background_color));
++      } else {
++        const auto* rpdq = AggregatedRenderPassDrawQuad::MaterialCast(quad);
++        AppendU64(scratch_payload_, rpdq->render_pass_id.GetUnsafeValue());
++        for (int i = 0; i < 4; ++i) {
++          AppendU32(scratch_payload_, 0);
++        }
++      }
++
++      ++emitted_quads;
++    }
++
++    scratch_payload_[count_offset + 0] =
++        static_cast<uint8_t>(emitted_quads & 0xFF);
++    scratch_payload_[count_offset + 1] =
++        static_cast<uint8_t>((emitted_quads >> 8) & 0xFF);
++    scratch_payload_[count_offset + 2] =
++        static_cast<uint8_t>((emitted_quads >> 16) & 0xFF);
++    scratch_payload_[count_offset + 3] =
++        static_cast<uint8_t>((emitted_quads >> 24) & 0xFF);
++  }
++
++  if (!SendMessage(kMsgSceneFrame, scratch_payload_)) {
++    Disconnect();
++    return;
++  }
++
++  if ((frame_seq_ % 60) == 0 && exported_resources_.size() > 64) {
++    std::vector<uint32_t> stale;
++    for (const auto& [rid, info] : exported_resources_) {
++      if (frame_seq_ - info.last_seen_seq > 120) {
++        stale.push_back(rid);
++      }
++    }
++    if (!stale.empty()) {
++      for (uint32_t rid : stale) {
++        exported_resources_.erase(rid);
++      }
++      scratch_payload_.clear();
++      scratch_payload_.reserve(4 + stale.size() * 4);
++      AppendU32(scratch_payload_, static_cast<uint32_t>(stale.size()));
++      for (uint32_t rid : stale) {
++        AppendU32(scratch_payload_, rid);
++      }
++      if (!SendMessage(kMsgResourceRelease, scratch_payload_)) {
++        Disconnect();
++      }
++    }
++  }
++}
++
++}  // namespace viz
+diff --git a/components/viz/service/display/speeddial_viz_exporter.h b/components/viz/service/display/speeddial_viz_exporter.h
+new file mode 100644
+index 0000000000..82dd29c7d5
+--- /dev/null
++++ b/components/viz/service/display/speeddial_viz_exporter.h
+@@ -0,0 +1,69 @@
++// Copyright 2026 SpeedDial Authors.
++// Experimental viz compositor frame + tile exporter for Moonshot B.
++
++#ifndef COMPONENTS_VIZ_SERVICE_DISPLAY_SPEEDDIAL_VIZ_EXPORTER_H_
++#define COMPONENTS_VIZ_SERVICE_DISPLAY_SPEEDDIAL_VIZ_EXPORTER_H_
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "components/viz/common/surfaces/surface_id.h"
++#include "components/viz/service/viz_service_export.h"
++#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace viz {
++
++class AggregatedFrame;
++class DisplayResourceProvider;
++class SurfaceManager;
++
++// Exports aggregated viz RenderPasses, DrawQuads, and deduplicated tile pixel
++// buffers over a local Unix domain socket configured via SPEEDDIAL_VIZ_SOCKET.
++// When SPEEDDIAL_VIZ_SOCKET is unset, all operations are a fast no-op.
++class VIZ_SERVICE_EXPORT SpeedDialVizExporter {
++ public:
++  SpeedDialVizExporter();
++  ~SpeedDialVizExporter();
++
++  SpeedDialVizExporter(const SpeedDialVizExporter&) = delete;
++  SpeedDialVizExporter& operator=(const SpeedDialVizExporter&) = delete;
++
++  bool is_enabled() const { return enabled_; }
++
++  void ExportFrame(const AggregatedFrame& frame,
++                   DisplayResourceProvider* resource_provider,
++                   SurfaceManager* surface_manager,
++                   const SurfaceId& root_surface_id,
++                   float device_scale_factor,
++                   const gfx::Size& viewport_size);
++
++ private:
++  bool EnsureConnected(bool is_software);
++  void Disconnect();
++  bool SendMessage(uint8_t msg_type, const std::vector<uint8_t>& payload);
++  bool WriteAll(const uint8_t* data, size_t size);
++
++  std::string socket_path_;
++  bool enabled_ = false;
++  int sock_fd_ = -1;
++  bool sent_hello_ = false;
++  uint64_t frame_seq_ = 0;
++
++  // Tracks last exported pixel hash + last-seen frame_seq per ResourceId so
++  // unchanged tiles are never re-sent and stale resources are pruned cleanly.
++  struct ExportedResource {
++    uint64_t pixel_hash = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint64_t last_seen_seq = 0;
++  };
++  absl::flat_hash_map<uint32_t, ExportedResource> exported_resources_;
++  std::vector<uint8_t> scratch_pixels_;
++  std::vector<uint8_t> scratch_payload_;
++};
++
++}  // namespace viz
++
++#endif  // COMPONENTS_VIZ_SERVICE_DISPLAY_SPEEDDIAL_VIZ_EXPORTER_H_
+diff --git a/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.cc b/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.cc
+index c9e6bc9f28..6bb22327a3 100644
+--- a/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.cc
++++ b/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.cc
+@@ -109,6 +109,9 @@ StructTraits<viz::mojom::CompositorFrameMetadataDataView,
+   if (!data.ReadTrackedElementRects(&out->tracked_element_rects)) {
+     return base::unexpected(DeserializationError());
+   }
++  if (!data.ReadSpeeddialMeta(&out->speeddial_meta)) {
++    return base::unexpected(DeserializationError());
++  }
+ 
+   // Verify that OffsetTagDefinition providers are referenced surfaces.
+   for (size_t i = 0; i < out->offset_tag_definitions.size(); ++i) {
+diff --git a/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.h b/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.h
+index 76ca801f3d..4dec242edb 100644
+--- a/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.h
++++ b/services/viz/public/cpp/compositing/compositor_frame_metadata_mojom_traits.h
+@@ -217,6 +217,11 @@ struct StructTraits<viz::mojom::CompositorFrameMetadataDataView,
+     return metadata.tracked_element_rects;
+   }
+ 
++  static const std::vector<uint8_t>& speeddial_meta(
++      const viz::CompositorFrameMetadata& metadata) {
++    return metadata.speeddial_meta;
++  }
++
+   static base::expected<void, DeserializationError> Read(
+       viz::mojom::CompositorFrameMetadataDataView data,
+       viz::CompositorFrameMetadata* out);
+diff --git a/services/viz/public/mojom/compositing/compositor_frame_metadata.mojom b/services/viz/public/mojom/compositing/compositor_frame_metadata.mojom
+index c30edac0ef..15ea32de7d 100644
+--- a/services/viz/public/mojom/compositing/compositor_frame_metadata.mojom
++++ b/services/viz/public/mojom/compositing/compositor_frame_metadata.mojom
+@@ -107,4 +107,5 @@ struct CompositorFrameMetadata {
+ 
+   // Tracked element rects for the frame.
+   TrackedElementRects tracked_element_rects;
++  array<uint8> speeddial_meta;
+ };

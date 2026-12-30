@@ -16,6 +16,7 @@ import '../../state/browser_store.dart';
 import '../../theme.dart';
 import '../flame.dart';
 import '../toast.dart';
+import 'browser_compositor_view.dart';
 
 /// Shared remote browser surface driven by CDP over direct WS or Noise relay.
 ///
@@ -1153,7 +1154,94 @@ class _BrowserPaneState extends State<BrowserPane>
       );
     }
 
+    final BrowserSceneCommit? scene = store.currentScene;
     final ui.Image? image = store.currentImage;
+    if (store.compositorActive && scene != null) {
+      return Focus(
+        focusNode: _viewportFocus,
+        onKeyEvent: (FocusNode node, KeyEvent event) =>
+            _handleHardwareKey(store, event),
+        child: Container(
+          color: scheme.surfaceContainerLowest,
+          child: BrowserCompositorView(
+            store: store,
+            offline: offline,
+            reduceMotion: reduceMotion,
+            onPointerFocus: () {
+              if (!_viewportFocus.hasFocus) {
+                _viewportFocus.requestFocus();
+              }
+              _urlFocus.unfocus();
+            },
+            onTapPage: (Offset p) {
+              _viewportFocus.requestFocus();
+              _urlFocus.unfocus();
+              _syncNextRemoteFocus = true;
+              _requestKeyboardOnNextFocus = true;
+              _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
+              _ripplePagePoint.value = p;
+              if (reduceMotion) {
+                _rippleController.value = 1.0;
+              } else {
+                _rippleController.forward(from: 0);
+              }
+              unawaited(
+                store
+                    .sendPointer(kind: 'tap', x: p.dx, y: p.dy)
+                    .catchError((Object _) {}),
+              );
+            },
+            onSecondaryTapPage: (Offset p) {
+              unawaited(
+                store
+                    .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
+                    .catchError((Object _) {}),
+              );
+            },
+            onLongPressPage: (Offset p) {
+              unawaited(
+                store
+                    .sendPointer(kind: 'contextMenu', x: p.dx, y: p.dy)
+                    .catchError((Object _) {}),
+              );
+            },
+            onPassThroughPointer: ({
+              required String kind,
+              required Offset pagePos,
+            }) {
+              unawaited(
+                store
+                    .sendPointer(kind: kind, x: pagePos.dx, y: pagePos.dy)
+                    .catchError((Object _) {}),
+              );
+            },
+            onPassThroughWheel: ({
+              required Offset pagePos,
+              required double deltaX,
+              required double deltaY,
+            }) {
+              _queueScroll(store, pagePos, deltaX, deltaY);
+            },
+            overlay: !offline
+                ? IgnorePointer(
+                    child: CustomPaint(
+                      painter: _AgentRipplePainter(
+                        progress: _rippleController,
+                        pagePoint: _ripplePagePoint,
+                        pageSize: Size(
+                          store.frameWidth.toDouble(),
+                          store.frameHeight.toDouble(),
+                        ),
+                        color: scheme.primary,
+                      ),
+                    ),
+                  )
+                : null,
+          ),
+        ),
+      );
+    }
+
     if (image == null) {
       return Center(
         child: Padding(

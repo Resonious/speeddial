@@ -22,6 +22,7 @@ class BrowserTabSubscriber {
     required this.maxHeight,
     required this.quality,
     required this.maxFps,
+    this.compositorOnly = false,
     required this.onFrame,
     required this.onInputFocus,
     required this.onDialog,
@@ -35,6 +36,10 @@ class BrowserTabSubscriber {
   int maxHeight;
   int quality;
   int maxFps;
+
+  /// True when this client receives frames via the native `viz` compositor
+  /// tile/scene pipeline and does not need CDP `Page.startScreencast`.
+  final bool compositorOnly;
   final void Function(BrowserFrame frame) onFrame;
   final void Function(BrowserInputFocus focus) onInputFocus;
   final void Function(BrowserDialog dialog) onDialog;
@@ -93,6 +98,8 @@ class BrowserTabController {
   BrowserTab get tab => _tab;
   BrowserFrame? get latestFrame => _latestFrame;
   bool get hasSubscribers => _subscribers.isNotEmpty;
+  bool get _hasFrameSubscribers =>
+      _subscribers.values.any((BrowserTabSubscriber s) => !s.compositorOnly);
 
   /// Enables required CDP domains, installs the focus preload hook, and applies
   /// the initial desktop viewport.
@@ -257,9 +264,11 @@ class BrowserTabController {
       subscriber.onDialog(dialog);
     }
 
-    // Always grab a fresh still screenshot after syncing window bounds so a
-    // subscriber never gets stuck on a stale/blank cached frame when opening a
-    // static page (which emits no screencast frames until scrolled).
+    // Always grab a fresh still screenshot after syncing window bounds for
+    // screencast subscribers so they never see a stale/blank static page.
+    if (subscriber.compositorOnly) {
+      return null;
+    }
     final BrowserFrame? fresh = await captureStillFrame(
       crisp: true,
       excludeClientId: subscriber.clientId,
@@ -267,17 +276,43 @@ class BrowserTabController {
     return fresh ?? _latestFrame;
   }
 
-  /// Removes a client subscription and stops CDP screencast if none remain.
+  /// Removes a client subscription and stops CDP screencast if no frame
+  /// subscribers remain.
   Future<void> unsubscribe(String clientId) async {
     final BrowserTabSubscriber? removed = _subscribers.remove(clientId);
     removed?.paceTimer?.cancel();
-    if (_subscribers.isEmpty && _screencastActive) {
+    if (!_hasFrameSubscribers && _screencastActive) {
       _settleTimer?.cancel();
       _settleTimer = null;
       _screencastActive = false;
       await _cdpCallSafe('Page.stopScreencast');
-    } else if (_subscribers.isNotEmpty) {
+    } else if (_hasFrameSubscribers) {
       await _syncScreencast();
+    }
+  }
+
+  /// Applies a coalesced scroll/zoom update from a 120fps compositor client so
+  /// Chromium scrolls smoothly and rasterizes newly exposed tiles via `viz`.
+  Future<void> syncCompositorScroll({
+    required int scrollNodeId,
+    required double scrollX,
+    required double scrollY,
+    double? pageScale,
+  }) async {
+    if (_disposed) return;
+    if (scrollNodeId == 0) {
+      final double sx = scrollX.isFinite ? math.max(0, scrollX) : 0;
+      final double sy = scrollY.isFinite ? math.max(0, scrollY) : 0;
+      await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
+        'expression':
+            'window.scrollTo({left:${sx.toStringAsFixed(1)},top:${sy.toStringAsFixed(1)},behavior:"instant"})',
+        'silent': true,
+      });
+    }
+    if (pageScale != null && pageScale.isFinite) {
+      await _cdpCallSafe('Emulation.setPageScaleFactor', <String, Object?>{
+        'pageScaleFactor': pageScale.clamp(1.0, 4.0),
+      });
     }
   }
 
@@ -337,7 +372,7 @@ class BrowserTabController {
     );
     onTabChanged(_tab);
 
-    if (_subscribers.isNotEmpty) {
+    if (_hasFrameSubscribers) {
       await _syncScreencast(forceRestart: true);
       unawaited(captureStillFrame(crisp: true));
     }
@@ -849,11 +884,21 @@ class BrowserTabController {
   }
 
   Future<void> _syncScreencast({bool forceRestart = false}) async {
-    if (_disposed || _subscribers.isEmpty) return;
+    if (_disposed) return;
+    if (!_hasFrameSubscribers) {
+      if (_screencastActive) {
+        _settleTimer?.cancel();
+        _settleTimer = null;
+        _screencastActive = false;
+        await _cdpCallSafe('Page.stopScreencast');
+      }
+      return;
+    }
     int maxW = 0;
     int maxH = 0;
     int bestQuality = 65;
     for (final BrowserTabSubscriber sub in _subscribers.values) {
+      if (sub.compositorOnly) continue;
       maxW = math.max(maxW, sub.maxWidth);
       maxH = math.max(maxH, sub.maxHeight);
       bestQuality = math.max(bestQuality, sub.quality);
@@ -958,17 +1003,17 @@ class BrowserTabController {
   }
 
   void _scheduleCrispSettle() {
-    if (_disposed || _subscribers.isEmpty) return;
+    if (_disposed || !_hasFrameSubscribers) return;
     _settleTimer?.cancel();
     _settleTimer = Timer(settleDelay, () {
-      if (_disposed || _subscribers.isEmpty) return;
+      if (_disposed || !_hasFrameSubscribers) return;
       unawaited(captureStillFrame(crisp: true));
     });
   }
 
   void _enqueueFrame(BrowserFrame frame, {String? excludeClientId}) {
     for (final BrowserTabSubscriber sub in _subscribers.values) {
-      if (sub.clientId == excludeClientId) continue;
+      if (sub.compositorOnly || sub.clientId == excludeClientId) continue;
       // Conflated 1-slot mailbox: always retain only the freshest frame.
       sub.pendingFrame = frame;
       _tryFlushSubscriber(sub);

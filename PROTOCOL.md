@@ -1353,22 +1353,25 @@ When a turn finishes (completes, cancels, or errors) on a Buddy-started session,
 - `buddies.call.refreshToken {buddyId: string, callId: string, newInteraction?: boolean}` → `{token: BuddyVoiceTokenRefresh}` — mints a fresh ephemeral token for the active interaction (for `interaction.requires_reconnection` or Wi-Fi↔cellular handoffs); when `newInteraction: true`, creates a replacement interaction seeded with the transcript accumulated so far.
 - `buddies.call.end {buddyId: string, callId?: string, reason?: string, segments?: BuddyVoiceTranscriptSegment[]}` → `{turn: BuddyTurn}` — closes the active call (matching `callId` when provided, or whichever call is currently active on `buddyId` when omitted so clients can recover an orphaned or remote call), coalesces and persists the speaker-labeled transcript into `buddy.db`'s `messages` (FTS-indexed, `role: "buddy"`, `source: "voice_call"`), `turns`, and visible timeline `events`, disposes any warm Buddy harness client so the next harness turn rotates fresh and sees the call, and resumes queued proactive work.
 
-### Shared Browser (CDP)
+### Shared Browser (CDP + Viz Compositor)
 
 All shared-browser RPCs and notifications travel over the existing JSON-RPC WebSocket / Noise_NK
-relay tunnel (no extra HTTP endpoints, zero relay-server changes). `browser.frame` notifications
-skip Noise zlib compression (`compress: false`) so JPEG/WebP image frames avoid wasted compression
-CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
+relay tunnel (no extra HTTP endpoints, zero relay-server changes). `browser.frame` and `browser.tile`
+notifications skip Noise zlib compression (`compress: false`) so JPEG/WebP image payloads avoid
+wasted compression CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
 
-- `browser.status {}` → `{status: BrowserStatus}`
-- `browser.launch {profileId?: string}` → `{status: BrowserStatus}` — lazily launches headless Chromium (`--headless=new`, persistent `~/.speeddial/browser/profiles/<profileId>`)
-- `browser.stop {}` → `{ok: true}` — stops Chromium while keeping persistent profiles on disk
+- `browser.status {}` → `{status: BrowserStatus}` (`status.vizCompositor` is `true` when the patched `viz` Chromium + `speeddial-viz-sidecar` compositor pipeline is active)
+- `browser.launch {profileId?: string}` → `{status: BrowserStatus}` — lazily launches Chromium (headed inside private `Xvfb` on Linux when available, else `--headless=new`; persistent `~/.speeddial/browser/profiles/<profileId>`)
+- `browser.stop {}` → `{ok: true}` — stops Chromium (and `speeddial-viz-sidecar` if running) while keeping persistent profiles on disk
 - `browser.tabs.create {url?: string}` → `{tab: BrowserTab}`
 - `browser.tabs.close {targetId: string}` → `{ok: true}`
 - `browser.tabs.activate {targetId: string}` → `{tab: BrowserTab}`
 - `browser.navigate {targetId: string, url?: string, action?: "back" | "forward" | "reload" | "stop"}` → `{tab: BrowserTab}`
 - `browser.setViewport {targetId: string, mode: "desktop" | "mobile" | "fit", width?: int, height?: int, deviceScaleFactor?: number}` → `{tab: BrowserTab}`
 - `browser.subscribe {targetId: string, maxWidth?: int, maxHeight?: int, quality?: int, maxFps?: int}` → `{tab: BrowserTab, frame?: BrowserFrame}` — starts unicast `Page.startScreencast` + post-motion crisp still captures for this client
+- `browser.compositor.subscribe {targetId: string, maxWidth?: int, maxHeight?: int, quality?: int, maxFps?: int}` → `{tab: BrowserTab, compositorActive: boolean, frame?: BrowserFrame}` — subscribes to content-addressed `browser.tile` + `browser.scene` compositor commits when the native `viz` sidecar is active (`compositorActive: true`, skipping `Page.startScreencast`); falls back transparently to `browser.frame` screencast streaming (`compositorActive: false`) when running stock Chrome/Chromium
+- `browser.compositor.scroll {targetId: string, scrollNodeId?: int, scrollX: number, scrollY: number, velocityX?: number, velocityY?: number, phase?: "update" | "end", pageScale?: number}` → `{}` — synchronizes local 120fps predicted scroll/zoom state back to Chromium
+- `browser.compositor.evict {targetId: string, tileIds: string[]}` → `{}` — reports client-side GPU tile LRU evictions so the daemon/sidecar re-uploads those tiles if referenced again
 - `browser.unsubscribe {targetId?: string}` → `{ok: true}`
 - `browser.ackFrame {targetId: string, frameId: int, quality?: int}` → `{}` — releases the next conflated frame for this client and optionally updates adaptive quality
 - `browser.input.pointer {targetId: string, kind: "tap" | "down" | "move" | "up" | "wheel" | "contextMenu", x: number, y: number, deltaX?: number, deltaY?: number, button?: string, clickCount?: int, modifiers?: int}` → `{}`
@@ -1383,6 +1386,9 @@ CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
 
 - `browser.status {status: BrowserStatus}` (broadcast to all authenticated clients)
 - `browser.frame {targetId, frameId, format, width, height, data, crisp}` (unicast to subscribed clients; skips Noise zlib)
+- `browser.tile {targetId, tileId, format, width, height, dpr, data}` (unicast to compositor-subscribed clients; content-addressed lossless WebP or dynamic JPEG tile; skips Noise zlib)
+- `browser.scene {targetId, seq, viewportWidth, viewportHeight, deviceScaleFactor, pageScale, backgroundColor, scrollNodes, hitRegions, quads}` (unicast to compositor-subscribed clients; atomic scene commit referencing cached `tileId`s, `cc::ScrollTree` bounds, and `cc::TouchActionRegion` pass-through hit regions)
+- `browser.tilesEvict {targetId, tileIds}` (unicast to compositor-subscribed clients; advises client to drop evicted tile IDs)
 - `browser.inputFocus {focus: BrowserInputFocus}` (unicast to subscribed clients; password values never echoed)
 - `browser.dialog {dialog: BrowserDialog}` (unicast to subscribed clients)
 - `browser.fileChooser {chooser: BrowserFileChooser}` (unicast to subscribed clients)

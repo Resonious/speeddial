@@ -1,0 +1,371 @@
+/// Bridges the out-of-process `speeddial-viz-sidecar` binary over a local Unix
+/// domain socket into SpeedDial's per-client `browser.tile` / `browser.scene`
+/// compositor fan-out.
+library;
+
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:speeddial_protocol/speeddial_protocol.dart';
+
+/// Callbacks receiving native viz compositor notifications for one client.
+class VizCompositorSubscriber {
+  VizCompositorSubscriber({
+    required this.clientId,
+    required this.targetId,
+    required this.onTile,
+    required this.onScene,
+    this.onTilesEvict,
+  });
+
+  final String clientId;
+  String targetId;
+  final void Function(BrowserTile tile) onTile;
+  final void Function(BrowserSceneCommit scene) onScene;
+  final void Function(String targetId, List<String> tileIds)? onTilesEvict;
+  final Set<String> knownTileIds = <String>{};
+}
+
+/// Manages one `speeddial-viz-sidecar` subprocess + JSONL Unix socket stream.
+class VizSidecarBridge {
+  VizSidecarBridge._({
+    required this.vizSocketPath,
+    required this.outSocketPath,
+    required Directory? tempDir,
+    required Process? process,
+    this.onLog,
+  }) : _tempDir = tempDir, // ignore: prefer_initializing_formals
+       _process = process; // ignore: prefer_initializing_formals
+
+  /// Launches `speeddial-viz-sidecar` on freshly created temp Unix sockets and
+  /// connects the downstream JSONL subscriber stream.
+  static Future<VizSidecarBridge> start({
+    required String sidecarExecutable,
+    void Function(String message)? onLog,
+  }) async {
+    final Directory tempDir = Directory.systemTemp.createTempSync(
+      'speeddial-viz-',
+    );
+    if (!Platform.isWindows) {
+      try {
+        Process.runSync('chmod', <String>['0700', tempDir.path]);
+      } on Object {
+        // Best-effort POSIX permission hardening.
+      }
+    }
+    final String vizSock = p.join(tempDir.path, 'viz.sock');
+    final String outSock = p.join(tempDir.path, 'out.sock');
+
+    final Process process;
+    try {
+      process = await Process.start(sidecarExecutable, <String>[
+        '--viz-socket',
+        vizSock,
+        '--out-socket',
+        outSock,
+      ]);
+    } on Object {
+      try {
+        tempDir.deleteSync(recursive: true);
+      } on Object {
+        // Ignore cleanup failure.
+      }
+      rethrow;
+    }
+
+    final VizSidecarBridge bridge = VizSidecarBridge._(
+      vizSocketPath: vizSock,
+      outSocketPath: outSock,
+      tempDir: tempDir,
+      process: process,
+      onLog: onLog,
+    );
+
+    unawaited(
+      process.stderr
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((String line) {
+            onLog?.call(line);
+          })
+          .asFuture<void>()
+          .catchError((Object _) {}),
+    );
+    unawaited(process.stdout.drain<void>().catchError((Object _) {}));
+
+    try {
+      await bridge._waitForSocketAndConnect();
+    } on Object {
+      await bridge.dispose();
+      rethrow;
+    }
+    return bridge;
+  }
+
+  /// Creates an in-memory bridge fed by synthetic JSONL lines (for unit tests).
+  static VizSidecarBridge forTesting({
+    required Stream<String> jsonlLines,
+    void Function(String message)? onControlMessage,
+    void Function(String message)? onLog,
+  }) {
+    final VizSidecarBridge bridge = VizSidecarBridge._(
+      vizSocketPath: '/tmp/fake-viz.sock',
+      outSocketPath: '/tmp/fake-out.sock',
+      tempDir: null,
+      process: null,
+      onLog: onLog,
+    );
+    bridge._testControlSink = onControlMessage;
+    bridge._lineSub = jsonlLines.listen(
+      bridge._handleJsonLine,
+      onError: (Object _) {},
+    );
+    return bridge;
+  }
+
+  static const int _kMaxCachedTiles = 300;
+
+  final String vizSocketPath;
+  final String outSocketPath;
+  final Directory? _tempDir;
+  final Process? _process;
+  final void Function(String message)? onLog;
+
+  Socket? _outSocket;
+  StreamSubscription<String>? _lineSub;
+  void Function(String message)? _testControlSink;
+
+  final Map<String, VizCompositorSubscriber> _subscribers =
+      <String, VizCompositorSubscriber>{};
+  final LinkedHashMap<String, BrowserTile> _tileCache =
+      LinkedHashMap<String, BrowserTile>();
+  BrowserSceneCommit? _latestScene;
+  String? _activeTargetId;
+  bool _disposed = false;
+
+  bool get isDisposed => _disposed;
+  bool get hasSubscribers => _subscribers.isNotEmpty;
+  BrowserSceneCommit? get latestScene => _latestScene;
+
+  /// Updates which Chromium tab target ID owns the visible display surface.
+  void setActiveTargetId(String targetId) {
+    _activeTargetId = targetId;
+  }
+
+  /// Registers or updates a compositor subscriber and immediately replays the
+  /// latest scene + any missing tiles so static pages paint with zero wait.
+  void subscribe(VizCompositorSubscriber subscriber) {
+    if (_disposed) return;
+    _activeTargetId = subscriber.targetId;
+    _subscribers[subscriber.clientId] = subscriber;
+    final BrowserSceneCommit? latest = _latestScene;
+    if (latest != null) {
+      _deliverSceneToSubscriber(subscriber, latest, subscriber.targetId);
+    } else {
+      requestSync();
+    }
+  }
+
+  /// Removes a client from compositor fan-out (all tabs or a specific tab).
+  void unsubscribe(String clientId, {String? targetId}) {
+    if (targetId == null) {
+      _subscribers.remove(clientId);
+      return;
+    }
+    final VizCompositorSubscriber? existing = _subscribers[clientId];
+    if (existing != null && existing.targetId == targetId) {
+      _subscribers.remove(clientId);
+    }
+  }
+
+  /// Marks [tileIds] as evicted from [clientId]'s GPU texture cache so they
+  /// will be re-uploaded if referenced by a future scene commit.
+  void reportClientEviction(String clientId, List<String> tileIds) {
+    final VizCompositorSubscriber? sub = _subscribers[clientId];
+    if (sub == null) return;
+    sub.knownTileIds.removeAll(tileIds);
+  }
+
+  /// Requests an immediate replay of the latest scene from `viz-sidecar`.
+  void requestSync({bool reset = false}) {
+    if (_disposed) return;
+    final String msg = jsonEncode(<String, Object?>{
+      'method': 'viz.sync',
+      'params': <String, Object?>{'reset': reset},
+    });
+    final void Function(String)? testSink = _testControlSink;
+    if (testSink != null) {
+      testSink(msg);
+      return;
+    }
+    final Socket? sock = _outSocket;
+    if (sock != null) {
+      try {
+        sock.write('$msg\n');
+      } on Object {
+        // Best-effort control write.
+      }
+    }
+  }
+
+  Future<void> _waitForSocketAndConnect() async {
+    final DateTime deadline = DateTime.now().add(const Duration(seconds: 5));
+    while (DateTime.now().isBefore(deadline)) {
+      if (_disposed) return;
+      if (FileSystemEntity.typeSync(vizSocketPath) !=
+              FileSystemEntityType.notFound &&
+          FileSystemEntity.typeSync(outSocketPath) !=
+              FileSystemEntityType.notFound) {
+        try {
+          final Socket sock = await Socket.connect(
+            InternetAddress(outSocketPath, type: InternetAddressType.unix),
+            0,
+          ).timeout(const Duration(seconds: 2));
+          _outSocket = sock;
+          _lineSub = utf8.decoder
+              .bind(sock)
+              .transform(const LineSplitter())
+              .listen(
+                _handleJsonLine,
+                onError: (Object error) {
+                  onLog?.call('viz-sidecar socket error: $error');
+                },
+                onDone: () {
+                  onLog?.call('viz-sidecar output stream closed');
+                },
+              );
+          return;
+        } on Object {
+          // Sidecar listener not ready yet.
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    throw DaemonError(
+      -32010,
+      'Timed out waiting for speeddial-viz-sidecar sockets at $outSocketPath',
+    );
+  }
+
+  void _handleJsonLine(String line) {
+    if (_disposed || line.trim().isEmpty) return;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(line);
+    } on FormatException {
+      return;
+    }
+    if (decoded is! Map) return;
+    final String? method = decoded['method'] as String?;
+    final Object? rawParams = decoded['params'];
+    if (method == null || rawParams is! Map) return;
+    final Map<String, Object?> params = Map<String, Object?>.from(rawParams);
+
+    if (method == 'browser.tile') {
+      try {
+        final BrowserTile tile = BrowserTile.fromJson(params);
+        _cacheTile(tile);
+      } on Object {
+        // Ignore malformed tile line.
+      }
+      return;
+    }
+
+    if (method == 'browser.scene') {
+      final BrowserSceneCommit scene;
+      try {
+        scene = BrowserSceneCommit.fromJson(params);
+      } on Object {
+        return;
+      }
+      _latestScene = scene;
+      final String effectiveTarget = _activeTargetId ?? scene.targetId;
+      for (final VizCompositorSubscriber sub
+          in _subscribers.values.toList(growable: false)) {
+        if (sub.targetId == effectiveTarget) {
+          _deliverSceneToSubscriber(sub, scene, effectiveTarget);
+        }
+      }
+    }
+  }
+
+  void _cacheTile(BrowserTile tile) {
+    _tileCache.remove(tile.tileId);
+    _tileCache[tile.tileId] = tile;
+    final List<String> evicted = <String>[];
+    while (_tileCache.length > _kMaxCachedTiles) {
+      final String oldestKey = _tileCache.keys.first;
+      _tileCache.remove(oldestKey);
+      evicted.add(oldestKey);
+    }
+    if (evicted.isNotEmpty) {
+      for (final VizCompositorSubscriber sub in _subscribers.values) {
+        final List<String> relevant = evicted
+            .where(sub.knownTileIds.remove)
+            .toList(growable: false);
+        if (relevant.isNotEmpty) {
+          sub.onTilesEvict?.call(sub.targetId, relevant);
+        }
+      }
+    }
+  }
+
+  void _deliverSceneToSubscriber(
+    VizCompositorSubscriber sub,
+    BrowserSceneCommit scene,
+    String targetId,
+  ) {
+    final Set<String> seenInFrame = <String>{};
+    for (final BrowserSceneQuad quad in scene.quads) {
+      final String? tileId = quad.tileId;
+      if (tileId == null || !seenInFrame.add(tileId)) continue;
+      if (sub.knownTileIds.contains(tileId)) continue;
+      final BrowserTile? tile = _tileCache[tileId];
+      if (tile == null) continue;
+      sub.knownTileIds.add(tileId);
+      sub.onTile(tile.withTargetId(targetId));
+    }
+    sub.onScene(scene.withTargetId(targetId));
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _subscribers.clear();
+    _tileCache.clear();
+    final StreamSubscription<String>? lineSub = _lineSub;
+    _lineSub = null;
+    if (lineSub != null) {
+      await lineSub.cancel();
+    }
+    final Socket? sock = _outSocket;
+    _outSocket = null;
+    if (sock != null) {
+      try {
+        await sock.close();
+      } on Object {
+        sock.destroy();
+      }
+    }
+    final Process? proc = _process;
+    if (proc != null) {
+      proc.kill(ProcessSignal.sigterm);
+      try {
+        await proc.exitCode.timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        proc.kill(ProcessSignal.sigkill);
+      }
+    }
+    final Directory? dir = _tempDir;
+    if (dir != null && dir.existsSync()) {
+      try {
+        dir.deleteSync(recursive: true);
+      } on Object {
+        // Best-effort temp socket cleanup.
+      }
+    }
+  }
+}

@@ -15,6 +15,7 @@ import 'package:speeddial_daemon/src/client.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../paths.dart';
+import 'commands_browser.dart';
 import 'commands_git.dart';
 import 'commands_projects.dart';
 import 'commands_serve.dart';
@@ -73,7 +74,8 @@ CommandRunner<int> _runner() {
     ..addCommand(RelayCommand())
     ..addCommand(ProjectsCommand())
     ..addCommand(SessionsCommand())
-    ..addCommand(GitCommand());
+    ..addCommand(GitCommand())
+    ..addCommand(BrowserCommand());
   runner.argParser
     ..addFlag('json',
         negatable: false, help: 'Print raw JSON instead of human-readable tables.')

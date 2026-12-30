@@ -241,4 +241,117 @@ void main() {
       payload,
     );
   });
+
+  test('BrowserTile, BrowserSceneCommit, ScrollNode, HitRegion, Quad round trip', () {
+    const BrowserStatus vizStatus = BrowserStatus(
+      available: true,
+      running: true,
+      vizCompositor: true,
+      executable: '/home/user/.speeddial/browser/viz-chrome/chrome',
+    );
+    expect(BrowserStatus.fromJson(vizStatus.toJson()).vizCompositor, isTrue);
+
+    const BrowserTile tile = BrowserTile(
+      targetId: 'tab-1',
+      tileId: 'v_abc123',
+      format: 'webp',
+      width: 256,
+      height: 256,
+      dpr: 2.0,
+      data: 'UklGRg==',
+    );
+    final BrowserTile decodedTile = BrowserTile.fromJson(tile.toJson());
+    expect(decodedTile.tileId, 'v_abc123');
+    expect(decodedTile.format, 'webp');
+    expect(decodedTile.dpr, 2.0);
+    expect(decodedTile.withTargetId('tab-2').targetId, 'tab-2');
+
+    const BrowserSceneCommit scene = BrowserSceneCommit(
+      targetId: 'tab-1',
+      seq: 42,
+      viewportWidth: 390,
+      viewportHeight: 844,
+      deviceScaleFactor: 2.0,
+      pageScale: 1.25,
+      backgroundColor: 0xFF0D1117,
+      scrollNodes: <BrowserScrollNode>[
+        BrowserScrollNode(
+          id: 0,
+          x: 0,
+          y: 0,
+          width: 390,
+          height: 844,
+          scrollY: 120,
+          maxScrollY: 1800,
+          contentWidth: 390,
+          contentHeight: 2644,
+        ),
+        BrowserScrollNode(
+          id: 4,
+          parentId: 0,
+          x: 20,
+          y: 200,
+          width: 350,
+          height: 160,
+          scrollY: 12,
+          maxScrollY: 300,
+          contentWidth: 350,
+          contentHeight: 460,
+        ),
+      ],
+      hitRegions: <BrowserHitRegion>[
+        BrowserHitRegion(
+          x: 20,
+          y: 40,
+          width: 320,
+          height: 120,
+          scrollNodeId: 0,
+          passThrough: true,
+        ),
+      ],
+      quads: <BrowserSceneQuad>[
+        BrowserSceneQuad(
+          kind: 'solid',
+          color: 0xFF0D1117,
+          scrollNodeId: 0,
+          x: 0,
+          y: 0,
+          width: 390,
+          height: 844,
+        ),
+        BrowserSceneQuad(
+          kind: 'tile',
+          tileId: 'v_abc123',
+          scrollNodeId: 0,
+          x: 0,
+          y: 0,
+          width: 256,
+          height: 256,
+          srcX: 0,
+          srcY: 16,
+          srcW: 256,
+          srcH: 240,
+          clipX: 0,
+          clipY: 0,
+          clipW: 390,
+          clipH: 844,
+          opacity: 0.9,
+        ),
+      ],
+    );
+    final BrowserSceneCommit decoded = BrowserSceneCommit.fromJson(
+      scene.toJson(),
+    );
+    expect(decoded.seq, 42);
+    expect(decoded.rootScrollNode?.maxScrollY, 1800);
+    expect(decoded.scrollNodes, hasLength(2));
+    expect(decoded.scrollNodes[1].parentId, 0);
+    expect(decoded.hitRegions, hasLength(1));
+    expect(decoded.hitRegions.first.passThrough, isTrue);
+    expect(decoded.quads, hasLength(2));
+    expect(decoded.quads[1].srcY, 16);
+    expect(decoded.quads[1].clipW, 390);
+    expect(decoded.quads[1].opacity, closeTo(0.9, 1e-6));
+    expect(decoded.withTargetId('tab-9').targetId, 'tab-9');
+  });
 }

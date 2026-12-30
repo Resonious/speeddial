@@ -156,6 +156,9 @@ const List<String> _kProtocolMethods = <String>[
   'browser.navigate',
   'browser.setViewport',
   'browser.subscribe',
+  'browser.compositor.subscribe',
+  'browser.compositor.scroll',
+  'browser.compositor.evict',
   'browser.unsubscribe',
   'browser.ackFrame',
   'browser.input.pointer',
@@ -1105,6 +1108,12 @@ class SpeedDialServer {
       'browser.navigate' => _browserNavigate(params),
       'browser.setViewport' => _browserSetViewport(params),
       'browser.subscribe' => _browserSubscribe(client, params),
+      'browser.compositor.subscribe' => _browserCompositorSubscribe(
+        client,
+        params,
+      ),
+      'browser.compositor.scroll' => _browserCompositorScroll(params),
+      'browser.compositor.evict' => _browserCompositorEvict(client, params),
       'browser.unsubscribe' => _browserUnsubscribe(client, params),
       'browser.ackFrame' => _browserAckFrame(client, params),
       'browser.input.pointer' => _browserInputPointer(params),
@@ -4207,6 +4216,134 @@ class SpeedDialServer {
       'tab': result.tab.toJson(),
       if (result.frame != null) 'frame': result.frame!.toJson(),
     };
+  }
+
+  Future<Object?> _browserCompositorSubscribe(
+    _Client client,
+    Map<String, Object?> params,
+  ) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final int maxWidth = (_optionalInt(params, 'maxWidth') ?? 1280).clamp(
+      320,
+      2560,
+    );
+    final int maxHeight = (_optionalInt(params, 'maxHeight') ?? 800).clamp(
+      320,
+      2560,
+    );
+    final int quality = (_optionalInt(params, 'quality') ?? 70).clamp(25, 95);
+    final int maxFps = (_optionalInt(params, 'maxFps') ?? 12).clamp(1, 30);
+
+    final ({BrowserTab tab, bool compositorActive, BrowserFrame? frame}) result =
+        await _browser.subscribeCompositor(
+          targetId: targetId,
+          subscriber: BrowserTabSubscriber(
+            clientId: client.id,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            quality: quality,
+            maxFps: maxFps,
+            onFrame: (BrowserFrame frame) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.frame', frame.toJson());
+            },
+            onInputFocus: (BrowserInputFocus focus) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.inputFocus', <String, Object?>{
+                'focus': focus.toJson(),
+              });
+            },
+            onDialog: (BrowserDialog dialog) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.dialog', <String, Object?>{
+                'dialog': dialog.toJson(),
+              });
+            },
+            onFileChooser: (BrowserFileChooser chooser) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.fileChooser', <String, Object?>{
+                'chooser': chooser.toJson(),
+              });
+            },
+            onDownload: (BrowserDownload download) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.download', <String, Object?>{
+                'download': download.toJson(),
+              });
+            },
+            onAgentActivity: (BrowserAgentActivity activity) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.agentActivity', <String, Object?>{
+                'activity': activity.toJson(),
+              });
+            },
+          ),
+          onTile: (BrowserTile tile) {
+            if (!_clients.contains(client)) return;
+            client.peer.notify('browser.tile', tile.toJson());
+          },
+          onScene: (BrowserSceneCommit scene) {
+            if (!_clients.contains(client)) return;
+            client.peer.notify('browser.scene', scene.toJson());
+          },
+          onTilesEvict: (String evictTargetId, List<String> tileIds) {
+            if (!_clients.contains(client)) return;
+            client.peer.notify('browser.tilesEvict', <String, Object?>{
+              'targetId': evictTargetId,
+              'tileIds': tileIds,
+            });
+          },
+        );
+    return <String, Object?>{
+      'tab': result.tab.toJson(),
+      'compositorActive': result.compositorActive,
+      if (result.frame != null) 'frame': result.frame!.toJson(),
+    };
+  }
+
+  Future<Object?> _browserCompositorScroll(Map<String, Object?> params) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final Object? rawX = params['scrollX'];
+    final Object? rawY = params['scrollY'];
+    if (rawX is! num || rawY is! num) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid scroll coordinates: scrollX, scrollY',
+      );
+    }
+    await _browser.compositorScroll(
+      targetId: targetId,
+      scrollNodeId: _optionalInt(params, 'scrollNodeId') ?? 0,
+      scrollX: rawX.toDouble(),
+      scrollY: rawY.toDouble(),
+      pageScale: (params['pageScale'] as num?)?.toDouble(),
+    );
+    return <String, Object?>{};
+  }
+
+  Object? _browserCompositorEvict(
+    _Client client,
+    Map<String, Object?> params,
+  ) {
+    _requiredString(params, 'targetId');
+    final Object? rawIds = params['tileIds'];
+    if (rawIds is! List) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: tileIds',
+      );
+    }
+    final List<String> tileIds = rawIds
+        .whereType<String>()
+        .where((String id) => id.isNotEmpty)
+        .toList(growable: false);
+    if (tileIds.isNotEmpty) {
+      _browser.reportCompositorEviction(
+        clientId: client.id,
+        tileIds: tileIds,
+      );
+    }
+    return <String, Object?>{};
   }
 
   Future<Object?> _browserUnsubscribe(

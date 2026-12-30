@@ -263,6 +263,112 @@ export async function handlePushRequest(request, env, options = {}) {
   return jsonResponse({ ok: false, error: 'NOT_FOUND' }, 404);
 }
 
+const SAFE_RELEASE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$/;
+
+function releaseContentType(key) {
+  if (key.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (key.endsWith('.zst') || key.endsWith('.tar.zst')) return 'application/zstd';
+  if (key.endsWith('.gz') || key.endsWith('.tgz')) return 'application/gzip';
+  if (key.endsWith('.sha256') || key.endsWith('.txt')) return 'text/plain; charset=utf-8';
+  return 'application/octet-stream';
+}
+
+export async function handleReleasesRequest(request, env) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: { Allow: 'GET, HEAD' },
+    });
+  }
+  if (!env.RELEASES_BUCKET) {
+    return new Response('Releases bucket not configured', { status: 503 });
+  }
+
+  const url = new URL(request.url);
+  const rawKey = url.pathname.slice('/releases/'.length);
+  if (
+    !rawKey ||
+    rawKey.includes('..') ||
+    rawKey.includes('//') ||
+    rawKey.endsWith('/') ||
+    !SAFE_RELEASE_KEY_RE.test(rawKey)
+  ) {
+    return new Response('Not found', { status: 404 });
+  }
+
+  const isManifest = rawKey.endsWith('/latest.json') || rawKey === 'latest.json';
+  const cacheControl = isManifest
+    ? 'public, max-age=60'
+    : 'public, max-age=31536000, immutable';
+
+  if (request.method === 'HEAD') {
+    const head = await env.RELEASES_BUCKET.head(rawKey);
+    if (!head) {
+      return new Response('Not found', { status: 404 });
+    }
+    const headers = new Headers();
+    if (typeof head.writeHttpMetadata === 'function') {
+      head.writeHttpMetadata(headers);
+    }
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', releaseContentType(rawKey));
+    }
+    if (head.httpEtag) headers.set('ETag', head.httpEtag);
+    if (Number.isFinite(head.size)) headers.set('Content-Length', String(head.size));
+    headers.set('Accept-Ranges', 'bytes');
+    headers.set('Cache-Control', cacheControl);
+    return new Response(null, { status: 200, headers });
+  }
+
+  const rangeHeader = request.headers.get('range');
+  const getOptions = {};
+  if (rangeHeader) {
+    getOptions.range = request.headers;
+  }
+  const object = await env.RELEASES_BUCKET.get(rawKey, getOptions);
+  if (!object) {
+    return new Response('Not found', { status: 404 });
+  }
+
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (ifNoneMatch && object.httpEtag && ifNoneMatch.trim() === object.httpEtag) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: object.httpEtag,
+        'Cache-Control': cacheControl,
+      },
+    });
+  }
+
+  const headers = new Headers();
+  if (typeof object.writeHttpMetadata === 'function') {
+    object.writeHttpMetadata(headers);
+  }
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', releaseContentType(rawKey));
+  }
+  if (object.httpEtag) headers.set('ETag', object.httpEtag);
+  headers.set('Accept-Ranges', 'bytes');
+  headers.set('Cache-Control', cacheControl);
+
+  let status = 200;
+  if (rangeHeader && object.range && Number.isFinite(object.size)) {
+    const start = object.range.offset ?? 0;
+    const length = object.range.length ?? Math.max(0, object.size - start);
+    const end = start + length - 1;
+    if (length > 0 && end < object.size) {
+      status = 206;
+      headers.set('Content-Range', `bytes ${start}-${end}/${object.size}`);
+      headers.set('Content-Length', String(length));
+    }
+  } else if (Number.isFinite(object.size)) {
+    headers.set('Content-Length', String(object.size));
+  }
+
+  return new Response(object.body, { status, headers });
+}
+
 export default {
   async fetch(request, env) {
     try {
@@ -272,6 +378,9 @@ export default {
       }
       if (url.pathname.startsWith('/api/')) {
         return await handlePushRequest(request, env);
+      }
+      if (url.pathname.startsWith('/releases/')) {
+        return await handleReleasesRequest(request, env);
       }
       if (env.ASSETS) {
         return await env.ASSETS.fetch(request);

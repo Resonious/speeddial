@@ -51,6 +51,13 @@ class _DaemonNotifications {
       StreamController<BrowserStatus>.broadcast();
   final StreamController<BrowserFrame> browserFrames =
       StreamController<BrowserFrame>.broadcast();
+  final StreamController<BrowserTile> browserTiles =
+      StreamController<BrowserTile>.broadcast();
+  final StreamController<BrowserSceneCommit> browserScenes =
+      StreamController<BrowserSceneCommit>.broadcast();
+  final StreamController<({String targetId, List<String> tileIds})>
+  browserTilesEvicted =
+      StreamController<({String targetId, List<String> tileIds})>.broadcast();
   final StreamController<BrowserInputFocus> browserInputFocus =
       StreamController<BrowserInputFocus>.broadcast();
   final StreamController<BrowserDialog> browserDialogs =
@@ -68,6 +75,9 @@ class _DaemonNotifications {
     await browserFileChoosers.close();
     await browserDialogs.close();
     await browserInputFocus.close();
+    await browserTilesEvicted.close();
+    await browserScenes.close();
+    await browserTiles.close();
     await browserFrames.close();
     await browserStatus.close();
     await buddyWatchers.close();
@@ -975,6 +985,27 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         } on Object {
           // Malformed frame: drop.
         }
+      case 'browser.tile':
+        try {
+          _notifications.browserTiles.add(BrowserTile.fromJson(params));
+        } on Object {
+          // Malformed tile: drop.
+        }
+      case 'browser.scene':
+        try {
+          _notifications.browserScenes.add(BrowserSceneCommit.fromJson(params));
+        } on Object {
+          // Malformed scene commit: drop.
+        }
+      case 'browser.tilesEvict':
+        final String? targetId = params['targetId'] as String?;
+        final Object? rawIds = params['tileIds'];
+        if (targetId != null && rawIds is List) {
+          _notifications.browserTilesEvicted.add((
+            targetId: targetId,
+            tileIds: rawIds.whereType<String>().toList(growable: false),
+          ));
+        }
       case 'browser.inputFocus':
         final Object? rawFocus = params['focus'];
         if (rawFocus is Map) {
@@ -1086,6 +1117,17 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   @override
   Stream<BrowserFrame> get browserFrames =>
       _notifications.browserFrames.stream;
+
+  @override
+  Stream<BrowserTile> get browserTiles => _notifications.browserTiles.stream;
+
+  @override
+  Stream<BrowserSceneCommit> get browserScenes =>
+      _notifications.browserScenes.stream;
+
+  @override
+  Stream<({String targetId, List<String> tileIds})> get browserTilesEvicted =>
+      _notifications.browserTilesEvicted.stream;
 
   @override
   Stream<BrowserInputFocus> get browserInputFocusUpdates =>
@@ -2752,6 +2794,79 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
         ? BrowserFrame.fromJson(Map<String, Object?>.from(rawFrame))
         : null;
     return (tab: tab, frame: frame);
+  }
+
+  @override
+  Future<({BrowserTab tab, bool compositorActive, BrowserFrame? frame})>
+  browserCompositorSubscribe(
+    String targetId, {
+    required int maxWidth,
+    required int maxHeight,
+    int quality = 70,
+    int maxFps = 12,
+  }) async {
+    final Object? result = await _requirePeer().call(
+      'browser.compositor.subscribe',
+      <String, Object?>{
+        'targetId': targetId,
+        'maxWidth': maxWidth,
+        'maxHeight': maxHeight,
+        'quality': quality,
+        'maxFps': maxFps,
+      },
+    );
+    final Map<String, Object?> map = _resultMap(result);
+    final BrowserTab tab = BrowserTab.fromJson(_resultMap(map['tab']));
+    final bool compositorActive = (map['compositorActive'] as bool?) ?? false;
+    final Object? rawFrame = map['frame'];
+    final BrowserFrame? frame = rawFrame is Map
+        ? BrowserFrame.fromJson(Map<String, Object?>.from(rawFrame))
+        : null;
+    return (tab: tab, compositorActive: compositorActive, frame: frame);
+  }
+
+  @override
+  void browserCompositorScroll(
+    String targetId, {
+    int scrollNodeId = 0,
+    required double scrollX,
+    required double scrollY,
+    double velocityX = 0,
+    double velocityY = 0,
+    String phase = 'update',
+    double? pageScale,
+  }) {
+    final RpcPeer? peer = _peer;
+    if (_disposed ||
+        peer == null ||
+        connState.value != DaemonConnectionState.connected) {
+      return;
+    }
+    peer.notify('browser.compositor.scroll', <String, Object?>{
+      'targetId': targetId,
+      'scrollNodeId': scrollNodeId,
+      'scrollX': scrollX,
+      'scrollY': scrollY,
+      'velocityX': velocityX,
+      'velocityY': velocityY,
+      'phase': phase,
+      'pageScale': ?pageScale,
+    });
+  }
+
+  @override
+  void browserCompositorEvict(String targetId, List<String> tileIds) {
+    final RpcPeer? peer = _peer;
+    if (_disposed ||
+        peer == null ||
+        tileIds.isEmpty ||
+        connState.value != DaemonConnectionState.connected) {
+      return;
+    }
+    peer.notify('browser.compositor.evict', <String, Object?>{
+      'targetId': targetId,
+      'tileIds': tileIds,
+    });
   }
 
   @override

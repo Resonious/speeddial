@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -68,6 +69,14 @@ class BrowserStore extends ChangeNotifier {
   bool _frameCrisp = false;
   int _decodingEpoch = 0;
 
+  // Native viz compositor state (Moonshot B): GPU texture LRU + active scene.
+  static const int _kMaxTileCacheEntries = 160;
+  bool _compositorActive = false;
+  BrowserSceneCommit? _currentScene;
+  final LinkedHashMap<String, ui.Image> _tileCache =
+      LinkedHashMap<String, ui.Image>();
+  int _tileEpoch = 0;
+
   BrowserInputFocus? _inputFocus;
   BrowserDialog? _pendingDialog;
   BrowserFileChooser? _pendingFileChooser;
@@ -88,6 +97,10 @@ class BrowserStore extends ChangeNotifier {
   bool get loading => _loading;
   String? get activeTargetId => _activeTargetId;
   ui.Image? get currentImage => _currentImage;
+  bool get compositorActive => _compositorActive;
+  BrowserSceneCommit? get currentScene => _currentScene;
+  int get cachedTileCount => _tileCache.length;
+  ui.Image? tileImage(String tileId) => _tileCache[tileId];
   int get frameWidth => _frameWidth;
   int get frameHeight => _frameHeight;
   bool get frameCrisp => _frameCrisp;
@@ -243,6 +256,7 @@ class BrowserStore extends ChangeNotifier {
     _pendingFileChooser = null;
     _ripples.clear();
     _setImage(null);
+    _clearCompositorState();
     _notify();
   }
 
@@ -288,6 +302,7 @@ class BrowserStore extends ChangeNotifier {
     _inputFocus = null;
     _pendingDialog = null;
     _pendingFileChooser = null;
+    _currentScene = null;
     _notify();
     try {
       await _clientFor(daemonId).browserActivateTab(targetId);
@@ -537,6 +552,35 @@ class BrowserStore extends ChangeNotifier {
   }
 
   /// Drops subscriptions and cached state for removed/disabled daemons.
+  /// Synchronizes a 120fps local scroll/zoom update back to the daemon.
+  void sendCompositorScroll({
+    int scrollNodeId = 0,
+    required double scrollX,
+    required double scrollY,
+    double velocityX = 0,
+    double velocityY = 0,
+    String phase = 'update',
+    double? pageScale,
+  }) {
+    final String? daemonId = _openDaemonId;
+    final String? targetId = _activeTargetId;
+    if (daemonId == null || targetId == null) return;
+    try {
+      _clientFor(daemonId).browserCompositorScroll(
+        targetId,
+        scrollNodeId: scrollNodeId,
+        scrollX: scrollX,
+        scrollY: scrollY,
+        velocityX: velocityX,
+        velocityY: velocityY,
+        phase: phase,
+        pageScale: pageScale,
+      );
+    } on Object {
+      // Non-fatal transport error during gesture.
+    }
+  }
+
   void retainDaemons(Set<String> activeIds) {
     for (final String id in _daemonSubs.keys.toList(growable: false)) {
       if (!activeIds.contains(id)) {
@@ -548,6 +592,7 @@ class BrowserStore extends ChangeNotifier {
           _openDaemonId = null;
           _activeTargetId = null;
           _setImage(null);
+          _clearCompositorState();
         }
       }
     }
@@ -560,13 +605,38 @@ class BrowserStore extends ChangeNotifier {
   Future<void> _subscribeCurrent(String daemonId, String targetId) async {
     final DaemonClient client = _clientFor(daemonId);
     final bool relay = client.isRelay;
+    final int quality = relay ? 55 : 78;
+    final int maxFps = relay ? 12 : 20;
+    try {
+      final ({BrowserTab tab, bool compositorActive, BrowserFrame? frame}) res =
+          await client.browserCompositorSubscribe(
+            targetId,
+            maxWidth: _lastMaxWidth,
+            maxHeight: _lastMaxHeight,
+            quality: quality,
+            maxFps: maxFps,
+          );
+      _compositorActive = res.compositorActive;
+      _replaceTab(daemonId, res.tab);
+      final BrowserFrame? initialFrame = res.frame;
+      if (initialFrame != null) {
+        unawaited(_decodeFrame(daemonId, initialFrame, sendAck: false));
+      }
+      _notify();
+      return;
+    } on DaemonError catch (error) {
+      // Older daemons without `browser.compositor.subscribe` return -32601.
+      if (error.code != -32601) rethrow;
+    }
+
+    _compositorActive = false;
     final ({BrowserTab tab, BrowserFrame? frame}) res = await client
         .browserSubscribe(
           targetId,
           maxWidth: _lastMaxWidth,
           maxHeight: _lastMaxHeight,
-          quality: relay ? 55 : 78,
-          maxFps: relay ? 12 : 20,
+          quality: quality,
+          maxFps: maxFps,
         );
     _replaceTab(daemonId, res.tab);
     final BrowserFrame? initialFrame = res.frame;
@@ -619,6 +689,37 @@ class BrowserStore extends ChangeNotifier {
         }
         unawaited(_decodeFrame(daemonId, frame, sendAck: true));
       }),
+      client.browserTiles.listen((BrowserTile tile) {
+        if (_openDaemonId != daemonId ||
+            _activeTargetId != tile.targetId ||
+            _streamingPaused) {
+          return;
+        }
+        unawaited(_decodeTile(daemonId, tile));
+      }),
+      client.browserScenes.listen((BrowserSceneCommit scene) {
+        if (_openDaemonId != daemonId ||
+            _activeTargetId != scene.targetId ||
+            _streamingPaused) {
+          return;
+        }
+        _compositorActive = true;
+        _currentScene = scene;
+        _frameWidth = math.max(1, scene.viewportWidth);
+        _frameHeight = math.max(1, scene.viewportHeight);
+        _frameCrisp = true;
+        _notify();
+      }),
+      client.browserTilesEvicted.listen(
+        (({String targetId, List<String> tileIds}) evict) {
+          if (_openDaemonId != daemonId || _activeTargetId != evict.targetId) {
+            return;
+          }
+          for (final String tileId in evict.tileIds) {
+            _tileCache.remove(tileId)?.dispose();
+          }
+        },
+      ),
       client.browserInputFocusUpdates.listen((BrowserInputFocus focus) {
         if (_openDaemonId != daemonId || _activeTargetId != focus.targetId) {
           return;
@@ -759,6 +860,50 @@ class BrowserStore extends ChangeNotifier {
     }
   }
 
+  Future<void> _decodeTile(String daemonId, BrowserTile tile) async {
+    final int epoch = _tileEpoch;
+    try {
+      final Uint8List bytes = base64Decode(tile.data);
+      final Completer<ui.Image> decoded = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, decoded.complete);
+      final ui.Image image = await decoded.future;
+      if (_disposed || epoch != _tileEpoch || _openDaemonId != daemonId) {
+        image.dispose();
+        return;
+      }
+      final ui.Image? previous = _tileCache.remove(tile.tileId);
+      previous?.dispose();
+      _tileCache[tile.tileId] = image;
+
+      final List<String> evicted = <String>[];
+      while (_tileCache.length > _kMaxTileCacheEntries) {
+        final String oldestKey = _tileCache.keys.first;
+        _tileCache.remove(oldestKey)?.dispose();
+        evicted.add(oldestKey);
+      }
+      if (evicted.isNotEmpty) {
+        try {
+          _clientFor(daemonId).browserCompositorEvict(tile.targetId, evicted);
+        } on Object {
+          // Best-effort eviction ack.
+        }
+      }
+      _notify();
+    } on Object {
+      // Ignore corrupt/cancelled tile decode.
+    }
+  }
+
+  void _clearCompositorState() {
+    _tileEpoch++;
+    _compositorActive = false;
+    _currentScene = null;
+    for (final ui.Image image in _tileCache.values) {
+      image.dispose();
+    }
+    _tileCache.clear();
+  }
+
   void _setImage(ui.Image? next) {
     final ui.Image? previous = _currentImage;
     _currentImage = next;
@@ -780,6 +925,7 @@ class BrowserStore extends ChangeNotifier {
     _statuses[daemonId] = BrowserStatus(
       available: status.available,
       running: status.running,
+      vizCompositor: status.vizCompositor,
       executable: status.executable,
       profileId: status.profileId,
       cdpProxyUrl: status.cdpProxyUrl,
@@ -806,6 +952,7 @@ class BrowserStore extends ChangeNotifier {
     }
     _daemonSubs.clear();
     _setImage(null);
+    _clearCompositorState();
     super.dispose();
   }
 }

@@ -601,4 +601,48 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'viz compositor renders cached GPU tiles and syncs 120fps touch scroll',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient()..fakeVizCompositor = true;
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await tester.runAsync(() async {
+        for (int i = 0; i < 40; i++) {
+          if (data.browser.compositorActive &&
+              data.browser.currentScene != null &&
+              data.browser.cachedTileCount > 0) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+      await tester.pump();
+
+      expect(data.browser.compositorActive, isTrue);
+      expect(data.browser.cachedTileCount, 1);
+      expect(find.byKey(const Key('browser-compositor-canvas')), findsOneWidget);
+
+      final Offset center = tester.getCenter(
+        find.byKey(const Key('browser-viewport-gesture')),
+      );
+      await tester.dragFrom(center, const Offset(0, -120));
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(fake.recordedBrowserScrolls, isNotEmpty);
+      expect(fake.recordedBrowserScrolls.last.scrollY, greaterThan(0));
+    },
+  );
 }

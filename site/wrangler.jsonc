@@ -15,13 +15,16 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["RelayRoom"] }
   ],
-  // Static site served directly from Cloudflare's edge cache; only /api/* runs the Worker.
+  "r2_buckets": [
+    { "binding": "RELEASES_BUCKET", "bucket_name": "speeddial-releases" }
+  ],
+  // Static site served directly from Cloudflare's edge cache; /api/* and /releases/* run the Worker.
   // Secret required for push relay: `wrangler secret put FCM_SERVICE_ACCOUNT < service-account.json`
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
     "not_found_handling": "404-page",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/releases/*"]
   },
   "observability": {
     "enabled": true,

@@ -1106,7 +1106,7 @@ WebSocket reachability, port forwarding, or accounts.
   `speeddial://relay?...` inputs, and confirmation prefill when launched from a scanned QR
   `speeddial://relay` deep link on Android/iOS.
 
-### Shared browser (CDP + Noise relay)
+### Shared browser (CDP + Native Viz Compositor + Noise relay)
 
 Daemon-managed Chromium (`packages/daemon/lib/src/browser/`) lets agents manage web dashboards
 with persistent login profiles (`~/.speeddial/browser/profiles/<id>`, `0700` on POSIX) and hand
@@ -1120,18 +1120,29 @@ Noise_NK relay.
   `SPEEDDIAL_BROWSER_CDP_URL` (expanded in managed stdio MCP args such as
   `chrome-devtools-mcp --browserUrl $SPEEDDIAL_BROWSER_CDP_URL`), and passively observes agent
   clicks/navigations to emit `browser.agentActivity`.
+- **Native `viz` compositor pipeline (`VizSidecarBridge` + `packages/viz_sidecar`)**: On Linux,
+  `speeddial browser install-viz` installs SpeedDial's patched Chromium (`patches/chromium/0001-speeddial-viz-exporter.patch`)
+  and Rust sidecar (`speeddial-viz-sidecar`) from `https://speeddial.sh/releases/viz-browser/linux-x64/latest.json`
+  (R2 bucket `speeddial-releases`) into `~/.speeddial/browser/viz-chrome/`. When installed (unless
+  `SPEEDDIAL_BROWSER_DISABLE_VIZ=1`), `BrowserService` prefers it automatically, launches
+  `speeddial-viz-sidecar` alongside Chromium (`SPEEDDIAL_VIZ_SOCKET`, `--disable-gpu`), and streams
+  content-addressed lossless WebP / dynamic JPEG tiles (`browser.tile`) + `cc::ScrollTree` /
+  `cc::TouchActionRegion` scene commits (`browser.scene`) to `browser.compositor.subscribe` clients
+  while skipping CDP `Page.startScreencast`. Stock Chrome/Chromium falls back transparently to
+  `browser.frame` screencast streaming.
 - **`BrowserTabController`**: Streams `Page.startScreencast` JPEG frames plus 150ms post-motion
   crisp WebP/JPEG stills into per-client 1-slot conflated mailboxes with `browser.ackFrame`
-  backpressure. `RelayConnector` bypasses Noise zlib compression (`compress: false`) for
-  `browser.frame` notifications so image frames stay fast and E2E encrypted with zero relay
-  server changes.
+  backpressure (when no compositor-only pipeline is active). `RelayConnector` bypasses Noise zlib
+  compression (`compress: false`) for both `browser.frame` and `browser.tile` notifications so
+  encoded image payloads stay fast and E2E encrypted with zero relay server changes.
 - **Scoped MCP handoff**: Sessions and Buddies whose enabled MCP profiles include the shared
   browser receive built-in `browser_status`, `browser_open_tab`, `browser_request_attention`
   (blocking until resolved, emitting `BrowserAttentionEvent` and mobile push), and
   `browser_release_attention`. MCP Settings provides a one-click `Shared Browser` preset reusing
   the existing Projects & Buddies multi-select scope editor.
-- **`packages/app`**: `BrowserStore` + `BrowserPane` provide docked/expanded desktop and
-  full-screen mobile views with automatic mobile-fit viewport when no agent is driving, 1-tap
-  Desktop (`1280×800`) pinch-zoom toggle, native mobile keyboard/IME/password-autofill bar
-  (password fields never echo values over the wire), JS dialogs, chunked file uploads, and
-  background stream pausing.
+- **`packages/app`**: `BrowserStore` + `BrowserPane` + `BrowserCompositorView` provide
+  docked/expanded desktop and full-screen mobile views with 120fps Impeller GPU-tile compositing,
+  local scroll prediction + momentum fling, `touch-action: none` pass-through, automatic mobile-fit
+  viewport when no agent is driving, 1-tap Desktop (`1280×800`) pinch-zoom toggle, native mobile
+  keyboard/IME/password-autofill bar (password fields never echo values over the wire), JS dialogs,
+  chunked file uploads, and background stream pausing.
