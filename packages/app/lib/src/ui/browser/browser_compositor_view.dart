@@ -474,8 +474,10 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
 
   String? _lastTargetId;
   String? _lastTabUrl;
+  bool _lastTabLoading = false;
   int _lastVpW = 0;
   int _lastVpH = 0;
+  double _lastPageScale = 0;
   int _lastRecordedSeq = -1;
   final LinkedHashMap<String, BrowserCompositorCachedQuad> _underlayQuads =
       LinkedHashMap<String, BrowserCompositorCachedQuad>();
@@ -528,10 +530,13 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
     );
     _lastTargetId = widget.store.activeTargetId;
     _lastTabUrl = widget.store.activeTab?.url;
+    _lastTabLoading = widget.store.activeTab?.loading ?? false;
     final BrowserSceneCommit? initial = widget.store.currentScene;
     if (initial != null) {
       _controller.syncScene(initial);
-      _recordUnderlayScene(initial);
+      if (!_lastTabLoading) {
+        _recordUnderlayScene(initial);
+      }
     }
     widget.store.addListener(_onStoreChanged);
   }
@@ -559,20 +564,30 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   void _onStoreChanged() {
     if (!mounted) return;
     final String? tabUrl = widget.store.activeTab?.url;
+    final bool tabLoading = widget.store.activeTab?.loading ?? false;
     if (_lastTargetId != widget.store.activeTargetId) {
       _lastTargetId = widget.store.activeTargetId;
       _lastTabUrl = tabUrl;
+      _lastTabLoading = tabLoading;
       _clearUnderlay();
       _controller.reset();
     } else if (_lastTabUrl != tabUrl) {
       _lastTabUrl = tabUrl;
+      _lastTabLoading = tabLoading;
       _clearUnderlay();
       _controller.reset();
+    } else if (tabLoading && !_lastTabLoading) {
+      _lastTabLoading = true;
+      _clearUnderlay();
+    } else {
+      _lastTabLoading = tabLoading;
     }
     final BrowserSceneCommit? scene = widget.store.currentScene;
     if (scene != null) {
       _controller.syncScene(scene);
-      _recordUnderlayScene(scene);
+      if (!tabLoading) {
+        _recordUnderlayScene(scene);
+      }
     }
   }
 
@@ -583,20 +598,26 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
     _lastRecordedSeq = -1;
     _lastVpW = 0;
     _lastVpH = 0;
+    _lastPageScale = 0;
   }
 
   void _recordUnderlayScene(BrowserSceneCommit scene) {
-    if (scene.viewportWidth != _lastVpW || scene.viewportHeight != _lastVpH) {
+    final double pageScale = scene.pageScale.clamp(0.1, 10.0);
+    if (scene.viewportWidth != _lastVpW ||
+        scene.viewportHeight != _lastVpH ||
+        (_lastPageScale > 0 && (pageScale - _lastPageScale).abs() > 0.02)) {
       _underlayQuads.clear();
       _tileLastDocPos.clear();
       _nonStaticTileIds.clear();
       _lastVpW = scene.viewportWidth;
       _lastVpH = scene.viewportHeight;
+      _lastPageScale = pageScale;
+    } else if (_lastPageScale == 0) {
+      _lastPageScale = pageScale;
     }
     if (scene.seq == _lastRecordedSeq) return;
     _lastRecordedSeq = scene.seq;
     final BrowserScrollNode? root = scene.rootScrollNode;
-    final double pageScale = scene.pageScale.clamp(0.1, 10.0);
     final double sx = (root?.scrollX ?? 0) * pageScale;
     final double sy = (root?.scrollY ?? 0) * pageScale;
 
@@ -1210,11 +1231,24 @@ class BrowserCompositorPainter extends CustomPainter {
 
     int drawnTiles = 0;
 
-    // 1. Document-space tile underlay: keeps previously seen regions visible at
-    //    120fps during flings and back-scrolls before Chromium re-commits them.
-    if (underlayQuads.isNotEmpty) {
+    // 1. Document-space tile underlay: ONLY paint into the exposed scroll gap
+    //    outside the shifted current viewport so cached tiles fill 120fps
+    //    scroll/fling edges without ever bleeding through translucent layers
+    //    or navigated pages.
+    if (underlayQuads.isNotEmpty &&
+        (deltaX.abs() > 1.5 || deltaY.abs() > 1.5)) {
       final double scrollX = controller.scrollX * pageScale;
       final double scrollY = controller.scrollY * pageScale;
+      canvas.save();
+      canvas.clipRect(
+        Rect.fromLTWH(
+          -deltaX * scaleX,
+          -deltaY * scaleY,
+          size.width,
+          size.height,
+        ),
+        clipOp: ui.ClipOp.difference,
+      );
       for (final BrowserCompositorCachedQuad cached in underlayQuads.values) {
         final double ux = cached.docX - scrollX;
         final double uy = cached.docY - scrollY;
@@ -1254,6 +1288,7 @@ class BrowserCompositorPainter extends CustomPainter {
         canvas.drawImageRect(tile, src, dst, _tilePaint);
         drawnTiles++;
       }
+      canvas.restore();
     }
 
     // 2. Current authoritative Chromium viz scene quads on top.

@@ -941,9 +941,7 @@ class BrowserTabController {
       'deviceScaleFactor': dpr,
       'mobile': isMobile,
     });
-    await _cdpCallSafe('Emulation.setPageScaleFactor', const <String, Object?>{
-      'pageScaleFactor': 1.0,
-    });
+    await _cdpCallSafe('Emulation.resetPageScaleFactor');
     await _cdpCallSafe('Emulation.setTouchEmulationEnabled', <String, Object?>{
       'enabled': isMobile,
       'maxTouchPoints': isMobile ? 5 : 1,

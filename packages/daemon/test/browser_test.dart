@@ -811,6 +811,14 @@ void main() {
         boundsCalls.last.params['bounds'],
         equals(<String, Object?>{'width': 411, 'height': 863}),
       );
+      expect(
+        fakeCdp.commands.where((c) => c.method == 'Emulation.resetPageScaleFactor'),
+        isNotEmpty,
+      );
+      expect(
+        fakeCdp.commands.where((c) => c.method == 'Emulation.setPageScaleFactor'),
+        isEmpty,
+      );
 
       // Creating a second background tab must NOT overwrite the shared window bounds.
       final int boundsBeforeSecondTab = boundsCalls.length;
