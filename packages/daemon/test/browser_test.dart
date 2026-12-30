@@ -1032,4 +1032,55 @@ void main() {
     expect(visibleArgs, isNot(contains('--headless=new')));
     expect(visibleArgs, isNot(contains('--ozone-platform=x11')));
   });
+
+  test('failing browser launch returns error without unhandled zone exception', () async {
+    final List<Object> uncaught = <Object>[];
+    await runZonedGuarded(
+      () async {
+        final BrowserService failing = BrowserService(
+          dataDir: '${tempDir.path}/failing_browser',
+          executableOverride: Platform.resolvedExecutable,
+          launcher: ({
+            required String executable,
+            required String userDataDir,
+            required bool headless,
+          }) async {
+            throw const DaemonError(
+              -32010,
+              'Chromium exited with code 0 before DevTools became ready',
+            );
+          },
+        );
+        addTearDown(failing.dispose);
+
+        await expectLater(
+          failing.ensureRunning(),
+          throwsA(
+            isA<DaemonError>().having((e) => e.code, 'code', -32010),
+          ),
+        );
+        // Pump microtasks/event queue so any unhandled Completer error would surface.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      },
+      (Object error, StackTrace _) {
+        uncaught.add(error);
+      },
+    );
+    expect(uncaught, isEmpty);
+  });
+
+  test('tryConnectExistingProfile reattaches when DevToolsActivePort is live', () async {
+    final Directory profileDir = Directory(
+      '${tempDir.path}/existing_profile',
+    )..createSync(recursive: true);
+    File('${profileDir.path}/DevToolsActivePort').writeAsStringSync(
+      '${fakeCdp.port}\n/devtools/browser/fake\n',
+    );
+
+    final LaunchedBrowser? reattached =
+        await BrowserService.tryConnectExistingProfile(profileDir.path);
+    expect(reattached, isNotNull);
+    expect(reattached!.debugPort, fakeCdp.port);
+    expect(reattached.browserWebSocketUrl, fakeCdp.browserWsUri);
+  });
 }

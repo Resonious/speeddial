@@ -123,7 +123,36 @@ class ServeCommand extends Command<int> {
   bool get takesArguments => false;
 
   @override
-  Future<int> run() async {
+  Future<int> run() {
+    final Completer<int> result = Completer<int>();
+    runZonedGuarded(
+      () {
+        _runGuarded().then(
+          (int code) {
+            if (!result.isCompleted) result.complete(code);
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!result.isCompleted) {
+              result.completeError(error, stack);
+            } else {
+              stderr.writeln(
+                'speeddial: uncaught error (daemon kept alive): $error\n$stack',
+              );
+            }
+          },
+        );
+      },
+      (Object error, StackTrace stack) {
+        stderr.writeln(
+          'speeddial: uncaught background error (daemon kept alive): '
+          '$error\n$stack',
+        );
+      },
+    );
+    return result.future;
+  }
+
+  Future<int> _runGuarded() async {
     final host = argResults!['host'] as String;
     final portRaw = argResults!['port'] as String;
     final port = int.tryParse(portRaw);

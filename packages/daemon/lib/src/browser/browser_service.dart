@@ -175,6 +175,10 @@ class BrowserService {
     }
 
     final Completer<void> completer = Completer<void>();
+    // Attach a no-op error listener so if _startBrowserLocked throws while no
+    // second concurrent caller awaits _launching, completeError cannot escape
+    // as an unhandled async exception into the root zone.
+    unawaited(completer.future.catchError((Object _) {}));
     _launching = completer.future;
     try {
       await _startBrowserLocked();
@@ -1033,6 +1037,7 @@ class BrowserService {
         'tcp',
       ]);
       final Completer<String> ready = Completer<String>();
+      unawaited(ready.future.catchError((Object _) => ''));
       final StreamSubscription<String> stdoutSub = xvfb.stdout
           .transform(utf8.decoder)
           .transform(const LineSplitter())
@@ -1078,11 +1083,118 @@ class BrowserService {
     }
   }
 
+  /// Checks whether a live Chromium instance is already running against
+  /// [userDataDir] with an active `DevToolsActivePort` file and reachable
+  /// loopback CDP endpoint. Reattaching avoids Chrome's singleton handoff
+  /// (`Opening in existing browser session.` + exit code 0) after daemon
+  /// restarts or lingering browser processes.
+  static Future<LaunchedBrowser?> tryConnectExistingProfile(
+    String userDataDir,
+  ) async {
+    final File portFile = File(p.join(userDataDir, 'DevToolsActivePort'));
+    if (!portFile.existsSync()) return null;
+    final List<String> lines;
+    try {
+      lines = portFile
+          .readAsLinesSync()
+          .map((String l) => l.trim())
+          .where((String l) => l.isNotEmpty)
+          .toList();
+    } on Object {
+      return null;
+    }
+    if (lines.length < 2) return null;
+    final int? port = int.tryParse(lines[0]);
+    final String wsPath = lines[1];
+    if (port == null || port <= 0 || port > 65535 || !wsPath.startsWith('/')) {
+      return null;
+    }
+
+    // Verify the loopback CDP HTTP endpoint actually responds before attaching.
+    final HttpClient http = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 1200);
+    try {
+      final HttpClientRequest req = await http
+          .get('127.0.0.1', port, '/json/version')
+          .timeout(const Duration(milliseconds: 1500));
+      final HttpClientResponse res = await req.close().timeout(
+        const Duration(milliseconds: 1500),
+      );
+      await res.drain<void>();
+      if (res.statusCode != HttpStatus.ok) return null;
+    } on Object {
+      return null;
+    } finally {
+      http.close(force: true);
+    }
+
+    final Uri wsUri = Uri(
+      scheme: 'ws',
+      host: '127.0.0.1',
+      port: port,
+      path: wsPath,
+    );
+    return LaunchedBrowser(
+      debugPort: port,
+      browserWebSocketUrl: wsUri,
+      stop: () async {
+        // Best-effort graceful close of the reattached browser on explicit stop.
+        try {
+          final CdpClient temp = await CdpClient.connect(wsUri);
+          try {
+            await temp.call('Browser.close').timeout(const Duration(seconds: 2));
+          } finally {
+            await temp.close();
+          }
+        } on Object {
+          // Already closed or unreachable.
+        }
+      },
+    );
+  }
+
+  /// Removes stale Chromium `Singleton*` lock files on Linux when the owning
+  /// local PID is no longer alive.
+  static void _cleanupStaleSingletonLocks(String userDataDir) {
+    if (!Platform.isLinux) return;
+    final Link lockLink = Link(p.join(userDataDir, 'SingletonLock'));
+    if (!lockLink.existsSync()) return;
+    try {
+      final String target = lockLink.targetSync();
+      final int dash = target.lastIndexOf('-');
+      if (dash <= 0 || dash >= target.length - 1) return;
+      final String host = target.substring(0, dash);
+      final int? pid = int.tryParse(target.substring(dash + 1));
+      if (pid == null || host != Platform.localHostname) return;
+      if (Directory('/proc/$pid').existsSync()) return;
+      for (final String name in const <String>[
+        'SingletonLock',
+        'SingletonSocket',
+        'SingletonCookie',
+      ]) {
+        final FileSystemEntity entity = Link(p.join(userDataDir, name));
+        if (entity.existsSync()) {
+          entity.deleteSync();
+        }
+      }
+    } on Object {
+      // Best-effort stale lock cleanup.
+    }
+  }
+
   static Future<LaunchedBrowser> _launchSystemChromium({
     required String executable,
     required String userDataDir,
     required bool headless,
   }) async {
+    // Reattach if a live Chromium with CDP is already running on this profile.
+    final LaunchedBrowser? existing = await tryConnectExistingProfile(
+      userDataDir,
+    );
+    if (existing != null) return existing;
+
+    _cleanupStaleSingletonLocks(userDataDir);
+
     final ({String display, Future<void> Function() stop})? virtualDisplay =
         headless ? await _startVirtualDisplay() : null;
     final List<String> args = buildChromiumLaunchArgs(
@@ -1105,44 +1217,67 @@ class BrowserService {
       rethrow;
     }
     final Completer<Uri> wsReady = Completer<Uri>();
-    final StringBuffer stderrTail = StringBuffer();
+    unawaited(wsReady.future.catchError((Object _) => Uri()));
+    final StringBuffer outputTail = StringBuffer();
     final RegExp wsRegex = RegExp(
       r'DevTools listening on (ws://(?:127\.0\.0\.1|localhost):(\d+)/\S+)',
     );
 
+    void recordLine(String line) {
+      if (outputTail.length < 2048) outputTail.writeln(line);
+      if (!wsReady.isCompleted) {
+        final RegExpMatch? match = wsRegex.firstMatch(line);
+        if (match != null) {
+          wsReady.complete(Uri.parse(match.group(1)!));
+        }
+      }
+    }
+
     final StreamSubscription<String> stderrSub = process.stderr
         .transform(utf8.decoder)
         .transform(const LineSplitter())
-        .listen((String line) {
-          if (stderrTail.length < 2048) stderrTail.writeln(line);
-          if (!wsReady.isCompleted) {
-            final RegExpMatch? match = wsRegex.firstMatch(line);
-            if (match != null) {
-              wsReady.complete(Uri.parse(match.group(1)!));
-            }
-          }
-        });
-    unawaited(process.stdout.drain<void>());
+        .listen(recordLine, onError: (Object _) {});
+    final StreamSubscription<String> stdoutSub = process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(recordLine, onError: (Object _) {});
+
+    int? earlyExitCode;
     final Future<void> exitFuture = process.exitCode.then((int code) async {
+      earlyExitCode = code;
       if (!wsReady.isCompleted) {
         wsReady.completeError(
           DaemonError(
             -32010,
             'Chromium exited with code $code before DevTools became ready: '
-            '${stderrTail.toString().trim()}',
+            '${outputTail.toString().trim()}',
           ),
         );
       }
-      await virtualDisplay?.stop();
+      try {
+        await virtualDisplay?.stop();
+      } on Object {
+        // Ignore teardown failures.
+      }
     });
+    unawaited(exitFuture.catchError((Object _) {}));
 
     final Uri wsUri;
     try {
       wsUri = await wsReady.future.timeout(const Duration(seconds: 15));
     } on Object {
       await stderrSub.cancel();
+      await stdoutSub.cancel();
       process.kill();
       await virtualDisplay?.stop();
+      // If Chrome exited with code 0 because an existing instance handled the
+      // singleton handoff, try reattaching to its DevToolsActivePort once.
+      if (earlyExitCode == 0) {
+        final LaunchedBrowser? reattached = await tryConnectExistingProfile(
+          userDataDir,
+        );
+        if (reattached != null) return reattached;
+      }
       rethrow;
     }
 
@@ -1152,6 +1287,7 @@ class BrowserService {
       onExit: exitFuture,
       stop: () async {
         await stderrSub.cancel();
+        await stdoutSub.cancel();
         process.kill(ProcessSignal.sigterm);
         try {
           await process.exitCode.timeout(const Duration(seconds: 3));
