@@ -880,6 +880,16 @@ class BrowserService {
       if (found != null) return found;
     }
 
+    if (Platform.isLinux) {
+      const List<String> linuxPaths = <String>[
+        '/opt/google/chrome/chrome',
+        '/opt/brave.com/brave/brave',
+      ];
+      for (final String path in linuxPaths) {
+        if (File(path).existsSync()) return path;
+      }
+    }
+
     if (Platform.isMacOS) {
       const List<String> macPaths = <String>[
         '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -971,13 +981,21 @@ class BrowserService {
     return null;
   }
 
-  static Future<LaunchedBrowser> _launchSystemChromium({
-    required String executable,
+  /// Builds the Chromium launch CLI arguments.
+  ///
+  /// When [useVirtualDisplay] is true on Linux (headed inside a private Xvfb
+  /// display), `--headless=new` is omitted and `--ozone-platform=x11` pins
+  /// rendering to the off-screen Xvfb display instead of any Wayland desktop.
+  static List<String> buildChromiumLaunchArgs({
     required String userDataDir,
     required bool headless,
-  }) async {
-    final List<String> args = <String>[
-      if (headless) '--headless=new',
+    required bool useVirtualDisplay,
+    bool? isLinuxOverride,
+  }) {
+    final bool isLinux = isLinuxOverride ?? Platform.isLinux;
+    return <String>[
+      if (headless && !useVirtualDisplay) '--headless=new',
+      if (useVirtualDisplay && isLinux) '--ozone-platform=x11',
       '--remote-debugging-port=0',
       '--remote-debugging-address=127.0.0.1',
       '--user-data-dir=$userDataDir',
@@ -988,11 +1006,104 @@ class BrowserService {
       '--disable-sync',
       '--disable-blink-features=AutomationControlled',
       '--window-size=$kBrowserDefaultDesktopWidth,$kBrowserDefaultDesktopHeight',
-      if (Platform.isLinux) '--password-store=basic',
+      if (isLinux) '--password-store=basic',
       'about:blank',
     ];
+  }
 
-    final Process process = await Process.start(executable, args);
+  /// Launches a private off-screen `Xvfb` display on Linux so Chromium can run
+  /// headed (avoiding `--headless=new` incompatibilities) without opening a
+  /// visible window on the host desktop. Returns null if `Xvfb` is unavailable
+  /// or cannot bind a display.
+  static Future<({String display, Future<void> Function() stop})?>
+  _startVirtualDisplay() async {
+    if (!Platform.isLinux) return null;
+    final String? xvfbPath = resolveExecutable('Xvfb', Platform.environment);
+    if (xvfbPath == null) return null;
+
+    Process? xvfb;
+    try {
+      xvfb = await Process.start(xvfbPath, const <String>[
+        '-displayfd',
+        '1',
+        '-screen',
+        '0',
+        '1920x1200x24',
+        '-nolisten',
+        'tcp',
+      ]);
+      final Completer<String> ready = Completer<String>();
+      final StreamSubscription<String> stdoutSub = xvfb.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((String line) {
+            final String trimmed = line.trim();
+            if (trimmed.isNotEmpty && !ready.isCompleted) {
+              ready.complete(':$trimmed');
+            }
+          });
+      unawaited(xvfb.stderr.drain<void>());
+      unawaited(
+        xvfb.exitCode.then((int code) {
+          if (!ready.isCompleted) {
+            ready.completeError(
+              StateError('Xvfb exited with code $code before ready'),
+            );
+          }
+        }),
+      );
+      final String display;
+      try {
+        display = await ready.future.timeout(const Duration(seconds: 5));
+      } finally {
+        await stdoutSub.cancel();
+      }
+      final Process proc = xvfb;
+      bool stopped = false;
+      Future<void> stop() async {
+        if (stopped) return;
+        stopped = true;
+        proc.kill(ProcessSignal.sigterm);
+        try {
+          await proc.exitCode.timeout(const Duration(seconds: 2));
+        } on TimeoutException {
+          proc.kill(ProcessSignal.sigkill);
+        }
+      }
+
+      return (display: display, stop: stop);
+    } on Object {
+      xvfb?.kill(ProcessSignal.sigkill);
+      return null;
+    }
+  }
+
+  static Future<LaunchedBrowser> _launchSystemChromium({
+    required String executable,
+    required String userDataDir,
+    required bool headless,
+  }) async {
+    final ({String display, Future<void> Function() stop})? virtualDisplay =
+        headless ? await _startVirtualDisplay() : null;
+    final List<String> args = buildChromiumLaunchArgs(
+      userDataDir: userDataDir,
+      headless: headless,
+      useVirtualDisplay: virtualDisplay != null,
+    );
+    Map<String, String>? env;
+    if (virtualDisplay != null) {
+      env = Map<String, String>.from(Platform.environment)
+        ..['DISPLAY'] = virtualDisplay.display
+        ..remove('WAYLAND_DISPLAY');
+    }
+
+    final Process process;
+    try {
+      process = await Process.start(executable, args, environment: env);
+    } on Object {
+      await virtualDisplay?.stop();
+      rethrow;
+    }
     final Completer<Uri> wsReady = Completer<Uri>();
     final StringBuffer stderrTail = StringBuffer();
     final RegExp wsRegex = RegExp(
@@ -1012,19 +1123,18 @@ class BrowserService {
           }
         });
     unawaited(process.stdout.drain<void>());
-    unawaited(
-      process.exitCode.then((int code) {
-        if (!wsReady.isCompleted) {
-          wsReady.completeError(
-            DaemonError(
-              -32010,
-              'Chromium exited with code $code before DevTools became ready: '
-              '${stderrTail.toString().trim()}',
-            ),
-          );
-        }
-      }),
-    );
+    final Future<void> exitFuture = process.exitCode.then((int code) async {
+      if (!wsReady.isCompleted) {
+        wsReady.completeError(
+          DaemonError(
+            -32010,
+            'Chromium exited with code $code before DevTools became ready: '
+            '${stderrTail.toString().trim()}',
+          ),
+        );
+      }
+      await virtualDisplay?.stop();
+    });
 
     final Uri wsUri;
     try {
@@ -1032,13 +1142,14 @@ class BrowserService {
     } on Object {
       await stderrSub.cancel();
       process.kill();
+      await virtualDisplay?.stop();
       rethrow;
     }
 
     return LaunchedBrowser(
       debugPort: wsUri.port,
       browserWebSocketUrl: wsUri,
-      onExit: process.exitCode.then((_) {}),
+      onExit: exitFuture,
       stop: () async {
         await stderrSub.cancel();
         process.kill(ProcessSignal.sigterm);
@@ -1047,6 +1158,7 @@ class BrowserService {
         } on TimeoutException {
           process.kill(ProcessSignal.sigkill);
         }
+        await virtualDisplay?.stop();
       },
     );
   }

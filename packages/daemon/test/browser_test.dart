@@ -1003,4 +1003,33 @@ void main() {
       );
     },
   );
+
+  test('buildChromiumLaunchArgs uses headed X11 under Xvfb and falls back to --headless=new', () {
+    final List<String> xvfbArgs = BrowserService.buildChromiumLaunchArgs(
+      userDataDir: '/tmp/profile',
+      headless: true,
+      useVirtualDisplay: true,
+      isLinuxOverride: true,
+    );
+    expect(xvfbArgs, isNot(contains('--headless=new')));
+    expect(xvfbArgs, contains('--ozone-platform=x11'));
+
+    final List<String> fallbackArgs = BrowserService.buildChromiumLaunchArgs(
+      userDataDir: '/tmp/profile',
+      headless: true,
+      useVirtualDisplay: false,
+      isLinuxOverride: true,
+    );
+    expect(fallbackArgs, contains('--headless=new'));
+    expect(fallbackArgs, isNot(contains('--ozone-platform=x11')));
+
+    final List<String> visibleArgs = BrowserService.buildChromiumLaunchArgs(
+      userDataDir: '/tmp/profile',
+      headless: false,
+      useVirtualDisplay: false,
+      isLinuxOverride: true,
+    );
+    expect(visibleArgs, isNot(contains('--headless=new')));
+    expect(visibleArgs, isNot(contains('--ozone-platform=x11')));
+  });
 }

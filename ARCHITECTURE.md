@@ -1110,10 +1110,11 @@ with persistent login profiles (`~/.speeddial/browser/profiles/<id>`, `0700` on 
 off SSO/2FA/CAPTCHA steps to mobile or desktop clients over both direct WebSockets and the
 Noise_NK relay.
 
-- **`BrowserService` + `CdpLazyProxy`**: Lazily boots Chromium (`--headless=new` by default,
-  overridable via `browserHeadless`/`browserExecutable` in `config.json`) on first client open or
-  first loopback CDP request. `CdpLazyProxy` binds `127.0.0.1:0` with DNS-rebinding `Host`
-  checks, exposes `SPEEDDIAL_BROWSER_CDP_URL` (expanded in managed stdio MCP args such as
+- **`BrowserService` + `CdpLazyProxy`**: Lazily boots Chromium (headed inside a private off-screen
+  `Xvfb` display on Linux when available, falling back to `--headless=new`, overridable via
+  `browserHeadless`/`browserExecutable` in `config.json`) on first client open or first loopback CDP
+  request. `CdpLazyProxy` binds `127.0.0.1:0` with DNS-rebinding `Host` checks, exposes
+  `SPEEDDIAL_BROWSER_CDP_URL` (expanded in managed stdio MCP args such as
   `chrome-devtools-mcp --browserUrl $SPEEDDIAL_BROWSER_CDP_URL`), and passively observes agent
   clicks/navigations to emit `browser.agentActivity`.
 - **`BrowserTabController`**: Streams `Page.startScreencast` JPEG frames plus 150ms post-motion
