@@ -64,6 +64,7 @@ class _BrowserPaneState extends State<BrowserPane>
   Timer? _imeRetryTimer;
   Timer? _imeReconcileTimer;
   DateTime _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastInputErrorToastAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _dialogShowing = false;
   String? _handledChooserKey;
@@ -123,6 +124,20 @@ class _BrowserPaneState extends State<BrowserPane>
     if (store != null) {
       _queueImeText(store, text);
     }
+  }
+
+  void _reportInputError(Object error) {
+    if (!mounted) return;
+    final DateTime now = DateTime.now();
+    if (now.difference(_lastInputErrorToastAt) < const Duration(seconds: 4)) {
+      return;
+    }
+    _lastInputErrorToastAt = now;
+    showToast(
+      context,
+      'Browser input failed: $error',
+      tone: ToastTone.error,
+    );
   }
 
   void _setImeControllerText(String text) {
@@ -563,11 +578,12 @@ class _BrowserPaneState extends State<BrowserPane>
                 _lastLocalImeEditAt = DateTime.now();
               }
             })
-            .catchError((Object _) {
+            .catchError((Object error) {
               // Allow retry on reconnect / next focus update.
               if (mounted && _lastReconciledSignature == sig) {
                 _lastReconciledSignature = null;
               }
+              _reportInputError(error);
             }),
       );
     });
@@ -641,11 +657,12 @@ class _BrowserPaneState extends State<BrowserPane>
             }
             await Future.wait<void>(ops);
           }
-        } on Object {
+        } on Object catch (error) {
           // Preserve unsent text and retry shortly instead of silently
           // dropping the user's edit on a transient transport error.
           _pendingImeText ??= next;
           hadError = true;
+          _reportInputError(error);
           break;
         }
         _imeBaseline = next;
@@ -817,6 +834,29 @@ class _BrowserPaneState extends State<BrowserPane>
                           style: Theme.of(context).textTheme.titleSmall,
                         ),
                         const Spacer(),
+                        IconButton(
+                          key: const Key('browser-restart'),
+                          tooltip: 'Restart browser',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.restart_alt_rounded, size: 19),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            unawaited(
+                              store
+                                  .restartBrowser(widget.daemonId)
+                                  .catchError((Object error) {
+                                    if (mounted) {
+                                      showToast(
+                                        this.context,
+                                        'Could not restart browser: $error',
+                                        tone: ToastTone.error,
+                                      );
+                                    }
+                                  }),
+                            );
+                          },
+                        ),
+                        const SizedBox(width: 4),
                         FilledButton.tonalIcon(
                           key: const Key('browser-new-tab'),
                           onPressed: () {
@@ -1373,10 +1413,11 @@ class _BrowserPaneState extends State<BrowserPane>
               _urlFocus.unfocus();
             },
             onTapPage: (Offset p) {
+              final bool wasImeFocused = _imeFocus.hasFocus;
               _viewportFocus.requestFocus();
               _urlFocus.unfocus();
               _syncNextRemoteFocus = true;
-              _requestKeyboardOnNextFocus = true;
+              _requestKeyboardOnNextFocus = !wasImeFocused;
               _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
               _ripplePagePoint.value = p;
               if (reduceMotion) {
@@ -1388,7 +1429,9 @@ class _BrowserPaneState extends State<BrowserPane>
               unawaited(
                 store
                     .sendPointer(kind: 'tap', x: cdp.dx, y: cdp.dy)
-                    .catchError((Object _) {}),
+                    .catchError((Object error) {
+                      _reportInputError(error);
+                    }),
               );
             },
             onSecondaryTapPage: (Offset p) {

@@ -14,6 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use compositor::{EncodedTile, SidecarEngine, SpeedDialSceneCommit, SpeedDialTileNotification};
 use protocol::{read_message, VizMessage};
@@ -107,6 +108,9 @@ impl SharedState {
     }
 
     fn add_subscriber(&mut self, mut stream: UnixStream) {
+        // Bound blocking writes so a stalled/disconnected downstream subscriber
+        // can never backpressure viz_socket and freeze Chromium's compositor.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let mut known_tiles = HashSet::new();
         if let Some(ref commit) = self.latest_scene {
             let payload = Self::format_scene_for_subscriber(

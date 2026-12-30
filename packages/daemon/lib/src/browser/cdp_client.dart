@@ -58,8 +58,9 @@ class CdpClient {
 
   final WebSocket _socket;
   late final StreamSubscription<Object?> _sub;
-  final Map<int, Completer<Map<String, Object?>>> _pending =
-      <int, Completer<Map<String, Object?>>>{};
+  final Map<int, ({Completer<Map<String, Object?>> completer, Timer? timer})>
+  _pending =
+      <int, ({Completer<Map<String, Object?>> completer, Timer? timer})>{};
   final StreamController<CdpEvent> _events =
       StreamController<CdpEvent>.broadcast();
   final Completer<void> _closedCompleter = Completer<void>();
@@ -77,6 +78,7 @@ class CdpClient {
     String method, [
     Map<String, Object?> params = const <String, Object?>{},
     String? sessionId,
+    Duration timeout = const Duration(seconds: 8),
   ]) {
     if (_closed) {
       return Future<Map<String, Object?>>.error(
@@ -86,7 +88,19 @@ class CdpClient {
     final int id = _nextId++;
     final Completer<Map<String, Object?>> completer =
         Completer<Map<String, Object?>>();
-    _pending[id] = completer;
+    Timer? timer;
+    if (timeout > Duration.zero) {
+      timer = Timer(timeout, () {
+        final ({Completer<Map<String, Object?>> completer, Timer? timer})?
+        entry = _pending.remove(id);
+        if (entry != null && !entry.completer.isCompleted) {
+          entry.completer.completeError(
+            TimeoutException('CDP $method timed out', timeout),
+          );
+        }
+      });
+    }
+    _pending[id] = (completer: completer, timer: timer);
     final Map<String, Object?> payload = <String, Object?>{
       'id': id,
       'method': method,
@@ -96,7 +110,9 @@ class CdpClient {
     try {
       _socket.add(jsonEncode(payload));
     } on Object catch (error, stackTrace) {
-      _pending.remove(id);
+      final ({Completer<Map<String, Object?>> completer, Timer? timer})? entry =
+          _pending.remove(id);
+      entry?.timer?.cancel();
       completer.completeError(error, stackTrace);
     }
     return completer.future;
@@ -114,8 +130,12 @@ class CdpClient {
     final Map<String, Object?> message = decoded.cast<String, Object?>();
     final Object? id = message['id'];
     if (id is int) {
-      final Completer<Map<String, Object?>>? completer = _pending.remove(id);
-      if (completer == null || completer.isCompleted) return;
+      final ({Completer<Map<String, Object?>> completer, Timer? timer})? entry =
+          _pending.remove(id);
+      if (entry == null) return;
+      entry.timer?.cancel();
+      final Completer<Map<String, Object?>> completer = entry.completer;
+      if (completer.isCompleted) return;
       final Object? error = message['error'];
       if (error is Map) {
         final int code = (error['code'] as num?)?.toInt() ?? -32603;
@@ -158,11 +178,13 @@ class CdpClient {
   void _finish(Object error) {
     if (_closed) return;
     _closed = true;
-    final List<Completer<Map<String, Object?>>> pending =
-        _pending.values.toList(growable: false);
+    final List<({Completer<Map<String, Object?>> completer, Timer? timer})>
+    pending = _pending.values.toList(growable: false);
     _pending.clear();
-    for (final Completer<Map<String, Object?>> c in pending) {
-      if (!c.isCompleted) c.completeError(error);
+    for (final ({Completer<Map<String, Object?>> completer, Timer? timer})
+        entry in pending) {
+      entry.timer?.cancel();
+      if (!entry.completer.isCompleted) entry.completer.completeError(error);
     }
     if (!_events.isClosed) unawaited(_events.close());
     if (!_closedCompleter.isCompleted) _closedCompleter.complete();

@@ -553,6 +553,28 @@ class BrowserStore extends ChangeNotifier {
     }
   }
 
+  /// Stops and relaunches the daemon's shared Chromium instance and re-opens
+  /// the active browser pane (recovering cleanly from any hung renderer/tab).
+  Future<void> restartBrowser(String daemonId) async {
+    final String? resumeUrl = activeTab?.url;
+    await stopBrowser(daemonId);
+    await openBrowser(
+      daemonId,
+      autoMobileFit: _lastAutoMobileFit,
+      mobileWidth: _lastMobileWidth,
+      mobileHeight: _lastMobileHeight,
+      devicePixelRatio: _lastDevicePixelRatio,
+      maxWidth: _lastMaxWidth,
+      maxHeight: _lastMaxHeight,
+    );
+    if (resumeUrl != null &&
+        resumeUrl.isNotEmpty &&
+        resumeUrl != 'about:blank' &&
+        activeTab?.url != resumeUrl) {
+      await navigate(url: resumeUrl);
+    }
+  }
+
   /// Drops subscriptions and cached state for removed/disabled daemons.
   /// Synchronizes a 120fps local scroll/zoom update back to the daemon.
   void sendCompositorScroll({

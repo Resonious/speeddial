@@ -1316,13 +1316,26 @@ class BrowserService {
         p.canonicalize(vizInstall.chromePath) == p.canonicalize(executable);
 
     // Reattach if a live Chromium with CDP is already running on this profile
-    // (skip reattach when launching viz-chrome so we always attach a fresh
-    // SPEEDDIAL_VIZ_SOCKET sidecar).
-    if (!useVizSidecar) {
-      final LaunchedBrowser? existing = await tryConnectExistingProfile(
-        userDataDir,
+    // (when launching viz-chrome, gracefully shut down any orphaned prior
+    // instance holding this profile so we always attach a fresh viz-sidecar
+    // instead of exiting with code 0 or binding to a wedged old process).
+    final LaunchedBrowser? existing = await tryConnectExistingProfile(
+      userDataDir,
+    );
+    if (existing != null) {
+      if (!useVizSidecar) return existing;
+      try {
+        await existing.stop();
+      } on Object {
+        // Best-effort shutdown of orphaned prior Chromium.
+      }
+      final DateTime waitUntil = DateTime.now().add(
+        const Duration(seconds: 2),
       );
-      if (existing != null) return existing;
+      while (DateTime.now().isBefore(waitUntil)) {
+        if (!Link(p.join(userDataDir, 'SingletonLock')).existsSync()) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
     }
 
     _cleanupStaleSingletonLocks(userDataDir);
