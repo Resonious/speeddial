@@ -12,18 +12,28 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Lightweight native JSON-RPC client over OkHttp WebSocket for executing
  * notification inline replies and quick actions while the Flutter UI is asleep.
+ *
+ * Supports both direct (`ws://`, `wss://`) and Noise_NK-encrypted anonymous
+ * relay (`speeddial+relay://`) daemon endpoints.
  */
 object DaemonRpcClient {
     private const val LOG_TAG = "SpeedDialPushRpc"
     private const val PREFS_NAME = "speeddial_push_endpoints"
     private const val KEY_ENDPOINTS = "endpoints_json"
-    private const val RPC_TIMEOUT_SECONDS = 12L
+    private const val FLUTTER_PREFS_NAME = "FlutterSharedPreferences"
+    private const val FLUTTER_KEY_CONNECTIONS = "flutter.speeddial.connections.v1"
+    private const val FLUTTER_KEY_DISABLED = "flutter.speeddial.connections.disabled.v1"
+    private const val FLUTTER_JSON_LIST_PREFIX = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBhIGxpc3Qu!"
+    private const val RPC_TIMEOUT_SECONDS = 15L
+    private const val ERR_NOT_FOUND = -32002
 
     data class SavedEndpoint(
         val id: String,
@@ -34,7 +44,7 @@ object DaemonRpcClient {
 
     sealed class RpcResult {
         data object Success : RpcResult()
-        data class Failure(val message: String) : RpcResult()
+        data class Failure(val message: String, val isNotFound: Boolean = false) : RpcResult()
     }
 
     private val httpClient: OkHttpClient by lazy {
@@ -47,7 +57,7 @@ object DaemonRpcClient {
                 chain.proceed(request)
             }
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .build()
     }
@@ -75,29 +85,68 @@ object DaemonRpcClient {
     }
 
     fun loadEndpoints(context: Context): List<SavedEndpoint> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_ENDPOINTS, null) ?: return emptyList()
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_ENDPOINTS, null)
+            ?: return loadFallbackFlutterEndpoints(context)
+        return parseEndpointArray(raw)
+    }
+
+    private fun loadFallbackFlutterEndpoints(context: Context): List<SavedEndpoint> {
+        val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(FLUTTER_KEY_CONNECTIONS, null) ?: return emptyList()
+        val disabledIds = parseFlutterDisabledIds(prefs.getString(FLUTTER_KEY_DISABLED, null))
+        return parseEndpointArray(raw, disabledIds = disabledIds, skipEmbedded = true)
+    }
+
+    private fun parseFlutterDisabledIds(raw: String?): Set<String> {
+        if (raw == null || !raw.startsWith(FLUTTER_JSON_LIST_PREFIX)) return emptySet()
         return try {
-            val array = JSONArray(raw)
-            buildList {
+            val array = JSONArray(raw.substring(FLUTTER_JSON_LIST_PREFIX.length))
+            buildSet {
                 for (i in 0 until array.length()) {
-                    val obj = array.optJSONObject(i) ?: continue
-                    val url = obj.optString("url").trim()
-                    if (url.isEmpty()) continue
-                    add(
-                        SavedEndpoint(
-                            id = obj.optString("id"),
-                            name = obj.optString("name"),
-                            url = url,
-                            token = obj.optString("token"),
-                        ),
-                    )
+                    val value = array.optString(i).trim()
+                    if (value.isNotEmpty()) add(value)
                 }
             }
-        } catch (error: Exception) {
-            Log.w(LOG_TAG, "Could not parse saved daemon endpoints", error)
-            emptyList()
+        } catch (_: Exception) {
+            emptySet()
         }
+    }
+
+    private fun parseEndpointArray(
+        raw: String,
+        disabledIds: Set<String> = emptySet(),
+        skipEmbedded: Boolean = false,
+    ): List<SavedEndpoint> = try {
+        val array = JSONArray(raw)
+        buildList {
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                if (skipEmbedded && obj.optBoolean("embedded", false)) continue
+                val id = obj.optString("id")
+                if (id.isNotEmpty() && disabledIds.contains(id)) continue
+                val url = obj.optString("url").trim()
+                if (url.isEmpty()) continue
+                add(
+                    SavedEndpoint(
+                        id = id,
+                        name = obj.optString("name"),
+                        url = url,
+                        token = obj.optString("token"),
+                    ),
+                )
+            }
+        }
+    } catch (error: Exception) {
+        Log.w(LOG_TAG, "Could not parse saved daemon endpoints", error)
+        emptyList()
+    }
+
+    internal fun isSupportedEndpointUrl(url: String): Boolean {
+        val trimmed = url.trim().lowercase()
+        return trimmed.startsWith("ws://") ||
+            trimmed.startsWith("wss://") ||
+            RelayAddress.isRelayEndpointUrl(trimmed)
     }
 
     /**
@@ -109,23 +158,29 @@ object DaemonRpcClient {
         context: Context,
         method: String,
         params: JSONObject,
+    ): RpcResult = callAcrossEndpointList(loadEndpoints(context), method, params)
+
+    internal fun callAcrossEndpointList(
+        allEndpoints: List<SavedEndpoint>,
+        method: String,
+        params: JSONObject,
+        timeoutSeconds: Long = RPC_TIMEOUT_SECONDS,
     ): RpcResult {
-        val endpoints = loadEndpoints(context).filter {
-            it.url.startsWith("ws://") || it.url.startsWith("wss://")
-        }
+        val endpoints = allEndpoints.filter { isSupportedEndpointUrl(it.url) }
         if (endpoints.isEmpty()) {
-            return RpcResult.Failure("No direct daemons available for background reply")
+            return RpcResult.Failure("No daemons available for background reply")
         }
 
         val succeeded = AtomicBoolean(false)
-        val lastError = AtomicReference<String>("Daemon unreachable")
+        val primaryError = AtomicReference<String?>(null)
+        val notFoundError = AtomicReference<String?>(null)
         val doneLatch = CountDownLatch(1)
         val remaining = CountDownLatch(endpoints.size)
 
         for (endpoint in endpoints) {
             executor.execute {
                 try {
-                    val result = callSingle(endpoint, method, params)
+                    val result = callSingle(endpoint, method, params, timeoutSeconds)
                     when (result) {
                         is RpcResult.Success -> {
                             if (succeeded.compareAndSet(false, true)) {
@@ -133,7 +188,11 @@ object DaemonRpcClient {
                             }
                         }
                         is RpcResult.Failure -> {
-                            lastError.set(result.message)
+                            if (result.isNotFound) {
+                                notFoundError.compareAndSet(null, result.message)
+                            } else {
+                                primaryError.set(result.message)
+                            }
                         }
                     }
                 } finally {
@@ -145,19 +204,34 @@ object DaemonRpcClient {
             }
         }
 
-        doneLatch.await(RPC_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        doneLatch.await(timeoutSeconds, TimeUnit.SECONDS)
         return if (succeeded.get()) {
             RpcResult.Success
         } else {
-            RpcResult.Failure(lastError.get())
+            val msg = primaryError.get() ?: notFoundError.get() ?: "Daemon unreachable"
+            RpcResult.Failure(msg)
         }
     }
 
-    private fun callSingle(
+    internal fun callSingle(
         endpoint: SavedEndpoint,
         method: String,
         params: JSONObject,
+        timeoutSeconds: Long = RPC_TIMEOUT_SECONDS,
     ): RpcResult {
+        val relayAddress = if (RelayAddress.isRelayEndpointUrl(endpoint.url)) {
+            RelayAddress.tryParseEndpointUrl(endpoint.url)
+                ?: return RpcResult.Failure("Invalid relay daemon URL")
+        } else {
+            null
+        }
+        val targetUrl = relayAddress?.clientWebSocketUrl() ?: endpoint.url
+        val request = try {
+            Request.Builder().url(targetUrl).build()
+        } catch (_: Exception) {
+            return RpcResult.Failure("Invalid daemon URL")
+        }
+
         val outcome = AtomicReference<RpcResult?>(null)
         val latch = CountDownLatch(1)
 
@@ -171,16 +245,30 @@ object DaemonRpcClient {
         val needsAuth = endpoint.token.isNotEmpty()
         val callId = if (needsAuth) 2 else 1
 
-        val request = try {
-            Request.Builder().url(endpoint.url).build()
-        } catch (error: Exception) {
-            return RpcResult.Failure("Invalid daemon URL")
-        }
-
         val socket = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
+                private var initiator: NoiseNkInitiator? = null
+                private var transport: NoiseTransport? = null
+
+                private fun sendJson(webSocket: WebSocket, json: String): Boolean {
+                    val activeTransport = transport
+                    if (activeTransport != null) {
+                        return try {
+                            val packets = activeTransport.encryptTextFrame(json)
+                            packets.all { webSocket.send(it.toByteString()) }
+                        } catch (error: Exception) {
+                            finish(
+                                RpcResult.Failure(error.message ?: "Relay encryption failed"),
+                                webSocket,
+                            )
+                            false
+                        }
+                    }
+                    return webSocket.send(json)
+                }
+
+                private fun beginRpc(webSocket: WebSocket) {
                     if (needsAuth) {
                         val authMsg = JSONObject().apply {
                             put("jsonrpc", "2.0")
@@ -188,7 +276,9 @@ object DaemonRpcClient {
                             put("method", "auth.authenticate")
                             put("params", JSONObject().put("token", endpoint.token))
                         }
-                        webSocket.send(authMsg.toString())
+                        if (!sendJson(webSocket, authMsg.toString())) {
+                            finish(RpcResult.Failure("Connection closed"), null)
+                        }
                     } else {
                         sendCall(webSocket)
                     }
@@ -201,10 +291,12 @@ object DaemonRpcClient {
                         put("method", method)
                         put("params", params)
                     }
-                    webSocket.send(rpcMsg.toString())
+                    if (!sendJson(webSocket, rpcMsg.toString())) {
+                        finish(RpcResult.Failure("Connection closed"), null)
+                    }
                 }
 
-                override fun onMessage(webSocket: WebSocket, text: String) {
+                private fun handleJsonMessage(webSocket: WebSocket, text: String) {
                     val msg = try {
                         JSONObject(text)
                     } catch (_: Exception) {
@@ -229,9 +321,11 @@ object DaemonRpcClient {
                     if (id == callId) {
                         val err = msg.optJSONObject("error")
                         if (err != null) {
+                            val code = err.optInt("code", 0)
                             finish(
                                 RpcResult.Failure(
-                                    err.optString("message", "Request failed"),
+                                    message = err.optString("message", "Request failed"),
+                                    isNotFound = code == ERR_NOT_FOUND,
                                 ),
                                 webSocket,
                             )
@@ -239,6 +333,84 @@ object DaemonRpcClient {
                             finish(RpcResult.Success, webSocket)
                         }
                     }
+                }
+
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (relayAddress != null) {
+                        try {
+                            val nk = NoiseNkInitiator(
+                                remoteStaticPublicKey = relayAddress.publicKey,
+                            )
+                            initiator = nk
+                            val msg1 = nk.writeMessage1(
+                                encodeNoiseRelayCapabilities(zlib = true),
+                            )
+                            if (!webSocket.send(msg1.toByteString())) {
+                                finish(RpcResult.Failure("Relay connection closed"), null)
+                            }
+                        } catch (error: Exception) {
+                            finish(
+                                RpcResult.Failure(
+                                    error.message ?: "Noise handshake initialization failed",
+                                ),
+                                webSocket,
+                            )
+                        }
+                    } else {
+                        beginRpc(webSocket)
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (relayAddress != null) {
+                        // Relay keepalive text frames ("ping" / "pong").
+                        if (text == "ping") {
+                            webSocket.send("pong")
+                        }
+                        return
+                    }
+                    handleJsonMessage(webSocket, text)
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (relayAddress == null) return
+                    val activeTransport = transport
+                    if (activeTransport == null) {
+                        val nk = initiator ?: return
+                        try {
+                            val result = nk.readMessage2(bytes.toByteArray())
+                            result.transport.compressionEnabled =
+                                parseNoiseRelayCapabilities(result.payload)
+                            transport = result.transport
+                            beginRpc(webSocket)
+                        } catch (error: Exception) {
+                            finish(
+                                RpcResult.Failure(
+                                    error.message ?: "Noise handshake failed",
+                                ),
+                                webSocket,
+                            )
+                        }
+                        return
+                    }
+                    try {
+                        val textFrame = activeTransport.decryptPacket(bytes.toByteArray())
+                            ?: return
+                        handleJsonMessage(webSocket, textFrame)
+                    } catch (error: Exception) {
+                        finish(
+                            RpcResult.Failure(error.message ?: "Relay decrypt failed"),
+                            webSocket,
+                        )
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                    finish(
+                        RpcResult.Failure(describeClose(code, reason, isRelay = relayAddress != null)),
+                        null,
+                    )
                 }
 
                 override fun onFailure(
@@ -254,18 +426,30 @@ object DaemonRpcClient {
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     finish(
-                        RpcResult.Failure(reason.ifEmpty { "Connection closed" }),
+                        RpcResult.Failure(describeClose(code, reason, isRelay = relayAddress != null)),
                         null,
                     )
                 }
             },
         )
 
-        val completed = latch.await(RPC_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        val completed = latch.await(timeoutSeconds, TimeUnit.SECONDS)
         if (!completed) {
             socket.cancel()
             return RpcResult.Failure("Timed out contacting daemon")
         }
         return outcome.get() ?: RpcResult.Failure("Daemon request failed")
+    }
+
+    private fun describeClose(code: Int, reason: String, isRelay: Boolean): String {
+        val clean = reason.trim()
+        if (!isRelay) return clean.ifEmpty { "Connection closed" }
+        return when (code) {
+            RelayAddress.CLOSE_DAEMON_OFFLINE -> clean.ifEmpty { "Daemon offline" }
+            RelayAddress.CLOSE_REJECTED -> clean.ifEmpty { "Connection rejected by daemon" }
+            RelayAddress.CLOSE_ROOM_FULL -> "Relay room is full"
+            RelayAddress.CLOSE_REPLACED -> "Relay connection replaced"
+            else -> clean.ifEmpty { "Relay connection closed" }
+        }
     }
 }

@@ -45,6 +45,7 @@ class PushStore extends StoreBase {
       <String, StreamSubscription<List<PushDevice>>>{};
   StreamSubscription<String>? _tokenSub;
   bool _initialized = false;
+  bool _bridgeReady = false;
   Object? _lastError;
 
   String? get deviceId => _deviceId;
@@ -91,7 +92,8 @@ class PushStore extends StoreBase {
     _tokenSub = _bridge.tokenRefreshes.listen(_onTokenRefreshed);
     _platform = await _bridge.getStatus();
     if (isDisposed) return;
-    syncNativeEndpoints();
+    _bridgeReady = true;
+    syncNativeEndpoints(force: true);
     notifyListeners();
     if (_canAutoRegister) {
       unawaited(syncConnectedDaemons());
@@ -101,12 +103,12 @@ class PushStore extends StoreBase {
   /// Syncs active daemon endpoint URLs/tokens to native Android storage so
   /// inline notification replies and permission actions can reach daemons even
   /// when the Flutter UI is closed.
-  void syncNativeEndpoints() {
-    if (!_bridge.isSupported || isDisposed) return;
+  void syncNativeEndpoints({bool force = false}) {
+    if (!_bridgeReady || !_bridge.isSupported || isDisposed) return;
     final List<Map<String, String>>? endpoints = _activeEndpointConfigs?.call();
     if (endpoints == null) return;
     final String encoded = jsonEncode(endpoints);
-    if (encoded == _lastSyncedEndpointsJson) return;
+    if (!force && encoded == _lastSyncedEndpointsJson) return;
     _lastSyncedEndpointsJson = encoded;
     unawaited(_bridge.syncEndpoints(endpoints));
   }
@@ -116,7 +118,7 @@ class PushStore extends StoreBase {
   /// Updates the currently visible session/Buddy so native Android can
   /// suppress duplicate notifications while the user is actively viewing it.
   void updateActiveTarget({String? sessionId, String? buddyId}) {
-    if (!_bridge.isSupported || isDisposed) return;
+    if (!_bridgeReady || !_bridge.isSupported || isDisposed) return;
     unawaited(
       _bridge.setActiveTarget(sessionId: sessionId, buddyId: buddyId),
     );

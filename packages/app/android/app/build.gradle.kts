@@ -65,4 +65,7 @@ dependencies {
     // 16 KB page-size aligned WebRTC native SDK for screen-off Buddy voice calls.
     // Declared on the phone app only so packages/wear never links libwebrtc.
     implementation("io.github.webrtc-sdk:android:150.7871.10")
+
+    testImplementation("junit:junit:4.12")
+    testImplementation("org.json:json:20180813")
 }

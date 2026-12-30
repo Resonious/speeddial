@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speeddial_app/main.dart';
@@ -150,17 +151,107 @@ void main() {
         token: 'secret-tok',
         persist: false,
       );
+      final NoiseKeyPair relayKey = NoiseKeyPair.generate();
+      final String relayUrl = RelayAddress(
+        publicKey: relayKey.publicKey,
+      ).toEndpointUri().toString();
+      await connections.addEndpoint(
+        id: 'd2',
+        name: 'Relayed',
+        url: relayUrl,
+        token: 'relay-tok',
+        persist: false,
+      );
       final AppData data = AppData(
         connections: connections,
         pushBridge: bridge,
       );
       addTearDown(data.dispose);
 
+      // Simulate startup connection status updates firing before push.init().
+      // This must not poison the dedup cache before the native bridge attaches.
+      connections.setStatus('d1', ConnectionStatus.connecting);
+      expect(bridge.syncedEndpoints, isEmpty);
+
       await data.push.init();
-      expect(bridge.syncedEndpoints, hasLength(1));
-      expect(bridge.syncedEndpoints.single['url'], 'ws://100.64.0.2:7331/ws');
-      expect(bridge.syncedEndpoints.single['token'], 'secret-tok');
+      expect(bridge.syncedEndpoints, hasLength(2));
+      expect(bridge.syncedEndpoints[0]['url'], 'ws://100.64.0.2:7331/ws');
+      expect(bridge.syncedEndpoints[0]['token'], 'secret-tok');
+      expect(bridge.syncedEndpoints[1]['url'], relayUrl);
+      expect(bridge.syncedEndpoints[1]['token'], 'relay-tok');
     });
+
+    testWidgets(
+      'PushStore syncs relayed endpoints over MethodChannelPushBridge after startup connection updates',
+      (WidgetTester tester) async {
+        const MethodChannel channel = MethodChannel('sh.speeddial/push_test');
+        final List<MethodCall> calls = <MethodCall>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (MethodCall call) async {
+            calls.add(call);
+            if (call.method == 'getStatus') {
+              return <String, Object?>{
+                'configured': true,
+                'permission': 'granted',
+                'token': 'tok-123',
+                'deviceName': 'Pixel',
+              };
+            }
+            return null;
+          },
+        );
+        addTearDown(() {
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            channel,
+            null,
+          );
+        });
+
+        final FakeDaemonClient client = FakeDaemonClient();
+        final ConnectionsStore connections = ConnectionsStore();
+        await connections.addEndpoint(
+          id: 'd1',
+          name: 'Relayed',
+          url: 'speeddial+relay://v1/MeAwP9ZBjS8MDni5HyLoyq7Q-0hmbc9HZuSDRPcbj2I',
+          token: 'tok',
+          persist: false,
+        );
+        final MethodChannelPushBridge bridge = MethodChannelPushBridge(
+          channel: channel,
+        );
+        final AppData data = AppData(
+          connections: connections,
+          pushBridge: bridge,
+        )..registerClient('d1', client);
+        addTearDown(() async {
+          data.dispose();
+          await client.dispose();
+        });
+
+        // Mirrors main.dart where connectAll() notifies before push.init().
+        connections.setStatus('d1', ConnectionStatus.connecting);
+        expect(calls, isEmpty);
+
+        await data.push.init();
+        expect(
+          calls.map((MethodCall c) => c.method),
+          containsAllInOrder(<String>['getStatus', 'syncEndpoints']),
+        );
+        final MethodCall syncCall = calls.firstWhere(
+          (MethodCall c) => c.method == 'syncEndpoints',
+        );
+        final List<Object?> synced =
+            (syncCall.arguments as Map<Object?, Object?>)['endpoints']
+                as List<Object?>;
+        expect(synced, hasLength(1));
+        expect(
+          (synced.single as Map<Object?, Object?>)['url'],
+          'speeddial+relay://v1/MeAwP9ZBjS8MDni5HyLoyq7Q-0hmbc9HZuSDRPcbj2I',
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
   });
 
   group('PushSettingsPage mobile push UI', () {
