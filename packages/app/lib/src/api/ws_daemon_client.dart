@@ -64,6 +64,8 @@ class _DaemonNotifications {
       StreamController<BrowserDialog>.broadcast();
   final StreamController<BrowserFileChooser> browserFileChoosers =
       StreamController<BrowserFileChooser>.broadcast();
+  final StreamController<BrowserSelectMenu> browserSelectMenus =
+      StreamController<BrowserSelectMenu>.broadcast();
   final StreamController<BrowserDownload> browserDownloads =
       StreamController<BrowserDownload>.broadcast();
   final StreamController<BrowserAgentActivity> browserAgentActivities =
@@ -72,6 +74,7 @@ class _DaemonNotifications {
   Future<void> close() async {
     await browserAgentActivities.close();
     await browserDownloads.close();
+    await browserSelectMenus.close();
     await browserFileChoosers.close();
     await browserDialogs.close();
     await browserInputFocus.close();
@@ -1041,6 +1044,17 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
             // Malformed file chooser: drop.
           }
         }
+      case 'browser.selectMenu':
+        final Object? rawMenu = params['menu'];
+        if (rawMenu is Map) {
+          try {
+            _notifications.browserSelectMenus.add(
+              BrowserSelectMenu.fromJson(Map<String, Object?>.from(rawMenu)),
+            );
+          } on Object {
+            // Malformed select menu: drop.
+          }
+        }
       case 'browser.download':
         final Object? rawDownload = params['download'];
         if (rawDownload is Map) {
@@ -1140,6 +1154,10 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
   @override
   Stream<BrowserFileChooser> get browserFileChoosers =>
       _notifications.browserFileChoosers.stream;
+
+  @override
+  Stream<BrowserSelectMenu> get browserSelectMenus =>
+      _notifications.browserSelectMenus.stream;
 
   @override
   Stream<BrowserDownload> get browserDownloads =>
@@ -3000,6 +3018,19 @@ class WsDaemonClient implements DaemonClient, SavedHistoryClient {
       'targetId': targetId,
       'backendNodeId': backendNodeId,
       'uploadIds': uploadIds,
+    });
+  }
+
+  @override
+  Future<void> browserRespondSelectMenu(
+    String targetId, {
+    required int selectId,
+    List<int>? selectedIndices,
+  }) async {
+    await _requirePeer().call('browser.select.respond', <String, Object?>{
+      'targetId': targetId,
+      'selectId': selectId,
+      'selectedIndices': ?selectedIndices,
     });
   }
 

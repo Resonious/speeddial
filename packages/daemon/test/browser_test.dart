@@ -1212,4 +1212,81 @@ void main() {
         (prefs['translate']! as Map).cast<String, Object?>();
     expect(translate['enabled'], isFalse);
   });
+
+  test('intercepted <select> binding emits browser.selectMenu and browser.select.respond resolves it', () async {
+    final ({WebSocket ws, RpcPeer peer, List<RpcNotification> notifications}) client =
+        await _connectRpc(server.port);
+    addTearDown(() async => client.ws.close());
+
+    await client.peer.call('browser.launch', const <String, Object?>{});
+    await client.peer.call('browser.subscribe', const <String, Object?>{
+      'targetId': 'target-1',
+    });
+
+    // Simulate CDP Runtime.bindingCalled from the injected <select> hook.
+    fakeCdp.emitEvent(
+      'Runtime.bindingCalled',
+      <String, Object?>{
+        'name': '__sdSelect',
+        'payload': jsonEncode(<String, Object?>{
+          'selectId': 7,
+          'label': 'Region',
+          'multiple': false,
+          'options': <Map<String, Object?>>[
+            <String, Object?>{
+              'index': 0,
+              'label': 'Tokyo',
+              'value': 'ap-northeast-1',
+              'group': 'Asia',
+              'disabled': false,
+              'selected': true,
+            },
+            <String, Object?>{
+              'index': 1,
+              'label': 'Oregon',
+              'value': 'us-west-2',
+              'group': 'US',
+              'disabled': false,
+              'selected': false,
+            },
+          ],
+        }),
+      },
+      sessionId: 'sid-1',
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final RpcNotification note = client.notifications.firstWhere(
+      (RpcNotification n) => n.method == 'browser.selectMenu',
+    );
+    final BrowserSelectMenu menu = BrowserSelectMenu.fromJson(
+      Map<String, Object?>.from(
+        (note.params as Map<Object?, Object?>)['menu']!
+            as Map<Object?, Object?>,
+      ),
+    );
+    expect(menu.targetId, 'target-1');
+    expect(menu.selectId, 7);
+    expect(menu.label, 'Region');
+    expect(menu.options, hasLength(2));
+    expect(menu.options[1].label, 'Oregon');
+
+    fakeCdp.commands.clear();
+    await client.peer.call('browser.select.respond', const <String, Object?>{
+      'targetId': 'target-1',
+      'selectId': 7,
+      'selectedIndices': <int>[1],
+    });
+    expect(
+      fakeCdp.commands.any(
+        (c) =>
+            c.method == 'Runtime.evaluate' &&
+            (c.params['expression'] as String?)?.contains(
+                  'window.__sdResolveSelect(7, [1])',
+                ) ==
+                true,
+      ),
+      isTrue,
+    );
+  });
 }

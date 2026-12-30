@@ -168,6 +168,7 @@ const List<String> _kProtocolMethods = <String>[
   'browser.input.blur',
   'browser.dialog.handle',
   'browser.fileChooser.respond',
+  'browser.select.respond',
   'browser.attention.resolve',
 ];
 
@@ -1140,6 +1141,9 @@ class SpeedDialServer {
       ),
       'browser.fileChooser.respond' => _runBrowserRpc(
         () => _browserFileChooserRespond(params),
+      ),
+      'browser.select.respond' => _runBrowserRpc(
+        () => _browserSelectRespond(params),
       ),
       'browser.attention.resolve' => _runBrowserRpc(
         () => _browserAttentionResolve(params),
@@ -4231,6 +4235,12 @@ class SpeedDialServer {
                 'chooser': chooser.toJson(),
               });
             },
+            onSelectMenu: (BrowserSelectMenu menu) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.selectMenu', <String, Object?>{
+                'menu': menu.toJson(),
+              });
+            },
             onDownload: (BrowserDownload download) {
               if (!_clients.contains(client)) return;
               client.peer.notify('browser.download', <String, Object?>{
@@ -4296,6 +4306,12 @@ class SpeedDialServer {
               if (!_clients.contains(client)) return;
               client.peer.notify('browser.fileChooser', <String, Object?>{
                 'chooser': chooser.toJson(),
+              });
+            },
+            onSelectMenu: (BrowserSelectMenu menu) {
+              if (!_clients.contains(client)) return;
+              client.peer.notify('browser.selectMenu', <String, Object?>{
+                'menu': menu.toJson(),
               });
             },
             onDownload: (BrowserDownload download) {
@@ -4530,6 +4546,43 @@ class SpeedDialServer {
       targetId: targetId,
       backendNodeId: nodeId,
       files: files,
+    );
+    return <String, Object?>{'ok': true};
+  }
+
+  Future<Object?> _browserSelectRespond(Map<String, Object?> params) async {
+    final String targetId = _requiredString(params, 'targetId');
+    final int? selectId = _optionalInt(params, 'selectId');
+    if (selectId == null) {
+      throw const DaemonError(
+        _kErrInvalidParams,
+        'Missing or invalid parameter: selectId',
+      );
+    }
+    List<int>? selectedIndices;
+    final Object? rawIndices = params['selectedIndices'];
+    if (rawIndices != null) {
+      if (rawIndices is! List) {
+        throw const DaemonError(
+          _kErrInvalidParams,
+          'selectedIndices must be a list of integers',
+        );
+      }
+      selectedIndices = <int>[];
+      for (final Object? raw in rawIndices) {
+        if (raw is! int) {
+          throw const DaemonError(
+            _kErrInvalidParams,
+            'selectedIndices must contain integers',
+          );
+        }
+        selectedIndices.add(raw);
+      }
+    }
+    await _browser.respondSelectMenu(
+      targetId: targetId,
+      selectId: selectId,
+      selectedIndices: selectedIndices,
     );
     return <String, Object?>{'ok': true};
   }

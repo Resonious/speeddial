@@ -793,4 +793,136 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'intercepted HTML <select> opens native bottom sheet with groups, filtering, and multi-select',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      final String tabId = data.browser.activeTargetId!;
+
+      // 1. Single-select with optgroup headers & disabled option.
+      fake.emitBrowserSelectMenu(
+        BrowserSelectMenu(
+          targetId: tabId,
+          selectId: 1,
+          label: 'Country',
+          multiple: false,
+          options: const <BrowserSelectOption>[
+            BrowserSelectOption(
+              index: 0,
+              label: 'Japan',
+              value: 'JP',
+              group: 'Asia',
+              selected: true,
+            ),
+            BrowserSelectOption(
+              index: 1,
+              label: 'Unavailable',
+              value: 'XX',
+              group: 'Asia',
+              disabled: true,
+            ),
+            BrowserSelectOption(
+              index: 2,
+              label: 'Canada',
+              value: 'CA',
+              group: 'Americas',
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Country'), findsOneWidget);
+      expect(find.text('Asia'), findsOneWidget);
+      expect(find.text('Americas'), findsOneWidget);
+      // Tapping disabled option does not close the sheet.
+      await tester.tap(find.text('Unavailable'));
+      await tester.pumpAndSettle();
+      expect(find.text('Country'), findsOneWidget);
+      // Tapping enabled option selects it and closes the sheet.
+      await tester.tap(find.text('Canada'));
+      await tester.pumpAndSettle();
+      expect(find.text('Country'), findsNothing);
+      expect(fake.recordedBrowserSelectResponses, hasLength(1));
+      expect(fake.recordedBrowserSelectResponses.last.selectId, 1);
+      expect(
+        fake.recordedBrowserSelectResponses.last.selectedIndices,
+        equals(<int>[2]),
+      );
+
+      // 2. Multi-select with >=12 options shows live search filter & Apply.
+      fake.recordedBrowserSelectResponses.clear();
+      fake.emitBrowserSelectMenu(
+        BrowserSelectMenu(
+          targetId: tabId,
+          selectId: 2,
+          label: 'Tags',
+          multiple: true,
+          options: <BrowserSelectOption>[
+            for (int i = 0; i < 14; i++)
+              BrowserSelectOption(
+                index: i,
+                label: 'Tag $i',
+                value: 'tag-$i',
+                selected: i == 0,
+              ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final Finder filterField = find.byKey(const Key('browser-select-filter'));
+      expect(filterField, findsOneWidget);
+      await tester.enterText(filterField, '12');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tag 12'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Apply (2)'));
+      await tester.pumpAndSettle();
+
+      expect(fake.recordedBrowserSelectResponses, hasLength(1));
+      expect(fake.recordedBrowserSelectResponses.last.selectId, 2);
+      expect(
+        fake.recordedBrowserSelectResponses.last.selectedIndices,
+        equals(<int>[0, 12]),
+      );
+
+      // 3. Dismissing sends null selectedIndices cleanly.
+      fake.recordedBrowserSelectResponses.clear();
+      fake.emitBrowserSelectMenu(
+        BrowserSelectMenu(
+          targetId: tabId,
+          selectId: 3,
+          label: 'Theme',
+          multiple: false,
+          options: const <BrowserSelectOption>[
+            BrowserSelectOption(index: 0, label: 'Light', value: 'light'),
+            BrowserSelectOption(index: 1, label: 'Dark', value: 'dark'),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pumpAndSettle();
+      expect(fake.recordedBrowserSelectResponses, hasLength(1));
+      expect(fake.recordedBrowserSelectResponses.last.selectId, 3);
+      expect(fake.recordedBrowserSelectResponses.last.selectedIndices, isNull);
+    },
+  );
 }

@@ -416,6 +416,7 @@ class BrowserService {
         onInputFocus: subscriber.onInputFocus,
         onDialog: subscriber.onDialog,
         onFileChooser: subscriber.onFileChooser,
+        onSelectMenu: subscriber.onSelectMenu,
         onDownload: subscriber.onDownload,
         onAgentActivity: subscriber.onAgentActivity,
       ),
@@ -627,6 +628,21 @@ class BrowserService {
     await _requireTab(targetId).respondFileChooser(
       backendNodeId: backendNodeId,
       files: files,
+    );
+  }
+
+  Future<void> respondSelectMenu({
+    required String targetId,
+    required int selectId,
+    List<int>? selectedIndices,
+  }) async {
+    await ensureRunning();
+    await _withTabRetry(
+      targetId,
+      (BrowserTabController tab) => tab.respondSelectMenu(
+        selectId: selectId,
+        selectedIndices: selectedIndices,
+      ),
     );
   }
 

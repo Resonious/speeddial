@@ -2974,6 +2974,8 @@ class FakeDaemonClient implements DaemonClient {
       StreamController<BrowserDialog>.broadcast();
   final StreamController<BrowserFileChooser> _browserChooserController =
       StreamController<BrowserFileChooser>.broadcast();
+  final StreamController<BrowserSelectMenu> _browserSelectController =
+      StreamController<BrowserSelectMenu>.broadcast();
   final StreamController<BrowserDownload> _browserDownloadController =
       StreamController<BrowserDownload>.broadcast();
   final StreamController<BrowserAgentActivity> _browserActivityController =
@@ -2992,6 +2994,9 @@ class FakeDaemonClient implements DaemonClient {
   final List<({String type, String? key, String? text})> recordedBrowserKeys =
       <({String type, String? key, String? text})>[];
   final List<String> recordedBrowserText = <String>[];
+  final List<({String targetId, int selectId, List<int>? selectedIndices})>
+  recordedBrowserSelectResponses =
+      <({String targetId, int selectId, List<int>? selectedIndices})>[];
 
   @override
   bool get isRelay => false;
@@ -3029,6 +3034,13 @@ class FakeDaemonClient implements DaemonClient {
   @override
   Stream<BrowserFileChooser> get browserFileChoosers =>
       _browserChooserController.stream;
+
+  @override
+  Stream<BrowserSelectMenu> get browserSelectMenus =>
+      _browserSelectController.stream;
+
+  void emitBrowserSelectMenu(BrowserSelectMenu menu) =>
+      _browserSelectController.add(menu);
 
   @override
   Stream<BrowserDownload> get browserDownloads =>
@@ -3360,6 +3372,19 @@ class FakeDaemonClient implements DaemonClient {
     required int backendNodeId,
     List<String> uploadIds = const <String>[],
   }) async {}
+
+  @override
+  Future<void> browserRespondSelectMenu(
+    String targetId, {
+    required int selectId,
+    List<int>? selectedIndices,
+  }) async {
+    recordedBrowserSelectResponses.add((
+      targetId: targetId,
+      selectId: selectId,
+      selectedIndices: selectedIndices,
+    ));
+  }
 
   @override
   Future<void> browserResolveAttention(

@@ -726,6 +726,12 @@ abstract class DaemonClient {
     List<String> uploadIds = const <String>[],
   });
 
+  Future<void> browserRespondSelectMenu(
+    String targetId, {
+    required int selectId,
+    List<int>? selectedIndices,
+  });
+
   Future<void> browserResolveAttention(
     String attentionId, {
     String outcome = 'done',
@@ -740,6 +746,7 @@ abstract class DaemonClient {
   Stream<BrowserInputFocus> get browserInputFocusUpdates;
   Stream<BrowserDialog> get browserDialogs;
   Stream<BrowserFileChooser> get browserFileChoosers;
+  Stream<BrowserSelectMenu> get browserSelectMenus;
   Stream<BrowserDownload> get browserDownloads;
   Stream<BrowserAgentActivity> get browserAgentActivities;
 

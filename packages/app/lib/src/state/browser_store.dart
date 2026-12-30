@@ -82,6 +82,7 @@ class BrowserStore extends ChangeNotifier {
   BrowserInputFocus? _inputFocus;
   BrowserDialog? _pendingDialog;
   BrowserFileChooser? _pendingFileChooser;
+  BrowserSelectMenu? _pendingSelectMenu;
   BrowserDownload? _latestDownload;
   final List<BrowserRippleEvent> _ripples = <BrowserRippleEvent>[];
   int _nextRippleId = 1;
@@ -109,6 +110,7 @@ class BrowserStore extends ChangeNotifier {
   BrowserInputFocus? get inputFocus => _inputFocus;
   BrowserDialog? get pendingDialog => _pendingDialog;
   BrowserFileChooser? get pendingFileChooser => _pendingFileChooser;
+  BrowserSelectMenu? get pendingSelectMenu => _pendingSelectMenu;
   BrowserDownload? get latestDownload => _latestDownload;
   List<BrowserRippleEvent> get ripples =>
       List<BrowserRippleEvent>.unmodifiable(_ripples);
@@ -256,6 +258,7 @@ class BrowserStore extends ChangeNotifier {
     _inputFocus = null;
     _pendingDialog = null;
     _pendingFileChooser = null;
+    _pendingSelectMenu = null;
     _ripples.clear();
     _setImage(null);
     _clearCompositorState();
@@ -304,6 +307,7 @@ class BrowserStore extends ChangeNotifier {
     _inputFocus = null;
     _pendingDialog = null;
     _pendingFileChooser = null;
+    _pendingSelectMenu = null;
     _currentScene = null;
     _notify();
     try {
@@ -521,6 +525,24 @@ class BrowserStore extends ChangeNotifier {
     if (_pendingFileChooser == null) return;
     _pendingFileChooser = null;
     _notify();
+  }
+
+  Future<void> respondSelectMenu(List<int>? selectedIndices) async {
+    final String? daemonId = _openDaemonId;
+    final BrowserSelectMenu? menu = _pendingSelectMenu;
+    if (daemonId == null || menu == null) return;
+    _pendingSelectMenu = null;
+    _notify();
+    try {
+      await _clientFor(daemonId).browserRespondSelectMenu(
+        menu.targetId,
+        selectId: menu.selectId,
+        selectedIndices: selectedIndices,
+      );
+    } on Object catch (error) {
+      _recordError(daemonId, error);
+      rethrow;
+    }
   }
 
   Future<void> resolveAttention(
@@ -769,6 +791,13 @@ class BrowserStore extends ChangeNotifier {
           return;
         }
         _pendingFileChooser = chooser;
+        _notify();
+      }),
+      client.browserSelectMenus.listen((BrowserSelectMenu menu) {
+        if (_openDaemonId != daemonId || _activeTargetId != menu.targetId) {
+          return;
+        }
+        _pendingSelectMenu = menu;
         _notify();
       }),
       client.browserDownloads.listen((BrowserDownload download) {

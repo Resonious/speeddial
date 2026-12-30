@@ -17,6 +17,7 @@ import '../../theme.dart';
 import '../flame.dart';
 import '../toast.dart';
 import 'browser_compositor_view.dart';
+import 'browser_select_sheet.dart';
 
 /// Shared remote browser surface driven by CDP over direct WS or Noise relay.
 ///
@@ -68,6 +69,7 @@ class _BrowserPaneState extends State<BrowserPane>
 
   bool _dialogShowing = false;
   String? _handledChooserKey;
+  String? _handledSelectKey;
   String? _announcedDownloadGuid;
 
   // Unified local 120fps pinch-to-zoom & pan state (works in both Desktop and
@@ -357,6 +359,20 @@ class _BrowserPaneState extends State<BrowserPane>
       _handledChooserKey = null;
     }
 
+    // Intercepted HTML <select> dropdown menu.
+    final BrowserSelectMenu? selectMenu = store.pendingSelectMenu;
+    if (selectMenu != null) {
+      final String key = '${selectMenu.targetId}:${selectMenu.selectId}';
+      if (_handledSelectKey != key) {
+        _handledSelectKey = key;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_handleSelectMenu(store, selectMenu));
+        });
+      }
+    } else {
+      _handledSelectKey = null;
+    }
+
     // Download completion toast.
     final BrowserDownload? dl = store.latestDownload;
     if (dl != null &&
@@ -474,6 +490,20 @@ class _BrowserPaneState extends State<BrowserPane>
       store.dismissFileChooser();
       if (mounted) {
         showToast(context, 'File upload failed: $error', tone: ToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _handleSelectMenu(
+    BrowserStore store,
+    BrowserSelectMenu menu,
+  ) async {
+    try {
+      final List<int>? chosen = await showBrowserSelectSheet(context, menu);
+      await store.respondSelectMenu(chosen);
+    } on Object catch (error) {
+      if (mounted) {
+        showToast(context, 'Selection failed: $error', tone: ToastTone.error);
       }
     }
   }

@@ -1381,6 +1381,7 @@ wasted compression CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
 - `browser.input.blur {targetId: string}` → `{}`
 - `browser.dialog.handle {targetId: string, accept: boolean, promptText?: string}` → `{ok: true}`
 - `browser.fileChooser.respond {targetId: string, backendNodeId: int, uploadIds?: string[]}` → `{ok: true}` — consumes chunked `uploads.*` files
+- `browser.select.respond {targetId: string, selectId: int, selectedIndices?: int[]}` → `{ok: true}` — applies chosen option index/indices to an intercepted HTML `<select>` (omitting `selectedIndices` cancels without changing the selection)
 - `browser.attention.resolve {attentionId: string, outcome?: "done" | "cancel", note?: string}` → `{ok: true}` — resolves an active agent/Buddy handoff request and unblocks a parked `browser_request_attention` MCP call
 
 ## Notifications (daemon → all authenticated clients)
@@ -1393,6 +1394,7 @@ wasted compression CPU while keeping end-to-end ChaCha20-Poly1305 encryption.
 - `browser.inputFocus {focus: BrowserInputFocus}` (unicast to subscribed clients; password values never echoed)
 - `browser.dialog {dialog: BrowserDialog}` (unicast to subscribed clients)
 - `browser.fileChooser {chooser: BrowserFileChooser}` (unicast to subscribed clients)
+- `browser.selectMenu {menu: BrowserSelectMenu}` (unicast to subscribed clients when an HTML `<select>` dropdown is intercepted)
 - `browser.download {download: BrowserDownload}` (unicast to subscribed clients)
 - `browser.agentActivity {activity: BrowserAgentActivity}` (unicast to subscribed clients; observed passively on loopback CDP proxy)
 

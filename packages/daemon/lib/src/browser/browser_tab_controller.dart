@@ -27,6 +27,7 @@ class BrowserTabSubscriber {
     required this.onInputFocus,
     required this.onDialog,
     required this.onFileChooser,
+    this.onSelectMenu,
     required this.onDownload,
     required this.onAgentActivity,
   });
@@ -44,6 +45,7 @@ class BrowserTabSubscriber {
   final void Function(BrowserInputFocus focus) onInputFocus;
   final void Function(BrowserDialog dialog) onDialog;
   final void Function(BrowserFileChooser chooser) onFileChooser;
+  final void Function(BrowserSelectMenu menu)? onSelectMenu;
   final void Function(BrowserDownload download) onDownload;
   final void Function(BrowserAgentActivity activity) onAgentActivity;
 
@@ -142,6 +144,9 @@ class BrowserTabController {
     await _cdpCallSafe('Runtime.addBinding', <String, Object?>{
       'name': kBrowserFocusBindingName,
     });
+    await _cdpCallSafe('Runtime.addBinding', <String, Object?>{
+      'name': kBrowserSelectBindingName,
+    });
     await _cdpCallSafe(
       'Page.addScriptToEvaluateOnNewDocument',
       <String, Object?>{'source': kBrowserFocusHookScript},
@@ -237,8 +242,11 @@ class BrowserTabController {
         }
         unawaited(_refreshNavigationHistory());
       case 'Runtime.bindingCalled':
-        if (event.params['name'] == kBrowserFocusBindingName) {
+        final Object? name = event.params['name'];
+        if (name == kBrowserFocusBindingName) {
           _handleFocusBinding(event.params['payload'] as String?);
+        } else if (name == kBrowserSelectBindingName) {
+          _handleSelectBinding(event.params['payload'] as String?);
         }
       case 'Page.javascriptDialogOpening':
         final BrowserDialog dialog = BrowserDialog(
@@ -1016,6 +1024,23 @@ class BrowserTabController {
     _scheduleCrispSettle();
   }
 
+  /// Applies (or cancels) a selection on an intercepted HTML `<select>` menu.
+  Future<void> respondSelectMenu({
+    required int selectId,
+    List<int>? selectedIndices,
+  }) async {
+    final String indicesJson = selectedIndices == null
+        ? 'null'
+        : jsonEncode(selectedIndices);
+    onLog?.call('select respond id=$selectId indices=$indicesJson');
+    await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
+      'expression':
+          'typeof window.__sdResolveSelect === "function" && window.__sdResolveSelect($selectId, $indicesJson)',
+      'silent': true,
+    });
+    _scheduleCrispSettle();
+  }
+
   /// Captures a single crisp frame via `Page.captureScreenshot` and fans it
   /// out to subscribers.
   Future<BrowserFrame?> captureStillFrame({
@@ -1360,6 +1385,52 @@ class BrowserTabController {
       }
     } on FormatException {
       // Ignore malformed focus payload.
+    }
+  }
+
+  void _handleSelectBinding(String? payload) {
+    if (payload == null || payload.isEmpty) return;
+    try {
+      final Object? decoded = jsonDecode(payload);
+      if (decoded is! Map) return;
+      final Map<String, Object?> map = Map<String, Object?>.from(decoded);
+      final int? selectId = (map['selectId'] as num?)?.toInt();
+      if (selectId == null) return;
+      final List<BrowserSelectOption> options = <BrowserSelectOption>[];
+      final Object? rawOptions = map['options'];
+      if (rawOptions is List) {
+        for (final Object? rawOpt in rawOptions) {
+          if (rawOpt is! Map) continue;
+          final Map<String, Object?> opt = Map<String, Object?>.from(rawOpt);
+          final int? index = (opt['index'] as num?)?.toInt();
+          if (index == null) continue;
+          options.add(
+            BrowserSelectOption(
+              index: index,
+              label: (opt['label'] as String?) ?? '',
+              value: (opt['value'] as String?) ?? '',
+              group: opt['group'] as String?,
+              disabled: (opt['disabled'] as bool?) ?? false,
+              selected: (opt['selected'] as bool?) ?? false,
+            ),
+          );
+        }
+      }
+      final BrowserSelectMenu menu = BrowserSelectMenu(
+        targetId: targetId,
+        selectId: selectId,
+        label: map['label'] as String?,
+        multiple: (map['multiple'] as bool?) ?? false,
+        options: options,
+      );
+      onLog?.call(
+        'select opened id=$selectId label=${menu.label} multiple=${menu.multiple} options=${options.length}',
+      );
+      for (final BrowserTabSubscriber sub in _subscribers.values) {
+        sub.onSelectMenu?.call(menu);
+      }
+    } on FormatException {
+      // Ignore malformed select payload.
     }
   }
 

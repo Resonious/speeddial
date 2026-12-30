@@ -112,6 +112,38 @@ void main() {
     expect(decodedChooser.backendNodeId, 42);
     expect(decodedChooser.multiple, isTrue);
 
+    const BrowserSelectMenu selectMenu = BrowserSelectMenu(
+      targetId: 'tab-1',
+      selectId: 3,
+      label: 'Country',
+      multiple: false,
+      options: <BrowserSelectOption>[
+        BrowserSelectOption(
+          index: 0,
+          label: 'Japan',
+          value: 'JP',
+          group: 'Asia',
+          selected: true,
+        ),
+        BrowserSelectOption(
+          index: 1,
+          label: 'United States',
+          value: 'US',
+          group: 'Americas',
+          disabled: true,
+        ),
+      ],
+    );
+    final BrowserSelectMenu decodedSelect =
+        BrowserSelectMenu.fromJson(selectMenu.toJson());
+    expect(decodedSelect.selectId, 3);
+    expect(decodedSelect.label, 'Country');
+    expect(decodedSelect.multiple, isFalse);
+    expect(decodedSelect.options, hasLength(2));
+    expect(decodedSelect.options.first.group, 'Asia');
+    expect(decodedSelect.options.first.selected, isTrue);
+    expect(decodedSelect.options.last.disabled, isTrue);
+
     const BrowserDownload download = BrowserDownload(
       guid: 'dl-1',
       targetId: 'tab-1',

@@ -404,6 +404,87 @@ class BrowserFileChooser {
   };
 }
 
+/// One `<option>` inside an intercepted HTML `<select>` popup menu.
+class BrowserSelectOption {
+  const BrowserSelectOption({
+    required this.index,
+    required this.label,
+    required this.value,
+    this.group,
+    this.disabled = false,
+    this.selected = false,
+  });
+
+  final int index;
+  final String label;
+  final String value;
+  final String? group;
+  final bool disabled;
+  final bool selected;
+
+  factory BrowserSelectOption.fromJson(Map<String, Object?> json) =>
+      BrowserSelectOption(
+        index: (json['index']! as num).toInt(),
+        label: (json['label'] as String?) ?? '',
+        value: (json['value'] as String?) ?? '',
+        group: json['group'] as String?,
+        disabled: (json['disabled'] as bool?) ?? false,
+        selected: (json['selected'] as bool?) ?? false,
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'index': index,
+    'label': label,
+    'value': value,
+    if (group != null) 'group': group,
+    'disabled': disabled,
+    'selected': selected,
+  };
+}
+
+/// An intercepted HTML `<select>` dropdown menu on a browser tab, rendered
+/// natively by the client instead of Chromium's off-screen X11 popup window.
+class BrowserSelectMenu {
+  const BrowserSelectMenu({
+    required this.targetId,
+    required this.selectId,
+    this.label,
+    this.multiple = false,
+    this.options = const <BrowserSelectOption>[],
+  });
+
+  final String targetId;
+  final int selectId;
+  final String? label;
+  final bool multiple;
+  final List<BrowserSelectOption> options;
+
+  factory BrowserSelectMenu.fromJson(Map<String, Object?> json) =>
+      BrowserSelectMenu(
+        targetId: json['targetId']! as String,
+        selectId: (json['selectId']! as num).toInt(),
+        label: json['label'] as String?,
+        multiple: (json['multiple'] as bool?) ?? false,
+        options: ((json['options'] as List<Object?>?) ?? const <Object?>[])
+            .map(
+              (Object? raw) => BrowserSelectOption.fromJson(
+                Map<String, Object?>.from(raw! as Map<Object?, Object?>),
+              ),
+            )
+            .toList(growable: false),
+      );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'targetId': targetId,
+    'selectId': selectId,
+    if (label != null) 'label': label,
+    'multiple': multiple,
+    'options': <Map<String, Object?>>[
+      for (final BrowserSelectOption opt in options) opt.toJson(),
+    ],
+  };
+}
+
 /// Download progress or completion emitted by Chromium.
 class BrowserDownload {
   const BrowserDownload({
