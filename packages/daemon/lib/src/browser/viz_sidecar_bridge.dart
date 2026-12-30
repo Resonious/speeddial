@@ -348,6 +348,11 @@ class VizSidecarBridge {
         now.difference(sub.lastSentAt) < const Duration(seconds: 2)) {
       return;
     }
+    if (sub.waitingAck) {
+      onLog?.call(
+        'viz ack safety-valve triggered for client=${sub.clientId} seq=${scene.seq}',
+      );
+    }
     sub.pendingScene = null;
     sub.waitingAck = true;
     sub.lastSentAt = now;

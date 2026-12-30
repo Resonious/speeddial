@@ -4115,8 +4115,9 @@ class SpeedDialServer {
       return await action();
     } on DaemonError {
       rethrow;
-    } on Object catch (error) {
-      stderr.writeln('[browser] RPC error: $error');
+    } on Object catch (error, stack) {
+      final String topFrame = stack.toString().split('\n').first.trim();
+      stderr.writeln('[browser] RPC error: $error ($topFrame)');
       throw DaemonError(-32010, '$error');
     }
   }

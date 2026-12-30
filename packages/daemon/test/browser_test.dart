@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:speeddial_daemon/src/browser/browser_service.dart';
+import 'package:speeddial_daemon/src/browser/browser_trace_log.dart';
 import 'package:speeddial_daemon/src/engine/session_engine.dart';
 import 'package:speeddial_daemon/src/mcp/built_in_mcp_server.dart';
 import 'package:speeddial_daemon/src/providers/provider_registry.dart';
@@ -1110,5 +1111,28 @@ void main() {
     expect(reattached, isNotNull);
     expect(reattached!.debugPort, fakeCdp.port);
     expect(reattached.browserWebSocketUrl, fakeCdp.browserWsUri);
+  });
+
+  test('BrowserTraceLog rotates at maxBytes and stays strictly disk-bounded', () {
+    final String path = '${tempDir.path}/trace/browser.log';
+    final List<String> mirrored = <String>[];
+    final BrowserTraceLog log = BrowserTraceLog(
+      logPath: path,
+      maxBytes: 512,
+      onLine: mirrored.add,
+    );
+    for (int i = 0; i < 60; i++) {
+      log.log('input', 'event-$i ${'x' * 40}');
+    }
+    log.close();
+
+    final File active = File(path);
+    final File backup = File(log.backupPath);
+    expect(active.existsSync(), isTrue);
+    expect(backup.existsSync(), isTrue);
+    expect(active.lengthSync(), lessThanOrEqualTo(512));
+    expect(backup.lengthSync(), lessThanOrEqualTo(512));
+    expect(active.lengthSync() + backup.lengthSync(), lessThanOrEqualTo(1024));
+    expect(mirrored, hasLength(60));
   });
 }

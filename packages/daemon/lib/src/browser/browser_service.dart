@@ -13,6 +13,7 @@ import 'package:uuid/uuid.dart';
 import '../executable_lookup.dart';
 import '../paths.dart';
 import 'browser_tab_controller.dart';
+import 'browser_trace_log.dart';
 import 'cdp_client.dart';
 import 'cdp_lazy_proxy.dart';
 import 'viz_browser_installer.dart';
@@ -63,8 +64,24 @@ class BrowserService {
     this.settleDelay = const Duration(milliseconds: 150),
     this.onLog,
   }) : _dataDir = dataDir ?? _defaultBrowserDataDir(),
-       _launcher = launcher ?? _launchSystemChromium,
+       _customLauncher = launcher,
        _cdpConnector = cdpConnector { // ignore: prefer_initializing_formals
+    _trace = BrowserTraceLog(
+      logPath: p.join(_dataDir, 'browser.log'),
+      onLine: onLog,
+    );
+    _launcher =
+        _customLauncher ??
+        ({
+          required String executable,
+          required String userDataDir,
+          required bool headless,
+        }) => _launchSystemChromium(
+          executable: executable,
+          userDataDir: userDataDir,
+          headless: headless,
+          onLog: (String msg) => _trace.log('launch', msg),
+        );
     _executable = resolveChromiumExecutable(
       override: executableOverride,
       extraEnvironment: environmentProvider?.call(),
@@ -80,11 +97,16 @@ class BrowserService {
   final bool headless;
   final String? executableOverride;
   final Map<String, String> Function()? environmentProvider;
-  final BrowserLauncher _launcher;
+  final BrowserLauncher? _customLauncher;
+  late final BrowserLauncher _launcher;
+  late final BrowserTraceLog _trace;
   final CdpWebSocketConnector? _cdpConnector;
   final Duration settleDelay;
   final void Function(String message)? onLog;
   final Uuid _uuid = const Uuid();
+
+  /// Path to the rotating browser diagnostic log (`<dataDir>/browser.log`).
+  String get traceLogPath => _trace.logPath;
 
   late final CdpLazyProxy _proxy;
   String? _executable;
@@ -309,6 +331,10 @@ class BrowserService {
     double? deviceScaleFactor,
   }) async {
     await ensureRunning();
+    _trace.log(
+      'viewport',
+      'target=$targetId mode=${mode.name} ${width ?? '-'}x${height ?? '-'}@${deviceScaleFactor ?? '-'}',
+    );
     final BrowserTabController tab = _requireTab(targetId);
     return tab.setViewport(
       mode: mode,
@@ -351,6 +377,10 @@ class BrowserService {
     await ensureRunning();
     final VizSidecarBridge? bridge = _launched?.vizBridge;
     if (bridge == null || bridge.isDisposed) {
+      _trace.log(
+        'sub',
+        'screencast fallback client=${subscriber.clientId} target=$targetId vizActive=false',
+      );
       final ({BrowserTab tab, BrowserFrame? frame}) fallback = await subscribe(
         targetId: targetId,
         subscriber: subscriber,
@@ -359,6 +389,10 @@ class BrowserService {
     }
 
     final BrowserTabController tab = _requireTab(targetId);
+    _trace.log(
+      'sub',
+      'compositor client=${subscriber.clientId} target=$targetId vizActive=true',
+    );
     try {
       await _cdp!.call(
         'Target.activateTarget',
@@ -535,9 +569,14 @@ class BrowserService {
     try {
       return await action(tab);
     } on Object catch (error) {
+      _trace.log(
+        'rpc-err',
+        'target=$targetId session=${tab.sessionId} error=$error',
+      );
       if (!_isDetachedSessionError(error) || _cdp == null || _cdp!.isClosed) {
         rethrow;
       }
+      _trace.log('reattach', 'reattaching detached target=$targetId');
       final BrowserTab prev = tab.tab;
       final List<BrowserTabSubscriber> prevSubs = tab.subscribers;
       await _removeTab(targetId);
@@ -687,6 +726,7 @@ class BrowserService {
     _attentions.clear();
     await stop();
     await _proxy.close();
+    _trace.close();
     if (!_statusController.isClosed) {
       await _statusController.close();
     }
@@ -739,7 +779,7 @@ class BrowserService {
     unawaited(
       cdp.done.then((_) {
         if (identical(_cdp, cdp) && !_disposed) {
-          onLog?.call('Shared Chromium CDP connection closed');
+          _trace.log('cdp', 'Shared Chromium CDP connection closed');
           unawaited(stop());
         }
       }),
@@ -823,6 +863,11 @@ class BrowserService {
       windowHeightInset: () => _windowHeightInset ?? 0,
       settleDelay: settleDelay,
       onTabChanged: (_) => _emitStatus(),
+      onLog: (String msg) => _trace.log('tab:$targetId', msg),
+    );
+    _trace.log(
+      'target',
+      'attached target=$targetId session=$sessionId url=${url ?? "about:blank"}',
     );
     _tabsByTargetId[targetId] = controller;
     _tabsBySessionId[sessionId] = controller;
@@ -909,6 +954,7 @@ class BrowserService {
       case 'Target.targetDestroyed':
         final String? id = event.params['targetId'] as String?;
         if (id != null) {
+          _trace.log('target', 'destroyed target=$id');
           unawaited(_removeTab(id));
         }
       case 'Target.detachedFromTarget':
@@ -916,6 +962,10 @@ class BrowserService {
         final String? detachedTid =
             (event.params['targetId'] as String?) ??
             (detachedSid != null ? _tabsBySessionId[detachedSid]?.targetId : null);
+        _trace.log(
+          'target',
+          'detachedFromTarget target=$detachedTid session=$detachedSid',
+        );
         if (detachedTid != null && _tabsByTargetId.containsKey(detachedTid)) {
           final BrowserTabController oldTab = _tabsByTargetId[detachedTid]!;
           final BrowserTab prev = oldTab.tab;
@@ -1391,6 +1441,7 @@ class BrowserService {
     required String executable,
     required String userDataDir,
     required bool headless,
+    void Function(String message)? onLog,
   }) async {
     final VizBrowserInstallation? vizInstall = Platform.isLinux
         ? resolveInstalledVizBrowser()
@@ -1398,6 +1449,9 @@ class BrowserService {
     final bool useVizSidecar =
         vizInstall != null &&
         p.canonicalize(vizInstall.chromePath) == p.canonicalize(executable);
+    onLog?.call(
+      'starting exe=$executable viz=$useVizSidecar headless=$headless profile=$userDataDir',
+    );
 
     // Reattach if a live Chromium with CDP is already running on this profile
     // (when launching viz-chrome, gracefully shut down any orphaned prior
@@ -1407,11 +1461,17 @@ class BrowserService {
       userDataDir,
     );
     if (existing != null) {
-      if (!useVizSidecar) return existing;
+      if (!useVizSidecar) {
+        onLog?.call('reattached existing Chrome on port ${existing.debugPort}');
+        return existing;
+      }
+      onLog?.call(
+        'closing orphaned Chrome on port ${existing.debugPort} before viz launch',
+      );
       try {
         await existing.stop();
-      } on Object {
-        // Best-effort shutdown of orphaned prior Chromium.
+      } on Object catch (error) {
+        onLog?.call('failed closing orphaned Chrome: $error');
       }
       final DateTime waitUntil = DateTime.now().add(
         const Duration(seconds: 2),
@@ -1428,6 +1488,7 @@ class BrowserService {
     if (useVizSidecar) {
       vizBridge = await VizSidecarBridge.start(
         sidecarExecutable: vizInstall.sidecarPath,
+        onLog: onLog,
       );
     }
 
@@ -1488,6 +1549,7 @@ class BrowserService {
     int? earlyExitCode;
     final Future<void> exitFuture = process.exitCode.then((int code) async {
       earlyExitCode = code;
+      onLog?.call('Chromium exited code=$code');
       if (!wsReady.isCompleted) {
         wsReady.completeError(
           DaemonError(
@@ -1522,6 +1584,7 @@ class BrowserService {
       // If Chrome exited with code 0 because an existing instance handled the
       // singleton handoff, try reattaching to its DevToolsActivePort once.
       if (earlyExitCode == 0) {
+        onLog?.call('Chromium exited 0 (singleton handoff); reattaching');
         final LaunchedBrowser? reattached = await tryConnectExistingProfile(
           userDataDir,
         );
@@ -1529,6 +1592,10 @@ class BrowserService {
       }
       rethrow;
     }
+
+    onLog?.call(
+      'Chromium ready port=${wsUri.port} display=${virtualDisplay?.display ?? "none"} viz=${vizBridge != null}',
+    );
 
     return LaunchedBrowser(
       debugPort: wsUri.port,

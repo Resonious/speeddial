@@ -63,6 +63,7 @@ class BrowserTabController {
     required this.onTabChanged,
     int Function()? windowHeightInset,
     this.settleDelay = const Duration(milliseconds: 150),
+    this.onLog,
   }) : _cdp = cdp, // ignore: prefer_initializing_formals
        _tab = initialTab,
        _windowHeightInset = windowHeightInset ?? _zeroInset;
@@ -75,6 +76,7 @@ class BrowserTabController {
   final void Function(BrowserTab tab) onTabChanged;
   final int Function() _windowHeightInset;
   final Duration settleDelay;
+  final void Function(String message)? onLog;
 
   final Map<String, BrowserTabSubscriber> _subscribers =
       <String, BrowserTabSubscriber>{};
@@ -503,6 +505,44 @@ class BrowserTabController {
     int clickCount = 1,
     int modifiers = 0,
   }) async {
+    final Stopwatch sw = Stopwatch()..start();
+    if (kind != 'move' && kind != 'wheel') {
+      onLog?.call(
+        'pointer kind=$kind pos=(${x.toStringAsFixed(1)},${y.toStringAsFixed(1)}) mode=${_tab.viewportMode.name}',
+      );
+    }
+    try {
+      await _dispatchPointerImpl(
+        kind: kind,
+        x: x,
+        y: y,
+        deltaX: deltaX,
+        deltaY: deltaY,
+        button: button,
+        clickCount: clickCount,
+        modifiers: modifiers,
+      );
+      if (kind != 'move' && kind != 'wheel') {
+        onLog?.call('pointer kind=$kind ok in ${sw.elapsedMilliseconds}ms');
+      }
+    } on Object catch (error) {
+      onLog?.call(
+        'pointer kind=$kind FAILED after ${sw.elapsedMilliseconds}ms: $error',
+      );
+      rethrow;
+    }
+  }
+
+  Future<void> _dispatchPointerImpl({
+    required String kind,
+    required double x,
+    required double y,
+    double deltaX = 0,
+    double deltaY = 0,
+    String button = 'left',
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
     switch (kind) {
       case 'tap':
         if (_tab.viewportMode == BrowserViewportMode.mobile) {
@@ -695,6 +735,36 @@ class BrowserTabController {
   }
 
   Future<void> _insertTextLocked(String text, {bool replaceAll = false}) async {
+    final Stopwatch sw = Stopwatch()..start();
+    final bool isPassword = _lastFocus?.inputType == 'password';
+    final ({String? active, bool hasFocus, int? valLen}) before =
+        await _inspectActiveElement(isPassword: isPassword);
+    final bool ascii = _isPrintableAscii(text);
+    onLog?.call(
+      'insertText start len=${text.length} replaceAll=$replaceAll ascii=$ascii '
+      'active=${before.active} hasFocus=${before.hasFocus} beforeLen=${before.valLen}',
+    );
+    try {
+      await _insertTextBody(text, replaceAll: replaceAll, ascii: ascii);
+      final ({String? active, bool hasFocus, int? valLen}) after =
+          await _inspectActiveElement(isPassword: isPassword);
+      onLog?.call(
+        'insertText ok in ${sw.elapsedMilliseconds}ms '
+        'active=${after.active} afterLen=${after.valLen}',
+      );
+    } on Object catch (error) {
+      onLog?.call(
+        'insertText FAILED after ${sw.elapsedMilliseconds}ms: $error',
+      );
+      rethrow;
+    }
+  }
+
+  Future<void> _insertTextBody(
+    String text, {
+    required bool replaceAll,
+    required bool ascii,
+  }) async {
     if (replaceAll) {
       await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
         'expression': '''
@@ -743,7 +813,7 @@ class BrowserTabController {
       }
     }
     if (text.isNotEmpty) {
-      if (_isPrintableAscii(text)) {
+      if (ascii) {
         // Dispatching keyDown(text) + keyUp per character routes through
         // Blink's direct keyboard pipeline (never blocked by Aura/X11 IME
         // focus quirks that can silently drop Input.insertText) and fires
@@ -785,6 +855,9 @@ class BrowserTabController {
         if (beforeVal != null) {
           final String? afterVal = await _readActiveEditableValue();
           if (afterVal == beforeVal) {
+            onLog?.call(
+              'insertText cdp Input.insertText made no change; falling back to execCommand',
+            );
             final String encoded = jsonEncode(text);
             await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
               'expression': '''
@@ -807,6 +880,50 @@ class BrowserTabController {
       }
     }
     _scheduleCrispSettle();
+  }
+
+  Future<({String? active, bool hasFocus, int? valLen})> _inspectActiveElement({
+    required bool isPassword,
+  }) async {
+    final Map<String, Object?> res = await _cdpCallSafeResult(
+      'Runtime.evaluate',
+      <String, Object?>{
+        'expression': '''
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  const tag = el ? (el.tagName + (el.id ? '#' + el.id : '') + (el.type ? '[' + el.type + ']' : '')) : 'null';
+  const isPw = ${isPassword ? 'true' : 'false'} || (el && el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password');
+  let valLen = null;
+  if (!isPw && el) {
+    if (typeof el.value === 'string') valLen = el.value.length;
+    else if (el.isContentEditable) valLen = (el.innerText || el.textContent || '').length;
+  }
+  return JSON.stringify({ active: tag, hasFocus: document.hasFocus(), valLen });
+})()
+''',
+        'returnByValue': true,
+        'silent': true,
+      },
+    );
+    final Object? result = res['result'];
+    if (result is Map && result['value'] is String) {
+      try {
+        final Object? decoded = jsonDecode(result['value']! as String);
+        if (decoded is Map) {
+          return (
+            active: decoded['active'] as String?,
+            hasFocus: (decoded['hasFocus'] as bool?) ?? false,
+            valLen: (decoded['valLen'] as num?)?.toInt(),
+          );
+        }
+      } on FormatException {
+        // Ignore.
+      }
+    }
+    return (active: null, hasFocus: false, valLen: null);
   }
 
   Future<String?> _readActiveEditableValue() async {
@@ -1212,6 +1329,10 @@ class BrowserTabController {
             : (map['selectionEnd'] as num?)?.toInt(),
       );
       _lastFocus = focus;
+      onLog?.call(
+        'focus focused=${focus.focused} type=${focus.inputType} ac=${focus.autocomplete} '
+        'valLen=${isPassword ? "[redacted]" : focus.value.length}',
+      );
       for (final BrowserTabSubscriber sub in _subscribers.values) {
         sub.onInputFocus(focus);
       }
