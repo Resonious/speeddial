@@ -94,9 +94,7 @@ class VizSidecarBridge {
       process.stderr
           .transform(utf8.decoder)
           .transform(const LineSplitter())
-          .listen((String line) {
-            onLog?.call(line);
-          })
+          .listen(bridge.logSidecarLine)
           .asFuture<void>()
           .catchError((Object _) {}),
     );
@@ -133,6 +131,10 @@ class VizSidecarBridge {
   }
 
   static const int _kMaxCachedTiles = 300;
+  static const Duration _kFrameLogInterval = Duration(seconds: 2);
+  static final RegExp _kSidecarFramePattern = RegExp(
+    r'\[viz-sidecar\] frame=(\d+)\b.*?\bcontent=(\S+)',
+  );
 
   final String vizSocketPath;
   final String outSocketPath;
@@ -143,6 +145,8 @@ class VizSidecarBridge {
   Socket? _outSocket;
   StreamSubscription<String>? _lineSub;
   void Function(String message)? _testControlSink;
+  DateTime _lastFrameLogAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _lastFrameContentSpec;
 
   final Map<String, VizCompositorSubscriber> _subscribers =
       <String, VizCompositorSubscriber>{};
@@ -151,6 +155,30 @@ class VizSidecarBridge {
   BrowserSceneCommit? _latestScene;
   String? _activeTargetId;
   bool _disposed = false;
+
+  /// Forwards a `speeddial-viz-sidecar` stderr line to [onLog], throttling
+  /// repetitive per-frame lines during 60Hz animations so diagnostic logs stay
+  /// readable while always keeping startup, connection, error, and resize lines.
+  void logSidecarLine(String line, {DateTime? now}) {
+    final void Function(String message)? sink = onLog;
+    if (sink == null) return;
+    final RegExpMatch? match = _kSidecarFramePattern.firstMatch(line);
+    if (match == null) {
+      sink(line);
+      return;
+    }
+    final int frameSeq = int.tryParse(match.group(1)!) ?? 0;
+    final String contentSpec = match.group(2)!;
+    final DateTime ts = now ?? DateTime.now();
+    final bool contentChanged = contentSpec != _lastFrameContentSpec;
+    if (frameSeq <= 5 ||
+        contentChanged ||
+        ts.difference(_lastFrameLogAt) >= _kFrameLogInterval) {
+      _lastFrameLogAt = ts;
+      _lastFrameContentSpec = contentSpec;
+      sink(line);
+    }
+  }
 
   bool get isDisposed => _disposed;
   bool get hasSubscribers => _subscribers.isNotEmpty;

@@ -222,4 +222,38 @@ void main() {
       tmp.deleteSync(recursive: true);
     }
   });
+
+  test('VizSidecarBridge throttles repetitive 60Hz frame logs while keeping lifecycle and resize lines', () async {
+    final StreamController<String> lines = StreamController<String>();
+    final List<String> logged = <String>[];
+    final VizSidecarBridge bridge = VizSidecarBridge.forTesting(
+      jsonlLines: lines.stream,
+      onLog: logged.add,
+    );
+    final DateTime t0 = DateTime.utc(2026, 12, 30, 15, 44, 0);
+
+    // Non-frame lifecycle lines always pass through.
+    bridge.logSidecarLine('[viz-sidecar] Chromium viz connection #1 accepted', now: t0);
+    // Early frames (<=5) always pass through.
+    bridge.logSidecarLine('[viz-sidecar] frame=1 conn=#1 content=822x1402@2x tiles_sent=1', now: t0);
+    bridge.logSidecarLine('[viz-sidecar] frame=5 conn=#1 content=822x1402@2x tiles_sent=1', now: t0);
+    // Rapid 60Hz frames with same content size are throttled within 2s.
+    bridge.logSidecarLine('[viz-sidecar] frame=6 conn=#1 content=822x1402@2x tiles_sent=1', now: t0.add(const Duration(milliseconds: 16)));
+    bridge.logSidecarLine('[viz-sidecar] frame=7 conn=#1 content=822x1402@2x tiles_sent=1', now: t0.add(const Duration(milliseconds: 500)));
+    // Content dimension change logs immediately.
+    bridge.logSidecarLine('[viz-sidecar] frame=8 conn=#1 content=2560x1600@2x tiles_sent=10', now: t0.add(const Duration(milliseconds: 600)));
+    // Next frame within 2s at new size is throttled; after 2s logs again.
+    bridge.logSidecarLine('[viz-sidecar] frame=9 conn=#1 content=2560x1600@2x tiles_sent=1', now: t0.add(const Duration(milliseconds: 1200)));
+    bridge.logSidecarLine('[viz-sidecar] frame=120 conn=#1 content=2560x1600@2x tiles_sent=1', now: t0.add(const Duration(milliseconds: 2700)));
+
+    expect(logged, hasLength(5));
+    expect(logged[0], contains('connection #1 accepted'));
+    expect(logged[1], contains('frame=1 '));
+    expect(logged[2], contains('frame=5 '));
+    expect(logged[3], contains('content=2560x1600@2x'));
+    expect(logged[4], contains('frame=120 '));
+
+    await bridge.dispose();
+    await lines.close();
+  });
 }

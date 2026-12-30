@@ -1135,4 +1135,28 @@ void main() {
     expect(active.lengthSync() + backup.lengthSync(), lessThanOrEqualTo(1024));
     expect(mirrored, hasLength(60));
   });
+
+  test('tab initialization suppresses native Chrome WebAuthn modal via CDP', () async {
+    await browser.ensureRunning();
+    expect(
+      fakeCdp.commands.any(
+        (c) => c.method == 'WebAuthn.enable' && c.params['enableUI'] == false,
+      ),
+      isTrue,
+    );
+    expect(
+      fakeCdp.commands.any((c) {
+        if (c.method != 'WebAuthn.addVirtualAuthenticator') return false;
+        final Object? opts = c.params['options'];
+        if (opts is! Map) return false;
+        return opts['protocol'] == 'ctap2' &&
+            opts['transport'] == 'usb' &&
+            opts['hasResidentKey'] == false &&
+            opts['hasUserVerification'] == true &&
+            opts['isUserVerified'] == false &&
+            opts['automaticPresenceSimulation'] == true;
+      }),
+      isTrue,
+    );
+  });
 }

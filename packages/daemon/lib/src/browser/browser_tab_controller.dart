@@ -117,6 +117,28 @@ class BrowserTabController {
     await _cdpCallSafe('Page.setInterceptFileChooserDialog', <String, Object?>{
       'enabled': true,
     });
+    // Suppress unreachable native Chrome Views WebAuthn / Security Key modal
+    // dialogs that dim and freeze the tab over CDP. Attaching an empty,
+    // unverified CTAP2 USB virtual authenticator makes `navigator.credentials`
+    // reject cleanly with `NotAllowedError` (~1ms, native code intact) so 2FA
+    // flows like Google Sign-In immediately allow "Try another way" (Google
+    // Prompt / Authenticator / SMS) instead of trapping the remote viewer.
+    await _cdpCallSafe('WebAuthn.enable', const <String, Object?>{
+      'enableUI': false,
+    });
+    await _cdpCallSafe(
+      'WebAuthn.addVirtualAuthenticator',
+      const <String, Object?>{
+        'options': <String, Object?>{
+          'protocol': 'ctap2',
+          'transport': 'usb',
+          'hasResidentKey': false,
+          'hasUserVerification': true,
+          'isUserVerified': false,
+          'automaticPresenceSimulation': true,
+        },
+      },
+    );
     await _cdpCallSafe('Runtime.addBinding', <String, Object?>{
       'name': kBrowserFocusBindingName,
     });
