@@ -52,6 +52,9 @@ class _BrowserPaneState extends State<BrowserPane>
   bool _requestKeyboardOnNextFocus = false;
   BrowserInputFocus? _lastVisibleFocus;
   String _imeBaseline = '';
+  String _lastObservedImeText = '';
+  bool _suppressImeControllerListener = false;
+  BrowserStore? _boundStore;
   String? _lastSyncedFocusType;
   String? _lastSyncedFocusPlaceholder;
   String? _lastSyncedFocusAutocomplete;
@@ -106,7 +109,42 @@ class _BrowserPaneState extends State<BrowserPane>
   final ValueNotifier<Offset?> _ripplePagePoint = ValueNotifier<Offset?>(null);
 
   @override
+  void initState() {
+    super.initState();
+    _imeController.addListener(_onImeControllerChanged);
+  }
+
+  void _onImeControllerChanged() {
+    if (_suppressImeControllerListener) return;
+    final String text = _imeController.text;
+    if (text == _lastObservedImeText) return;
+    _lastObservedImeText = text;
+    final BrowserStore? store = _boundStore;
+    if (store != null) {
+      _queueImeText(store, text);
+    }
+  }
+
+  void _setImeControllerText(String text) {
+    _suppressImeControllerListener = true;
+    try {
+      _lastObservedImeText = text;
+      if (text.isEmpty) {
+        _imeController.clear();
+      } else if (_imeController.text != text) {
+        _imeController.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      }
+    } finally {
+      _suppressImeControllerListener = false;
+    }
+  }
+
+  @override
   void dispose() {
+    _imeController.removeListener(_onImeControllerChanged);
     _scrollFlushTimer?.cancel();
     _mouseMoveFlushTimer?.cancel();
     _imeRetryTimer?.cancel();
@@ -139,7 +177,15 @@ class _BrowserPaneState extends State<BrowserPane>
     );
   }
 
-  void _syncFromStore(BrowserStore store, {required bool reduceMotion}) {
+  void _syncFromStore(
+    BrowserStore store, {
+    required bool reduceMotion,
+    required bool offline,
+  }) {
+    _boundStore = store;
+    if (!offline && _pendingImeText != null && _imeFlushFuture == null) {
+      unawaited(_flushImeQueue(store));
+    }
     if (store.activeTargetId != _lastActiveTargetId) {
       _lastActiveTargetId = store.activeTargetId;
       _zoomScale = 1.0;
@@ -197,7 +243,7 @@ class _BrowserPaneState extends State<BrowserPane>
           _imeRetryTimer?.cancel();
           _imeReconcileTimer?.cancel();
           _imeBaseline = '';
-          _imeController.clear();
+          _setImeControllerText('');
         }
       } else if (shouldSyncValue ||
           (!_imeFocus.hasFocus &&
@@ -211,19 +257,20 @@ class _BrowserPaneState extends State<BrowserPane>
         _imeRetryTimer?.cancel();
         _imeReconcileTimer?.cancel();
         _imeBaseline = focus.value;
-        if (_imeController.text != focus.value) {
-          _imeController.value = TextEditingValue(
-            text: focus.value,
-            selection: TextSelection.collapsed(offset: focus.value.length),
-          );
-        }
+        _setImeControllerText(focus.value);
       } else if (_imeFocus.hasFocus &&
+          !offline &&
           !recentlyEditedLocally &&
           focus.value != _imeController.text) {
         // Remote value disagrees with local IME bar after all in-flight edits
         // settled (e.g. dropped edit, autofill/suggestion mismatch, or caret
-        // drift). Automatically heal on non-OTP inputs once per mismatch pair.
-        _scheduleImeReconcile(store, delay: const Duration(milliseconds: 120));
+        // drift). Automatically heal on non-OTP inputs without resetting an
+        // already-armed timer on every 60fps scene frame.
+        _scheduleImeReconcile(
+          store,
+          delay: const Duration(milliseconds: 120),
+          resetIfActive: false,
+        );
       }
       // Request mobile keyboard ONLY when focus newly lands on a remote input
       // (or after tapping the viewport) — never re-open on every video frame
@@ -470,6 +517,7 @@ class _BrowserPaneState extends State<BrowserPane>
   }
 
   void _queueImeText(BrowserStore store, String text) {
+    _lastObservedImeText = text;
     _syncNextRemoteFocus = false;
     _lastReconciledSignature = null;
     _imeRetryTimer?.cancel();
@@ -482,7 +530,11 @@ class _BrowserPaneState extends State<BrowserPane>
   void _scheduleImeReconcile(
     BrowserStore store, {
     Duration delay = const Duration(milliseconds: 500),
+    bool resetIfActive = true,
   }) {
+    if (!resetIfActive && (_imeReconcileTimer?.isActive ?? false)) {
+      return;
+    }
     _imeReconcileTimer?.cancel();
     _imeReconcileTimer = Timer(delay, () {
       _imeReconcileTimer = null;
@@ -511,7 +563,12 @@ class _BrowserPaneState extends State<BrowserPane>
                 _lastLocalImeEditAt = DateTime.now();
               }
             })
-            .catchError((Object _) {}),
+            .catchError((Object _) {
+              // Allow retry on reconnect / next focus update.
+              if (mounted && _lastReconciledSignature == sig) {
+                _lastReconciledSignature = null;
+              }
+            }),
       );
     });
   }
@@ -727,10 +784,7 @@ class _BrowserPaneState extends State<BrowserPane>
           _imeFocus.hasFocus ||
           (store.inputFocus?.focused ?? false)) {
         final String next = '${_imeController.text}$text';
-        _imeController.value = TextEditingValue(
-          text: next,
-          selection: TextSelection.collapsed(offset: next.length),
-        );
+        _setImeControllerText(next);
         _queueImeText(store, next);
       } else {
         await store.insertText(text);
@@ -850,12 +904,12 @@ class _BrowserPaneState extends State<BrowserPane>
         _imeFocus,
       ]),
       builder: (BuildContext context, Widget? _) {
-        _syncFromStore(store, reduceMotion: reduceMotion);
-        final BrowserStatus? status = store.statusFor(widget.daemonId);
-        final BrowserTab? tab = store.activeTab;
         final bool offline = data.connections
             .statusOf(widget.daemonId)
             .outOfReach;
+        _syncFromStore(store, reduceMotion: reduceMotion, offline: offline);
+        final BrowserStatus? status = store.statusFor(widget.daemonId);
+        final BrowserTab? tab = store.activeTab;
         final BrowserAttention? attention = status?.attention;
         // The bottom IME bar is only needed on mobile touch layouts; desktop /
         // laptop users type directly into the focused page via hardware keys.
@@ -913,7 +967,11 @@ class _BrowserPaneState extends State<BrowserPane>
                     controller: _imeController,
                     focusNode: _imeFocus,
                     inputFocus: store.inputFocus ?? _lastVisibleFocus,
-                    onChanged: (String text) => _queueImeText(store, text),
+                    onChanged: (String text) {
+                      if (text != _lastObservedImeText) {
+                        _queueImeText(store, text);
+                      }
+                    },
                     onSubmit: () {
                       unawaited(
                         _flushImeQueue(store).then((_) async {

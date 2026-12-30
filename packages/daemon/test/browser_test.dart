@@ -337,11 +337,29 @@ void main() {
       'text': 'hello@example.com',
       'replaceAll': true,
     });
+    final String typedEmail = fakeCdp.commands
+        .where(
+          (c) =>
+              c.method == 'Input.dispatchKeyEvent' &&
+              c.params['type'] == 'keyDown' &&
+              c.params['text'] is String,
+        )
+        .map((c) => c.params['text']! as String)
+        .join();
+    expect(typedEmail, 'hello@example.com');
+
+    // Non-ASCII text falls back to CDP Input.insertText.
+    fakeCdp.commands.clear();
+    await client.peer.call('browser.input.insertText', <String, Object?>{
+      'targetId': 'target-1',
+      'text': '日本語@example.com',
+      'replaceAll': true,
+    });
     expect(
       fakeCdp.commands.any(
         (c) =>
             c.method == 'Input.insertText' &&
-            c.params['text'] == 'hello@example.com',
+            c.params['text'] == '日本語@example.com',
       ),
       isTrue,
     );
@@ -911,12 +929,12 @@ void main() {
       await Future.wait(<Future<Object?>>[
         client.peer.call('browser.input.insertText', <String, Object?>{
           'targetId': 'target-1',
-          'text': 'hell',
+          'text': '日本語',
           'replaceAll': true,
         }),
         client.peer.call('browser.input.insertText', <String, Object?>{
           'targetId': 'target-1',
-          'text': 'hel',
+          'text': '日本',
           'replaceAll': true,
         }),
         client.peer.call('browser.input.insertText', <String, Object?>{
@@ -946,12 +964,14 @@ void main() {
           })
           .toList();
 
-      // Strict alternating select -> write order (never select, select, insert, insert!).
+      // Strict serialized select -> Backspace -> write order (never interleaved!).
       expect(seq, equals(<String>[
         'select',
-        'insert:hell',
+        'key:Backspace',
+        'insert:日本語',
         'select',
-        'insert:hel',
+        'key:Backspace',
+        'insert:日本',
         'select',
         'key:Backspace',
       ]));

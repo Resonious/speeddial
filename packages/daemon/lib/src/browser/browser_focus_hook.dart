@@ -99,5 +99,7 @@ const String kBrowserFocusHookScript = r'''
   document.addEventListener('focusin', () => report(0), true);
   document.addEventListener('focusout', () => report(150), true);
   document.addEventListener('input', () => report(60), true);
+  document.addEventListener('change', () => report(0), true);
+  if (deepActiveElement(document)) report(0);
 })();
 ''';

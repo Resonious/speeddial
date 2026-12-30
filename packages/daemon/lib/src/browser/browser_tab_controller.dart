@@ -683,8 +683,8 @@ class BrowserTabController {
     return done.future;
   }
 
-  static bool _isShortPrintableAscii(String text) {
-    if (text.isEmpty || text.length > 16) return false;
+  static bool _isPrintableAscii(String text, {int maxLength = 256}) {
+    if (text.isEmpty || text.length > maxLength) return false;
     for (int i = 0; i < text.length; i++) {
       final int cu = text.codeUnitAt(i);
       if (cu < 0x20 || cu > 0x7E) return false;
@@ -723,50 +723,118 @@ class BrowserTabController {
 ''',
         'silent': true,
       });
+      await _cdp.call('Input.dispatchKeyEvent', const <String, Object?>{
+        'type': 'rawKeyDown',
+        'key': 'Backspace',
+        'code': 'Backspace',
+        'windowsVirtualKeyCode': 8,
+      }, sessionId);
+      await _cdp.call('Input.dispatchKeyEvent', const <String, Object?>{
+        'type': 'keyUp',
+        'key': 'Backspace',
+        'code': 'Backspace',
+        'windowsVirtualKeyCode': 8,
+      }, sessionId);
       if (text.isEmpty) {
-        await _cdp.call('Input.dispatchKeyEvent', const <String, Object?>{
-          'type': 'rawKeyDown',
-          'key': 'Backspace',
-          'code': 'Backspace',
-          'windowsVirtualKeyCode': 8,
-        }, sessionId);
-        await _cdp.call('Input.dispatchKeyEvent', const <String, Object?>{
-          'type': 'keyUp',
-          'key': 'Backspace',
-          'code': 'Backspace',
-          'windowsVirtualKeyCode': 8,
-        }, sessionId);
         _scheduleCrispSettle();
         return;
       }
     }
     if (text.isNotEmpty) {
-      if (!replaceAll && _isShortPrintableAscii(text)) {
-        // Dispatching keyDown(text) + keyUp per character fires keydown,
-        // keypress, beforeinput, input, and keyup — making 6-box OTP inputs
-        // (both single-digit typing and 6-digit autofill/paste) and keydown-
-        // driven React components work seamlessly.
-        for (int i = 0; i < text.length; i++) {
-          final String ch = text[i];
-          await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
-            'type': 'keyDown',
-            'key': ch,
-            'text': ch,
-          }, sessionId);
-          await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
-            'type': 'keyUp',
-            'key': ch,
-          }, sessionId);
+      if (_isPrintableAscii(text)) {
+        // Dispatching keyDown(text) + keyUp per character routes through
+        // Blink's direct keyboard pipeline (never blocked by Aura/X11 IME
+        // focus quirks that can silently drop Input.insertText) and fires
+        // keydown, keypress, beforeinput, input, and keyup — making 6-box OTP
+        // inputs, autofill suggestions, and keydown-driven React/Google forms
+        // work reliably. Pipeline in chunks over the ordered CDP socket.
+        const int chunkChars = 16;
+        for (int start = 0; start < text.length; start += chunkChars) {
+          final int end = math.min(text.length, start + chunkChars);
+          final List<Future<Object?>> batch = <Future<Object?>>[];
+          for (int i = start; i < end; i++) {
+            final String ch = text[i];
+            batch.add(
+              _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+                'type': 'keyDown',
+                'key': ch,
+                'text': ch,
+              }, sessionId),
+            );
+            batch.add(
+              _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+                'type': 'keyUp',
+                'key': ch,
+              }, sessionId),
+            );
+          }
+          await Future.wait<Object?>(batch);
         }
       } else {
+        final String? beforeVal = await _readActiveEditableValue();
         await _cdp.call(
           'Input.insertText',
           <String, Object?>{'text': text},
           sessionId,
         );
+        // On some Linux Ozone/Xvfb builds, Input.insertText can be silently
+        // ignored if Chromium's TextInputClient lacks OS window focus. Verify
+        // and fall back to document.execCommand('insertText') when unchanged.
+        if (beforeVal != null) {
+          final String? afterVal = await _readActiveEditableValue();
+          if (afterVal == beforeVal) {
+            final String encoded = jsonEncode(text);
+            await _cdpCallSafe('Runtime.evaluate', <String, Object?>{
+              'expression': '''
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (!el) return;
+  if (typeof el.focus === 'function') {
+    try { el.focus(); } catch (_) {}
+  }
+  document.execCommand('insertText', false, $encoded);
+})()
+''',
+              'silent': true,
+            });
+          }
+        }
       }
     }
     _scheduleCrispSettle();
+  }
+
+  Future<String?> _readActiveEditableValue() async {
+    final Map<String, Object?> res = await _cdpCallSafeResult(
+      'Runtime.evaluate',
+      const <String, Object?>{
+        'expression': '''
+(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (!el) return null;
+  if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') {
+    return null;
+  }
+  if (typeof el.value === 'string') return el.value;
+  if (el.isContentEditable) return el.innerText || el.textContent || '';
+  return null;
+})()
+''',
+        'returnByValue': true,
+        'silent': true,
+      },
+    );
+    final Object? result = res['result'];
+    if (result is Map && result['value'] is String) {
+      return result['value'] as String;
+    }
+    return null;
   }
 
   /// Blurs the currently focused element in the page.
