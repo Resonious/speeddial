@@ -13,9 +13,15 @@ use image_webp::{ColorType as WebpColorType, WebPEncoder};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use serde::Serialize;
 
-use crate::protocol::{DrawQuadMsg, QuadPayload, RectI, ResourcePixelsMsg, SceneFrameMsg};
+use crate::protocol::{
+    DrawQuadMsg, QuadPayload, RectF, RectI, RenderPassMsg, ResourcePixelsMsg, SceneFrameMsg,
+};
 
 const MAX_ENCODED_CACHE_TILES: usize = 256;
+const MAX_RENDER_PASS_DEPTH: usize = 16;
+const MAT4_IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
 // Lossless WebP on text/UI 256x256 tiles is typically 1-12 KB. Only dense
 // photographs and smooth gradients exceed this threshold and benefit from
 // high-quality (q=85) JPEG for 8-15x smaller mobile cellular payloads.
@@ -343,94 +349,149 @@ impl SidecarEngine {
         let mut uploads = Vec::new();
         let mut out_quads = Vec::new();
 
-        if let Some(root_pass) = scene.render_passes.last() {
-            // Pass 1: collect resource IDs for quads inside the cropped web
-            // content area and encode any uncached tiles in parallel (skips
-            // 100% of Chrome's invisible top tab strip / address bar tiles).
-            let mut visible_rids: Vec<u32> = Vec::new();
-            for quad in &root_pass.quads {
-                let (raw_x, raw_y, dst_w, dst_h) = map_quad_to_target(quad, dpr);
-                if dst_w <= 0.0 || dst_h <= 0.0 {
-                    continue;
+        let (flat_quads, total_quads, render_pass_quads) = flatten_render_passes(scene, crop);
+        stats.total_quads = total_quads;
+        stats.render_pass_quads = render_pass_quads;
+
+        // Pass 1: collect resource IDs for all visible leaf quads (including
+        // tiles inside flattened child RenderPasses such as backdrop-filter or
+        // rounded-corner cards) and encode uncached tiles in parallel.
+        let mut visible_rids: Vec<u32> = Vec::new();
+        for fq in &flat_quads {
+            match fq.quad.payload {
+                QuadPayload::Tile { resource_id, .. }
+                | QuadPayload::Texture { resource_id, .. } => {
+                    visible_rids.push(resource_id);
                 }
-                let dst_x = raw_x - crop_x_css;
-                let dst_y = raw_y - crop_y_css;
-                if dst_x + dst_w <= 0.0
-                    || dst_y + dst_h <= 0.0
-                    || dst_x >= crop_w_css
-                    || dst_y >= crop_h_css
-                {
-                    continue;
-                }
-                match quad.payload {
-                    QuadPayload::Tile { resource_id, .. }
-                    | QuadPayload::Texture { resource_id, .. } => {
-                        visible_rids.push(resource_id);
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
-            self.encode_missing_tiles(&visible_rids);
+        }
+        self.encode_missing_tiles(&visible_rids);
 
-            // Chromium viz quad_list is front-to-back; reverse to paint back-to-front.
-            for quad in root_pass.quads.iter().rev() {
-                stats.total_quads += 1;
-                let (raw_x, raw_y, dst_w, dst_h) = map_quad_to_target(quad, dpr);
-                if dst_w <= 0.0 || dst_h <= 0.0 {
-                    continue;
-                }
-                let dst_x = raw_x - crop_x_css;
-                let dst_y = raw_y - crop_y_css;
-                // Drop quads completely outside the cropped web content area
-                // (e.g. Chrome's top infobar / tab bar / window chrome).
-                if dst_x + dst_w <= 0.0
-                    || dst_y + dst_h <= 0.0
-                    || dst_x >= crop_w_css
-                    || dst_y >= crop_h_css
-                {
-                    continue;
-                }
+        // Pass 2: emit back-to-front quads in cropped CSS coordinates.
+        for fq in flat_quads {
+            let quad = fq.quad;
+            let dst_x = fq.dst_x / dpr - crop_x_css;
+            let dst_y = fq.dst_y / dpr - crop_y_css;
+            let dst_w = fq.dst_w / dpr;
+            let dst_h = fq.dst_h / dpr;
+            if dst_w <= 0.0 || dst_h <= 0.0 {
+                continue;
+            }
 
-                let (clip_x, clip_y, clip_w, clip_h) = if let Some(clip) = quad.clip_rect {
-                    let cx0 = ((clip.x as f32) / dpr - crop_x_css).max(0.0);
-                    let cy0 = ((clip.y as f32) / dpr - crop_y_css).max(0.0);
-                    let cx1 = (((clip.x + clip.w) as f32) / dpr - crop_x_css).min(crop_w_css);
-                    let cy1 = (((clip.y + clip.h) as f32) / dpr - crop_y_css).min(crop_h_css);
-                    if cx1 <= cx0 || cy1 <= cy0 {
-                        continue;
-                    }
-                    // Skip clip fields if clip covers the entire quad anyway.
-                    if cx0 <= dst_x && cy0 <= dst_y && cx1 >= dst_x + dst_w && cy1 >= dst_y + dst_h {
-                        (None, None, None, None)
+            let cx0 = (fq.clip.x / dpr - crop_x_css).max(0.0);
+            let cy0 = (fq.clip.y / dpr - crop_y_css).max(0.0);
+            let cx1 = ((fq.clip.x + fq.clip.w) / dpr - crop_x_css).min(crop_w_css);
+            let cy1 = ((fq.clip.y + fq.clip.h) / dpr - crop_y_css).min(crop_h_css);
+            if cx1 <= cx0 || cy1 <= cy0 {
+                continue;
+            }
+
+            let (clip_x, clip_y, clip_w, clip_h) = if cx0 <= dst_x + 0.01
+                && cy0 <= dst_y + 0.01
+                && cx1 >= dst_x + dst_w - 0.01
+                && cy1 >= dst_y + dst_h - 0.01
+            {
+                (None, None, None, None)
+            } else {
+                (Some(cx0), Some(cy0), Some(cx1 - cx0), Some(cy1 - cy0))
+            };
+
+            let opacity = if fq.opacity < 0.999 {
+                Some(fq.opacity.clamp(0.0, 1.0))
+            } else {
+                None
+            };
+
+            match quad.payload {
+                QuadPayload::Solid { argb } => {
+                    stats.solid_quads += 1;
+                    out_quads.push(SpeedDialSceneQuad {
+                        kind: "solid".to_string(),
+                        tile_id: None,
+                        color: Some(argb),
+                        scroll_node_id: 0,
+                        x: dst_x,
+                        y: dst_y,
+                        width: dst_w,
+                        height: dst_h,
+                        src_x: None,
+                        src_y: None,
+                        src_w: None,
+                        src_h: None,
+                        clip_x,
+                        clip_y,
+                        clip_w,
+                        clip_h,
+                        opacity,
+                    });
+                }
+                QuadPayload::Tile {
+                    resource_id,
+                    tex_coord_rect,
+                }
+                | QuadPayload::Texture {
+                    resource_id,
+                    uv_rect: tex_coord_rect,
+                    ..
+                } => {
+                    if matches!(quad.payload, QuadPayload::Tile { .. }) {
+                        stats.tile_quads += 1;
                     } else {
-                        (Some(cx0), Some(cy0), Some(cx1 - cx0), Some(cy1 - cy0))
+                        stats.texture_quads += 1;
                     }
-                } else {
-                    (None, None, None, None)
-                };
+                    if let Some(res) = self.resources.get(&resource_id) {
+                        if res.is_video || quad.is_video() || res.recent_hz(now) >= 6 {
+                            stats.dynamic_video_quads += 1;
+                        }
+                        let tile_id = res.tile_id.clone();
+                        if self.client_known_tiles.contains(&tile_id) {
+                            stats.cache_hit_tiles += 1;
+                        } else if let Some(encoded) = self.encoded_cache.get(&tile_id) {
+                            stats.new_tiles_sent += 1;
+                            stats.new_tile_bytes += encoded.bytes.len();
+                            self.client_known_tiles.insert(tile_id.clone());
+                            uploads.push(SpeedDialTileNotification {
+                                target_id: self.target_id.clone(),
+                                tile_id: tile_id.clone(),
+                                format: encoded.format.clone(),
+                                width: encoded.width,
+                                height: encoded.height,
+                                dpr,
+                                data: encoded.base64_data.clone(),
+                            });
+                        }
 
-                let opacity = if quad.opacity < 0.999 {
-                    Some(quad.opacity.clamp(0.0, 1.0))
-                } else {
-                    None
-                };
+                        let qw = (quad.rect.w as f32).max(1.0);
+                        let qh = (quad.rect.h as f32).max(1.0);
+                        let vx_off = (quad.visible_rect.x - quad.rect.x) as f32;
+                        let vy_off = (quad.visible_rect.y - quad.rect.y) as f32;
+                        let sx = (tex_coord_rect.x + (vx_off / qw) * tex_coord_rect.w)
+                            .clamp(0.0, res.width as f32);
+                        let sy = (tex_coord_rect.y + (vy_off / qh) * tex_coord_rect.h)
+                            .clamp(0.0, res.height as f32);
+                        let sw = (((quad.visible_rect.w as f32) / qw) * tex_coord_rect.w)
+                            .clamp(0.0, (res.width as f32) - sx);
+                        let sh = (((quad.visible_rect.h as f32) / qh) * tex_coord_rect.h)
+                            .clamp(0.0, (res.height as f32) - sy);
+                        let full_tile = sx <= 0.01
+                            && sy <= 0.01
+                            && (sw - res.width as f32).abs() <= 0.5
+                            && (sh - res.height as f32).abs() <= 0.5;
 
-                match quad.payload {
-                    QuadPayload::Solid { argb } => {
-                        stats.solid_quads += 1;
                         out_quads.push(SpeedDialSceneQuad {
-                            kind: "solid".to_string(),
-                            tile_id: None,
-                            color: Some(argb),
+                            kind: "tile".to_string(),
+                            tile_id: Some(tile_id),
+                            color: None,
                             scroll_node_id: 0,
                             x: dst_x,
                             y: dst_y,
                             width: dst_w,
                             height: dst_h,
-                            src_x: None,
-                            src_y: None,
-                            src_w: None,
-                            src_h: None,
+                            src_x: if full_tile { None } else { Some(sx) },
+                            src_y: if full_tile { None } else { Some(sy) },
+                            src_w: if full_tile { None } else { Some(sw) },
+                            src_h: if full_tile { None } else { Some(sh) },
                             clip_x,
                             clip_y,
                             clip_w,
@@ -438,84 +499,8 @@ impl SidecarEngine {
                             opacity,
                         });
                     }
-                    QuadPayload::Tile {
-                        resource_id,
-                        tex_coord_rect,
-                    }
-                    | QuadPayload::Texture {
-                        resource_id,
-                        uv_rect: tex_coord_rect,
-                        ..
-                    } => {
-                        if matches!(quad.payload, QuadPayload::Tile { .. }) {
-                            stats.tile_quads += 1;
-                        } else {
-                            stats.texture_quads += 1;
-                        }
-                        if let Some(res) = self.resources.get(&resource_id) {
-                            if res.is_video || quad.is_video() || res.recent_hz(now) >= 6 {
-                                stats.dynamic_video_quads += 1;
-                            }
-                            let tile_id = res.tile_id.clone();
-                            if self.client_known_tiles.contains(&tile_id) {
-                                stats.cache_hit_tiles += 1;
-                            } else if let Some(encoded) = self.encoded_cache.get(&tile_id) {
-                                stats.new_tiles_sent += 1;
-                                stats.new_tile_bytes += encoded.bytes.len();
-                                self.client_known_tiles.insert(tile_id.clone());
-                                uploads.push(SpeedDialTileNotification {
-                                    target_id: self.target_id.clone(),
-                                    tile_id: tile_id.clone(),
-                                    format: encoded.format.clone(),
-                                    width: encoded.width,
-                                    height: encoded.height,
-                                    dpr,
-                                    data: encoded.base64_data.clone(),
-                                });
-                            }
-
-                            let qw = (quad.rect.w as f32).max(1.0);
-                            let qh = (quad.rect.h as f32).max(1.0);
-                            let vx_off = (quad.visible_rect.x - quad.rect.x) as f32;
-                            let vy_off = (quad.visible_rect.y - quad.rect.y) as f32;
-                            let sx = (tex_coord_rect.x + (vx_off / qw) * tex_coord_rect.w)
-                                .clamp(0.0, res.width as f32);
-                            let sy = (tex_coord_rect.y + (vy_off / qh) * tex_coord_rect.h)
-                                .clamp(0.0, res.height as f32);
-                            let sw = (((quad.visible_rect.w as f32) / qw) * tex_coord_rect.w)
-                                .clamp(0.0, (res.width as f32) - sx);
-                            let sh = (((quad.visible_rect.h as f32) / qh) * tex_coord_rect.h)
-                                .clamp(0.0, (res.height as f32) - sy);
-                            let full_tile = sx <= 0.01
-                                && sy <= 0.01
-                                && (sw - res.width as f32).abs() <= 0.5
-                                && (sh - res.height as f32).abs() <= 0.5;
-
-                            out_quads.push(SpeedDialSceneQuad {
-                                kind: "tile".to_string(),
-                                tile_id: Some(tile_id),
-                                color: None,
-                                scroll_node_id: 0,
-                                x: dst_x,
-                                y: dst_y,
-                                width: dst_w,
-                                height: dst_h,
-                                src_x: if full_tile { None } else { Some(sx) },
-                                src_y: if full_tile { None } else { Some(sy) },
-                                src_w: if full_tile { None } else { Some(sw) },
-                                src_h: if full_tile { None } else { Some(sh) },
-                                clip_x,
-                                clip_y,
-                                clip_w,
-                                clip_h,
-                                opacity,
-                            });
-                        }
-                    }
-                    QuadPayload::RenderPass { .. } => {
-                        stats.render_pass_quads += 1;
-                    }
                 }
+                QuadPayload::RenderPass { .. } => {}
             }
         }
 
@@ -606,11 +591,12 @@ impl SidecarEngine {
     }
 
     /// Reference software compositor: renders the cropped web content area of
-    /// `scene` into a PNG for visual verification.
+    /// `scene` (including flattened child RenderPasses) into a PNG for visual
+    /// verification.
     pub fn composite_scene_to_png(&self, scene: &SceneFrameMsg) -> io::Result<Option<Vec<u8>>> {
-        let Some(root_pass) = scene.render_passes.last() else {
+        if scene.render_passes.is_empty() {
             return Ok(None);
-        };
+        }
         let crop = Self::effective_content_rect(scene);
         let out_w = crop.w.max(0) as u32;
         let out_h = crop.h.max(0) as u32;
@@ -621,32 +607,28 @@ impl SidecarEngine {
         let mut canvas = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
         fill_argb(&mut canvas, scene.root_bg_argb);
 
-        for quad in root_pass.quads.iter().rev() {
-            let (raw_x, raw_y, dw, dh) = map_quad_to_target(quad, 1.0);
-            let dx = raw_x - (crop.x as f32);
-            let dy = raw_y - (crop.y as f32);
-            let mut x0 = dx.floor() as i32;
-            let mut y0 = dy.floor() as i32;
-            let mut x1 = (dx + dw).ceil() as i32;
-            let mut y1 = (dy + dh).ceil() as i32;
-
-            if let Some(clip) = quad.clip_rect {
-                x0 = x0.max(clip.x - crop.x);
-                y0 = y0.max(clip.y - crop.y);
-                x1 = x1.min(clip.x + clip.w - crop.x);
-                y1 = y1.min(clip.y + clip.h - crop.y);
-            }
-            x0 = x0.clamp(0, out_w as i32);
-            y0 = y0.clamp(0, out_h as i32);
-            x1 = x1.clamp(0, out_w as i32);
-            y1 = y1.clamp(0, out_h as i32);
+        let (flat_quads, _, _) = flatten_render_passes(scene, crop);
+        for fq in flat_quads {
+            let quad = fq.quad;
+            let dx = fq.dst_x - (crop.x as f32);
+            let dy = fq.dst_y - (crop.y as f32);
+            let dw = fq.dst_w;
+            let dh = fq.dst_h;
+            let cx0 = (fq.clip.x - (crop.x as f32)).floor() as i32;
+            let cy0 = (fq.clip.y - (crop.y as f32)).floor() as i32;
+            let cx1 = (fq.clip.x + fq.clip.w - (crop.x as f32)).ceil() as i32;
+            let cy1 = (fq.clip.y + fq.clip.h - (crop.y as f32)).ceil() as i32;
+            let x0 = (dx.floor() as i32).max(cx0).clamp(0, out_w as i32);
+            let y0 = (dy.floor() as i32).max(cy0).clamp(0, out_h as i32);
+            let x1 = ((dx + dw).ceil() as i32).min(cx1).clamp(0, out_w as i32);
+            let y1 = ((dy + dh).ceil() as i32).min(cy1).clamp(0, out_h as i32);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
 
             match quad.payload {
                 QuadPayload::Solid { argb } => {
-                    let a = (((argb >> 24) & 0xFF) as f32 * quad.opacity).round() as u8;
+                    let a = (((argb >> 24) & 0xFF) as f32 * fq.opacity).round() as u8;
                     let r = ((argb >> 16) & 0xFF) as u8;
                     let g = ((argb >> 8) & 0xFF) as u8;
                     let b = (argb & 0xFF) as u8;
@@ -695,7 +677,7 @@ impl SidecarEngine {
                             let r = res.pixels[si];
                             let g = res.pixels[si + 1];
                             let b = res.pixels[si + 2];
-                            let a = ((res.pixels[si + 3] as f32) * quad.opacity).round() as u8;
+                            let a = ((res.pixels[si + 3] as f32) * fq.opacity).round() as u8;
                             blend_pixel(&mut canvas, out_w, x as u32, y as u32, r, g, b, a, true);
                         }
                     }
@@ -709,9 +691,167 @@ impl SidecarEngine {
     }
 }
 
-fn map_quad_to_target(quad: &DrawQuadMsg, dpr: f32) -> (f32, f32, f32, f32) {
-    let r = quad.visible_rect;
-    let m = &quad.transform;
+#[derive(Debug, Clone, Copy)]
+struct FlattenedQuad<'a> {
+    quad: &'a DrawQuadMsg,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    clip: RectF,
+    opacity: f32,
+}
+
+fn flatten_render_passes(
+    scene: &SceneFrameMsg,
+    crop: RectI,
+) -> (Vec<FlattenedQuad<'_>>, usize, usize) {
+    let Some(root_pass) = scene.render_passes.last() else {
+        return (Vec::new(), 0, 0);
+    };
+    let mut pass_map: HashMap<u64, &RenderPassMsg> =
+        HashMap::with_capacity(scene.render_passes.len());
+    for pass in &scene.render_passes {
+        pass_map.insert(pass.pass_id, pass);
+    }
+    let root_clip = RectF {
+        x: crop.x as f32,
+        y: crop.y as f32,
+        w: crop.w as f32,
+        h: crop.h as f32,
+    };
+    let mut out = Vec::new();
+    let mut visited = vec![root_pass.pass_id];
+    let mut total_quads = 0usize;
+    let mut render_pass_quads = 0usize;
+    flatten_pass_recursive(
+        root_pass,
+        &pass_map,
+        &MAT4_IDENTITY,
+        root_clip,
+        1.0,
+        0,
+        &mut visited,
+        &mut out,
+        &mut total_quads,
+        &mut render_pass_quads,
+    );
+    (out, total_quads, render_pass_quads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_pass_recursive<'a>(
+    pass: &'a RenderPassMsg,
+    pass_map: &HashMap<u64, &'a RenderPassMsg>,
+    pass_to_root: &[f32; 16],
+    accum_clip: RectF,
+    accum_opacity: f32,
+    depth: usize,
+    visited: &mut Vec<u64>,
+    out: &mut Vec<FlattenedQuad<'a>>,
+    total_quads: &mut usize,
+    render_pass_quads: &mut usize,
+) {
+    // Chromium viz quad_list is front-to-back; reverse to paint back-to-front.
+    for quad in pass.quads.iter().rev() {
+        *total_quads += 1;
+        let quad_to_root = mat4_mul(pass_to_root, &quad.transform);
+        let (dst_x, dst_y, dst_w, dst_h) = map_rect_with_mat4(quad.visible_rect, &quad_to_root);
+        if dst_w <= 0.0 || dst_h <= 0.0 {
+            continue;
+        }
+        let mut effective_clip = accum_clip;
+        if let Some(c) = quad.clip_rect {
+            let (cx, cy, cw, ch) = map_rect_with_mat4(c, pass_to_root);
+            effective_clip = intersect_rect_f(
+                effective_clip,
+                RectF {
+                    x: cx,
+                    y: cy,
+                    w: cw,
+                    h: ch,
+                },
+            );
+        }
+        let dst_rect = RectF {
+            x: dst_x,
+            y: dst_y,
+            w: dst_w,
+            h: dst_h,
+        };
+        let visible_overlap = intersect_rect_f(effective_clip, dst_rect);
+        if visible_overlap.w <= 0.0 || visible_overlap.h <= 0.0 {
+            continue;
+        }
+        let eff_opacity = (accum_opacity * quad.opacity).clamp(0.0, 1.0);
+        if eff_opacity <= 0.001 {
+            continue;
+        }
+
+        match quad.payload {
+            QuadPayload::RenderPass { child_pass_id } => {
+                *render_pass_quads += 1;
+                if depth < MAX_RENDER_PASS_DEPTH && !visited.contains(&child_pass_id) {
+                    if let Some(child_pass) = pass_map.get(&child_pass_id) {
+                        visited.push(child_pass_id);
+                        flatten_pass_recursive(
+                            child_pass,
+                            pass_map,
+                            &quad_to_root,
+                            visible_overlap,
+                            eff_opacity,
+                            depth + 1,
+                            visited,
+                            out,
+                            total_quads,
+                            render_pass_quads,
+                        );
+                        visited.pop();
+                    }
+                }
+            }
+            QuadPayload::Solid { .. } | QuadPayload::Tile { .. } | QuadPayload::Texture { .. } => {
+                out.push(FlattenedQuad {
+                    quad,
+                    dst_x,
+                    dst_y,
+                    dst_w,
+                    dst_h,
+                    clip: effective_clip,
+                    opacity: eff_opacity,
+                });
+            }
+        }
+    }
+}
+
+fn intersect_rect_f(a: RectF, b: RectF) -> RectF {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    RectF {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    }
+}
+
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
+        }
+    }
+    out
+}
+
+fn map_rect_with_mat4(r: RectI, m: &[f32; 16]) -> (f32, f32, f32, f32) {
     let pts = [
         transform_pt(m, r.x as f32, r.y as f32),
         transform_pt(m, (r.x + r.w) as f32, r.y as f32),
@@ -722,12 +862,7 @@ fn map_quad_to_target(quad: &DrawQuadMsg, dpr: f32) -> (f32, f32, f32, f32) {
     let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
     let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
     let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    (
-        min_x / dpr,
-        min_y / dpr,
-        (max_x - min_x).max(0.0) / dpr,
-        (max_y - min_y).max(0.0) / dpr,
-    )
+    (min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
 }
 
 fn transform_pt(m: &[f32; 16], x: f32, y: f32) -> (f32, f32) {
@@ -1019,5 +1154,125 @@ mod tests {
         assert_eq!(commit.quads[0].y, 0.0);
         assert_eq!(commit.scroll_nodes[0].max_scroll_y, 1280.0);
         assert_eq!(commit.hit_regions.len(), 1);
+    }
+
+    #[test]
+    fn flattens_child_render_passes_with_transforms_clips_and_opacity() {
+        let mut engine = SidecarEngine::new("tab-1");
+        let bg_px = vec![0xEE; 16 * 16 * 4];
+        let card_px = vec![0x22; 16 * 16 * 4];
+        engine
+            .ingest_resource(ResourcePixelsMsg {
+                resource_id: 10,
+                width: 16,
+                height: 16,
+                pixel_format: 1,
+                is_video: false,
+                pixels: bg_px,
+            })
+            .unwrap();
+        engine
+            .ingest_resource(ResourcePixelsMsg {
+                resource_id: 20,
+                width: 16,
+                height: 16,
+                pixel_format: 1,
+                is_video: false,
+                pixels: card_px,
+            })
+            .unwrap();
+
+        let translate = |tx: f32, ty: f32| -> [f32; 16] {
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, 0.0, 1.0,
+            ]
+        };
+
+        // Child pass id=4 at (-64, -24) with transform_to_root (tx=84, ty=414),
+        // matching a backdrop-filter/rounded-corner login card inside root_pass.
+        let child_pass = RenderPassMsg {
+            pass_id: 4,
+            output_rect: RectI { x: -64, y: -24, w: 400, h: 500 },
+            damage_rect: RectI { x: -64, y: -24, w: 400, h: 500 },
+            transform_to_root: translate(84.0, 414.0),
+            has_transparent_bg: true,
+            quads: vec![DrawQuadMsg {
+                flags: 0,
+                blend_mode: 0,
+                opacity: 0.8,
+                rect: RectI { x: 0, y: 0, w: 200, h: 200 },
+                visible_rect: RectI { x: 0, y: 0, w: 200, h: 200 },
+                clip_rect: None,
+                transform: translate(-64.0, -24.0),
+                payload: QuadPayload::Tile {
+                    resource_id: 20,
+                    tex_coord_rect: RectF { x: 0.0, y: 0.0, w: 16.0, h: 16.0 },
+                },
+            }],
+        };
+
+        // Root pass id=1: front-to-back order -> child pass (4) is ON TOP of backdrop (10).
+        let root_pass = RenderPassMsg {
+            pass_id: 1,
+            output_rect: RectI { x: 0, y: 0, w: 1000, h: 1688 },
+            damage_rect: RectI { x: 0, y: 0, w: 1000, h: 1688 },
+            transform_to_root: MAT4_IDENTITY,
+            has_transparent_bg: false,
+            quads: vec![
+                DrawQuadMsg {
+                    flags: 0,
+                    blend_mode: 0,
+                    opacity: 0.5,
+                    rect: RectI { x: -64, y: -24, w: 400, h: 500 },
+                    visible_rect: RectI { x: -64, y: -24, w: 400, h: 500 },
+                    clip_rect: Some(RectI { x: 0, y: 286, w: 1000, h: 1402 }),
+                    transform: translate(84.0, 414.0),
+                    payload: QuadPayload::RenderPass { child_pass_id: 4 },
+                },
+                DrawQuadMsg {
+                    flags: 0,
+                    blend_mode: 0,
+                    opacity: 1.0,
+                    rect: RectI { x: 0, y: 0, w: 1000, h: 1402 },
+                    visible_rect: RectI { x: 0, y: 0, w: 1000, h: 1402 },
+                    clip_rect: Some(RectI { x: 0, y: 286, w: 1000, h: 1402 }),
+                    transform: translate(0.0, 286.0),
+                    payload: QuadPayload::Tile {
+                        resource_id: 10,
+                        tex_coord_rect: RectF { x: 0.0, y: 0.0, w: 16.0, h: 16.0 },
+                    },
+                },
+            ],
+        };
+
+        let scene = SceneFrameMsg {
+            frame_seq: 1,
+            timestamp_us: 1000,
+            viewport_width: 1000,
+            viewport_height: 1688,
+            device_scale_factor: 2.0,
+            page_scale_factor: 1.0,
+            root_scroll_x: 0.0,
+            root_scroll_y: 0.0,
+            root_bg_argb: 0xFFFFFFFF,
+            content_rect: RectI { x: 0, y: 286, w: 1000, h: 1402 },
+            scroll_nodes: vec![],
+            hit_regions: vec![],
+            render_passes: vec![child_pass, root_pass],
+        };
+
+        let (uploads, commit, stats) = engine.process_scene(&scene);
+        assert_eq!(stats.render_pass_quads, 1);
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(commit.quads.len(), 2);
+        // Back-to-front: backdrop first, child RenderPass card on top!
+        assert_eq!(commit.quads[0].x, 0.0);
+        assert_eq!(commit.quads[0].y, 0.0);
+        // Child tile: root px = (84 - 64, 414 - 24) = (20, 390);
+        // minus content_rect (0, 286) = (20, 104); / dpr 2.0 = (10, 52).
+        assert!((commit.quads[1].x - 10.0).abs() < 0.01);
+        assert!((commit.quads[1].y - 52.0).abs() < 0.01);
+        assert!((commit.quads[1].width - 100.0).abs() < 0.01);
+        assert!((commit.quads[1].opacity.unwrap() - 0.4).abs() < 0.01);
     }
 }
