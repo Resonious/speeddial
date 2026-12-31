@@ -256,4 +256,140 @@ void main() {
     await bridge.dispose();
     await lines.close();
   });
+
+  test('animated tile churn preserves static foreground tiles across reconnect and self-heals missing tiles', () async {
+    final StreamController<String> lines = StreamController<String>();
+    final List<String> control = <String>[];
+    final VizSidecarBridge bridge = VizSidecarBridge.forTesting(
+      jsonlLines: lines.stream,
+      onControlMessage: control.add,
+    );
+
+    // Emit one static foreground tile (e.g. MFA card) and a scene referencing it.
+    lines.add(
+      jsonEncode(<String, Object?>{
+        'jsonrpc': '2.0',
+        'method': 'browser.tile',
+        'params': const BrowserTile(
+          targetId: 'viz-0',
+          tileId: 'v_static_card',
+          format: 'webp',
+          width: 256,
+          height: 256,
+          data: 'U1RBVElD',
+        ).toJson(),
+      }),
+    );
+
+    // Churn 600 unique animated backdrop tiles (> _kMaxCachedTiles = 512),
+    // keeping v_static_card in every scene commit.
+    for (int i = 0; i < 600; i++) {
+      final String animId = 'v_anim_$i';
+      lines.add(
+        jsonEncode(<String, Object?>{
+          'jsonrpc': '2.0',
+          'method': 'browser.tile',
+          'params': BrowserTile(
+            targetId: 'viz-0',
+            tileId: animId,
+            format: 'webp',
+            width: 256,
+            height: 256,
+            data: 'QU5JTQ==',
+          ).toJson(),
+        }),
+      );
+      lines.add(
+        jsonEncode(<String, Object?>{
+          'jsonrpc': '2.0',
+          'method': 'browser.scene',
+          'params': BrowserSceneCommit(
+            targetId: 'viz-0',
+            seq: i + 1,
+            viewportWidth: 411,
+            viewportHeight: 701,
+            quads: <BrowserSceneQuad>[
+              BrowserSceneQuad(
+                kind: 'tile',
+                tileId: animId,
+                scrollNodeId: 0,
+                x: 0,
+                y: 0,
+                width: 256,
+                height: 256,
+              ),
+              const BrowserSceneQuad(
+                kind: 'tile',
+                tileId: 'v_static_card',
+                scrollNodeId: 0,
+                x: 20,
+                y: 60,
+                width: 256,
+                height: 256,
+              ),
+            ],
+          ).toJson(),
+        }),
+      );
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // A client returning from background subscribes fresh: must receive BOTH
+    // the static foreground tile AND the latest animated backdrop tile.
+    final List<String> receivedTileIds = <String>[];
+    final List<BrowserSceneCommit> receivedScenes = <BrowserSceneCommit>[];
+    bridge.subscribe(
+      VizCompositorSubscriber(
+        clientId: 'client-resumed',
+        targetId: 'tab-1',
+        onTile: (BrowserTile t) => receivedTileIds.add(t.tileId),
+        onScene: receivedScenes.add,
+      ),
+    );
+    expect(receivedScenes, hasLength(1));
+    expect(receivedTileIds, containsAll(<String>['v_static_card', 'v_anim_599']));
+
+    // Client reporting an active tile evicted triggers immediate re-upload
+    // without waiting for Chromium to emit a new frame.
+    bridge.ackScene('client-resumed', receivedScenes.last.seq);
+    receivedTileIds.clear();
+    bridge.reportClientEviction('client-resumed', const <String>['v_static_card']);
+    expect(receivedTileIds, equals(<String>['v_static_card']));
+
+    // If a scene ever references an uncached tile, bridge self-heals by
+    // sending viz.sync(reset: true) to sidecar.
+    control.clear();
+    bridge.ackScene('client-resumed', receivedScenes.last.seq);
+    lines.add(
+      jsonEncode(<String, Object?>{
+        'jsonrpc': '2.0',
+        'method': 'browser.scene',
+        'params': const BrowserSceneCommit(
+          targetId: 'viz-0',
+          seq: 999,
+          viewportWidth: 411,
+          viewportHeight: 701,
+          quads: <BrowserSceneQuad>[
+            BrowserSceneQuad(
+              kind: 'tile',
+              tileId: 'v_uncached_tile',
+              scrollNodeId: 0,
+              x: 0,
+              y: 0,
+              width: 64,
+              height: 64,
+            ),
+          ],
+        ).toJson(),
+      }),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(
+      control.any((String msg) => msg.contains('"viz.sync"') && msg.contains('"reset":true')),
+      isTrue,
+    );
+
+    await bridge.dispose();
+    await lines.close();
+  });
 }

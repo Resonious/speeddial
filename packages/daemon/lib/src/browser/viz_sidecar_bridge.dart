@@ -130,8 +130,11 @@ class VizSidecarBridge {
     return bridge;
   }
 
-  static const int _kMaxCachedTiles = 300;
+  static const int _kMaxCachedTiles = 512;
   static const Duration _kFrameLogInterval = Duration(seconds: 2);
+  static const Duration _kMissingTileResyncCooldown = Duration(
+    milliseconds: 500,
+  );
   static final RegExp _kSidecarFramePattern = RegExp(
     r'\[viz-sidecar\] frame=(\d+)\b.*?\bcontent=(\S+)',
   );
@@ -146,12 +149,14 @@ class VizSidecarBridge {
   StreamSubscription<String>? _lineSub;
   void Function(String message)? _testControlSink;
   DateTime _lastFrameLogAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastMissingResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   String? _lastFrameContentSpec;
 
   final Map<String, VizCompositorSubscriber> _subscribers =
       <String, VizCompositorSubscriber>{};
   final LinkedHashMap<String, BrowserTile> _tileCache =
       LinkedHashMap<String, BrowserTile>();
+  final Set<String> _activeSceneTileIds = <String>{};
   BrowserSceneCommit? _latestScene;
   String? _activeTargetId;
   bool _disposed = false;
@@ -226,11 +231,17 @@ class VizSidecarBridge {
   }
 
   /// Marks [tileIds] as evicted from [clientId]'s GPU texture cache so they
-  /// will be re-uploaded if referenced by a future scene commit.
+  /// will be re-uploaded if referenced by a future scene commit (or replayed
+  /// immediately if still visible in [_latestScene]).
   void reportClientEviction(String clientId, List<String> tileIds) {
     final VizCompositorSubscriber? sub = _subscribers[clientId];
     if (sub == null) return;
     sub.knownTileIds.removeAll(tileIds);
+    final BrowserSceneCommit? latest = _latestScene;
+    if (latest != null &&
+        tileIds.any((String id) => _activeSceneTileIds.contains(id))) {
+      _enqueueSceneForSubscriber(sub, latest);
+    }
   }
 
   /// Requests an immediate replay of the latest scene from `viz-sidecar`.
@@ -326,6 +337,7 @@ class VizSidecarBridge {
         return;
       }
       _latestScene = scene;
+      _touchActiveSceneTiles(scene);
       final String effectiveTarget = _activeTargetId ?? scene.targetId;
       for (final VizCompositorSubscriber sub
           in _subscribers.values.toList(growable: false)) {
@@ -336,14 +348,37 @@ class VizSidecarBridge {
     }
   }
 
+  /// Pins every tile referenced by [scene] and refreshes its LRU recency so
+  /// high-frequency animations (e.g. animated backgrounds/spinners) can never
+  /// evict static foreground tiles out of [_tileCache].
+  void _touchActiveSceneTiles(BrowserSceneCommit scene) {
+    _activeSceneTileIds.clear();
+    for (final BrowserSceneQuad quad in scene.quads) {
+      final String? tileId = quad.tileId;
+      if (tileId == null) continue;
+      _activeSceneTileIds.add(tileId);
+      final BrowserTile? cached = _tileCache.remove(tileId);
+      if (cached != null) {
+        _tileCache[tileId] = cached;
+      }
+    }
+  }
+
   void _cacheTile(BrowserTile tile) {
     _tileCache.remove(tile.tileId);
     _tileCache[tile.tileId] = tile;
     final List<String> evicted = <String>[];
-    while (_tileCache.length > _kMaxCachedTiles) {
-      final String oldestKey = _tileCache.keys.first;
-      _tileCache.remove(oldestKey);
-      evicted.add(oldestKey);
+    if (_tileCache.length > _kMaxCachedTiles) {
+      final List<String> candidates = <String>[];
+      for (final String key in _tileCache.keys) {
+        if (_tileCache.length - candidates.length <= _kMaxCachedTiles) break;
+        if (_activeSceneTileIds.contains(key)) continue;
+        candidates.add(key);
+      }
+      for (final String key in candidates) {
+        _tileCache.remove(key);
+        evicted.add(key);
+      }
     }
     if (evicted.isNotEmpty) {
       for (final VizCompositorSubscriber sub in _subscribers.values) {
@@ -393,16 +428,30 @@ class VizSidecarBridge {
     String targetId,
   ) {
     final Set<String> seenInFrame = <String>{};
+    int missingFromCache = 0;
     for (final BrowserSceneQuad quad in scene.quads) {
       final String? tileId = quad.tileId;
       if (tileId == null || !seenInFrame.add(tileId)) continue;
       if (sub.knownTileIds.contains(tileId)) continue;
       final BrowserTile? tile = _tileCache[tileId];
-      if (tile == null) continue;
+      if (tile == null) {
+        missingFromCache++;
+        continue;
+      }
       sub.knownTileIds.add(tileId);
       sub.onTile(tile.withTargetId(targetId));
     }
     sub.onScene(scene.withTargetId(targetId));
+    if (missingFromCache > 0) {
+      final DateTime now = DateTime.now();
+      if (now.difference(_lastMissingResyncAt) >= _kMissingTileResyncCooldown) {
+        _lastMissingResyncAt = now;
+        onLog?.call(
+          'viz missing $missingFromCache tile(s) for client=${sub.clientId} seq=${scene.seq}; requesting sidecar resync',
+        );
+        requestSync(reset: true);
+      }
+    }
   }
 
   Future<void> dispose() async {

@@ -70,11 +70,14 @@ class BrowserStore extends ChangeNotifier {
   int _decodingEpoch = 0;
 
   // Native viz compositor state (Moonshot B): GPU texture LRU + active scene.
-  static const int _kMaxTileCacheEntries = 160;
+  static const int _kMaxTileCacheEntries = 240;
   bool _compositorActive = false;
   BrowserSceneCommit? _currentScene;
   final LinkedHashMap<String, ui.Image> _tileCache =
       LinkedHashMap<String, ui.Image>();
+  final Set<String> _activeSceneTileIds = <String>{};
+  final Set<String> _inFlightTileIds = <String>{};
+  DateTime _lastMissingTileReportAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _tileEpoch = 0;
   int _inFlightTileDecodes = 0;
   ({String daemonId, String targetId, int seq})? _pendingSceneAck;
@@ -751,6 +754,7 @@ class BrowserStore extends ChangeNotifier {
         }
         _compositorActive = true;
         _currentScene = scene;
+        _touchActiveSceneTiles(daemonId, scene);
         _frameWidth = math.max(1, scene.viewportWidth);
         _frameHeight = math.max(1, scene.viewportHeight);
         _frameCrisp = true;
@@ -768,6 +772,7 @@ class BrowserStore extends ChangeNotifier {
             return;
           }
           for (final String tileId in evict.tileIds) {
+            if (_activeSceneTileIds.contains(tileId)) continue;
             _tileCache.remove(tileId)?.dispose();
           }
         },
@@ -919,9 +924,38 @@ class BrowserStore extends ChangeNotifier {
     }
   }
 
+  void _touchActiveSceneTiles(String daemonId, BrowserSceneCommit scene) {
+    _activeSceneTileIds.clear();
+    final List<String> missing = <String>[];
+    for (final BrowserSceneQuad quad in scene.quads) {
+      final String? tileId = quad.tileId;
+      if (tileId == null) continue;
+      if (!_activeSceneTileIds.add(tileId)) continue;
+      final ui.Image? existing = _tileCache.remove(tileId);
+      if (existing != null) {
+        _tileCache[tileId] = existing;
+      } else if (!_inFlightTileIds.contains(tileId)) {
+        missing.add(tileId);
+      }
+    }
+    if (missing.isNotEmpty) {
+      final DateTime now = DateTime.now();
+      if (now.difference(_lastMissingTileReportAt) >=
+          const Duration(milliseconds: 500)) {
+        _lastMissingTileReportAt = now;
+        try {
+          _clientFor(daemonId).browserCompositorEvict(scene.targetId, missing);
+        } on Object {
+          // Best-effort missing tile recovery.
+        }
+      }
+    }
+  }
+
   Future<void> _decodeTile(String daemonId, BrowserTile tile) async {
     final int epoch = _tileEpoch;
     _inFlightTileDecodes++;
+    _inFlightTileIds.add(tile.tileId);
     try {
       final Uint8List bytes = base64Decode(tile.data);
       final Completer<ui.Image> decoded = Completer<ui.Image>();
@@ -936,10 +970,19 @@ class BrowserStore extends ChangeNotifier {
       _tileCache[tile.tileId] = image;
 
       final List<String> evicted = <String>[];
-      while (_tileCache.length > _kMaxTileCacheEntries) {
-        final String oldestKey = _tileCache.keys.first;
-        _tileCache.remove(oldestKey)?.dispose();
-        evicted.add(oldestKey);
+      if (_tileCache.length > _kMaxTileCacheEntries) {
+        final List<String> candidates = <String>[];
+        for (final String key in _tileCache.keys) {
+          if (_tileCache.length - candidates.length <= _kMaxTileCacheEntries) {
+            break;
+          }
+          if (_activeSceneTileIds.contains(key)) continue;
+          candidates.add(key);
+        }
+        for (final String key in candidates) {
+          _tileCache.remove(key)?.dispose();
+          evicted.add(key);
+        }
       }
       if (evicted.isNotEmpty) {
         try {
@@ -952,6 +995,7 @@ class BrowserStore extends ChangeNotifier {
     } on Object {
       // Ignore corrupt/cancelled tile decode.
     } finally {
+      _inFlightTileIds.remove(tile.tileId);
       _inFlightTileDecodes = math.max(0, _inFlightTileDecodes - 1);
       _tryFlushSceneAck();
     }
@@ -980,6 +1024,8 @@ class BrowserStore extends ChangeNotifier {
   void _clearCompositorState() {
     _tileEpoch++;
     _inFlightTileDecodes = 0;
+    _inFlightTileIds.clear();
+    _activeSceneTileIds.clear();
     _pendingSceneAck = null;
     _compositorActive = false;
     _currentScene = null;

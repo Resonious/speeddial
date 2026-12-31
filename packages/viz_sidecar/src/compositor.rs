@@ -17,7 +17,7 @@ use crate::protocol::{
     DrawQuadMsg, QuadPayload, RectF, RectI, RenderPassMsg, ResourcePixelsMsg, SceneFrameMsg,
 };
 
-const MAX_ENCODED_CACHE_TILES: usize = 256;
+const MAX_ENCODED_CACHE_TILES: usize = 512;
 const MAX_RENDER_PASS_DEPTH: usize = 16;
 const MAT4_IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -263,13 +263,32 @@ impl SidecarEngine {
             })
         };
 
-        for tile in encoded_results.into_iter().flatten() {
-            let tid = tile.tile_id.clone();
-            self.encoded_cache.insert(tid.clone(), tile);
-            self.encoded_lru.push_back(tid);
-            while self.encoded_cache.len() > MAX_ENCODED_CACHE_TILES {
+        if !encoded_results.is_empty() {
+            let live_tile_ids: HashSet<String> = self
+                .resources
+                .values()
+                .map(|r| r.tile_id.clone())
+                .collect();
+            for tile in encoded_results.into_iter().flatten() {
+                let tid = tile.tile_id.clone();
+                self.encoded_cache.insert(tid.clone(), tile);
+                self.encoded_lru.push_back(tid);
+            }
+            // Evict only non-live tiles so animated backgrounds never churn
+            // static foreground tiles out of the sidecar cache.
+            let mut scanned = 0usize;
+            while self.encoded_cache.len() > MAX_ENCODED_CACHE_TILES
+                && scanned < self.encoded_lru.len()
+            {
                 if let Some(oldest) = self.encoded_lru.pop_front() {
-                    self.encoded_cache.remove(&oldest);
+                    if live_tile_ids.contains(&oldest) {
+                        self.encoded_lru.push_back(oldest);
+                        scanned += 1;
+                    } else {
+                        self.encoded_cache.remove(&oldest);
+                    }
+                } else {
+                    break;
                 }
             }
         }
