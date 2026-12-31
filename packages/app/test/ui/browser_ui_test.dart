@@ -1001,4 +1001,95 @@ void main() {
       expect(fake.recordedBrowserSelectResponses.last.selectedIndices, isNull);
     },
   );
+
+  testWidgets(
+    'IME queue never wedges after idle Submit/Tab or no-op edit before pasting OTP code',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final FakeDaemonClient fake = FakeDaemonClient();
+      final AppData data = _buildTestAppData(fake);
+      addTearDown(data.dispose);
+
+      await tester.pumpWidget(_wrap(data, const SpeedDialShell()));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byKey(const Key('toggle-browser-button')));
+      await tester.pump();
+      await _waitForDecodedFrame(tester, data);
+
+      final String tabId = data.browser.activeTargetId!;
+
+      // 1. Enter email and submit via Enter/Done while the IME queue is idle
+      // (previously `_flushImeQueue` completed synchronously before assigning
+      // `_imeFlushFuture = run`, permanently wedging all later IME edits!).
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'email',
+          autocomplete: 'email',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final Finder imeFinder = find.byKey(const Key('browser-ime-field'));
+      expect(imeFinder, findsOneWidget);
+
+      await tester.enterText(imeFinder, 'nigel@baillie.dev');
+      await tester.pump(const Duration(milliseconds: 30));
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'email',
+          autocomplete: 'email',
+          value: 'nigel@baillie.dev',
+          hasValue: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+
+      // Tap Submit (Enter) and Tab while `_pendingImeText == null`.
+      await tester.tap(find.byTooltip('Submit (Enter)'));
+      await tester.pump(const Duration(milliseconds: 30));
+      await tester.tap(find.byTooltip('Tab'));
+      await tester.pump(const Duration(milliseconds: 30));
+
+      // 2. Navigate to Email OTP screen: blur then focus one-time-code input.
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(targetId: tabId, focused: false),
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+      fake.emitFakeBrowserFocus(
+        BrowserInputFocus(
+          targetId: tabId,
+          focused: true,
+          inputType: 'one-time-code',
+          autocomplete: 'one-time-code',
+          placeholder: '0',
+          value: '',
+          hasValue: false,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Paste the 6-digit OTP code: MUST deliver `620313` immediately.
+      fake.recordedBrowserText.clear();
+      await tester.enterText(imeFinder, '620313');
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(fake.recordedBrowserText, equals(<String>['620313']));
+
+      // Wait past the reconcile window while remote box reports empty (as on a
+      // 6-box OTP where box 6 cleared or moved): must NOT duplicate `620313`.
+      fake.recordedBrowserText.clear();
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(fake.recordedBrowserText, isEmpty);
+    },
+  );
 }

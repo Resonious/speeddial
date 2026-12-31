@@ -717,17 +717,36 @@ class BrowserTabController {
         }.contains(key)) {
       effectiveModifiers = (modifiers & ~4) | 2;
     }
+    const Set<String> loggedControlKeys = <String>{
+      'Enter',
+      'Backspace',
+      'Tab',
+      'Escape',
+      'Delete',
+    };
     return _enqueueInput(() async {
-      await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
-        'type': cdpType,
-        'key': ?key,
-        'code': ?code,
-        'text': ?text,
-        'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
-        'nativeVirtualKeyCode': ?windowsVirtualKeyCode,
-        'modifiers': effectiveModifiers,
-      }, sessionId);
-      _scheduleCrispSettle();
+      final bool logKey =
+          (cdpType == 'keyDown' || cdpType == 'rawKeyDown') &&
+          key != null &&
+          loggedControlKeys.contains(key);
+      if (logKey) {
+        onLog?.call('key $cdpType key=$key mods=$effectiveModifiers');
+      }
+      try {
+        await _cdp.call('Input.dispatchKeyEvent', <String, Object?>{
+          'type': cdpType,
+          'key': ?key,
+          'code': ?code,
+          'text': ?text,
+          'windowsVirtualKeyCode': ?windowsVirtualKeyCode,
+          'nativeVirtualKeyCode': ?windowsVirtualKeyCode,
+          'modifiers': effectiveModifiers,
+        }, sessionId);
+        _scheduleCrispSettle();
+      } on Object catch (error) {
+        onLog?.call('key $cdpType FAILED: $error');
+        rethrow;
+      }
     });
   }
 

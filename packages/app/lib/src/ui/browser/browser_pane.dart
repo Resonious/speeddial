@@ -56,6 +56,8 @@ class _BrowserPaneState extends State<BrowserPane>
   String _lastObservedImeText = '';
   bool _suppressImeControllerListener = false;
   BrowserStore? _boundStore;
+  static const Duration _kImeRpcTimeout = Duration(seconds: 8);
+
   String? _lastSyncedFocusType;
   String? _lastSyncedFocusPlaceholder;
   String? _lastSyncedFocusAutocomplete;
@@ -147,7 +149,9 @@ class _BrowserPaneState extends State<BrowserPane>
     try {
       _lastObservedImeText = text;
       if (text.isEmpty) {
-        _imeController.clear();
+        if (_imeController.text.isNotEmpty) {
+          _imeController.clear();
+        }
       } else if (_imeController.text != text) {
         _imeController.value = TextEditingValue(
           text: text,
@@ -220,6 +224,7 @@ class _BrowserPaneState extends State<BrowserPane>
       _imeRetryTimer?.cancel();
       _imeReconcileTimer?.cancel();
       _lastLocalImeEditAt = DateTime.fromMillisecondsSinceEpoch(0);
+      _setImeControllerText('');
     }
     final BrowserTab? tab = store.activeTab;
     if (tab != null && !_urlFocus.hasFocus && _urlController.text != tab.url) {
@@ -316,6 +321,7 @@ class _BrowserPaneState extends State<BrowserPane>
         _lastReconciledSignature = null;
         _imeRetryTimer?.cancel();
         _imeReconcileTimer?.cancel();
+        _setImeControllerText('');
       }
     }
 
@@ -589,8 +595,16 @@ class _BrowserPaneState extends State<BrowserPane>
       if (focus == null || !focus.focused) return;
       if (focus.inputType == 'password') return;
       final String local = _imeController.text;
-      if (_isOtpLikeFocus(focus, local)) return;
-      if (focus.value == local) {
+      final bool isOtpLike = _isOtpLikeFocus(focus, local);
+      if (isOtpLike) {
+        // Multi-box OTP inputs only report the active 1-digit box in
+        // `focus.value`, so never overwrite a non-empty remote box or re-send
+        // text that already flushed. When the remote OTP input is still empty
+        // and local text was never flushed, self-heal without replaceAll.
+        if (focus.value.isNotEmpty || local.isEmpty || _imeBaseline == local) {
+          return;
+        }
+      } else if (focus.value == local) {
         _imeBaseline = local;
         return;
       }
@@ -601,7 +615,8 @@ class _BrowserPaneState extends State<BrowserPane>
       _lastLocalImeEditAt = DateTime.now();
       unawaited(
         store
-            .insertText(local, replaceAll: true)
+            .insertText(local, replaceAll: !isOtpLike)
+            .timeout(_kImeRpcTimeout)
             .then((_) {
               if (mounted) {
                 _imeBaseline = local;
@@ -622,98 +637,118 @@ class _BrowserPaneState extends State<BrowserPane>
   Future<void> _flushImeQueue(BrowserStore store) {
     final Future<void>? existing = _imeFlushFuture;
     if (existing != null) return existing;
-    final Future<void> run = _drainImeQueue(store);
+    // Fast-path when nothing is queued (e.g. Enter/Tab pressed while idle).
+    // Crucially, assign `_imeFlushFuture` before any completion callback can
+    // clear it: in Dart, synchronous completion inside an `async` body runs
+    // its `finally` before returning, which would otherwise overwrite
+    // `_imeFlushFuture` with an already-completed Future and wedge all future
+    // edits for the lifetime of this pane.
+    if (_pendingImeText == null) return Future<void>.value();
+    bool hadError = false;
+    late final Future<void> run;
+    run = _drainImeQueue(store)
+        .then((bool failed) {
+          hadError = failed;
+        })
+        .whenComplete(() {
+          if (identical(_imeFlushFuture, run)) {
+            _imeFlushFuture = null;
+          }
+          if (!mounted) return;
+          if (hadError && _pendingImeText != null) {
+            _imeRetryTimer?.cancel();
+            _imeRetryTimer = Timer(const Duration(milliseconds: 350), () {
+              _imeRetryTimer = null;
+              if (mounted && _pendingImeText != null) {
+                unawaited(_flushImeQueue(store));
+              }
+            });
+          } else if (_pendingImeText != null) {
+            unawaited(_flushImeQueue(store));
+          } else if (_imeFocus.hasFocus) {
+            _scheduleImeReconcile(store);
+          }
+        });
     _imeFlushFuture = run;
     return run;
   }
 
-  Future<void> _drainImeQueue(BrowserStore store) async {
+  Future<bool> _drainImeQueue(BrowserStore store) async {
     bool hadError = false;
-    try {
-      while (mounted && _pendingImeText != null) {
-        final String next = _pendingImeText!;
-        _pendingImeText = null;
-        final String prev = _imeBaseline;
-        if (next == prev) continue;
+    while (mounted && _pendingImeText != null) {
+      final String next = _pendingImeText!;
+      _pendingImeText = null;
+      final String prev = _imeBaseline;
+      if (next == prev) continue;
 
-        int prefix = 0;
-        final int minLen = math.min(prev.length, next.length);
-        while (prefix < minLen && prev.codeUnitAt(prefix) == next.codeUnitAt(prefix)) {
-          prefix++;
-        }
-        final int deletes = prev.length - prefix;
-        final String insert = next.substring(prefix);
+      int prefix = 0;
+      final int minLen = math.min(prev.length, next.length);
+      while (prefix < minLen &&
+          prev.codeUnitAt(prefix) == next.codeUnitAt(prefix)) {
+        prefix++;
+      }
+      final int deletes = prev.length - prefix;
+      final String insert = next.substring(prefix);
 
-        final BrowserInputFocus? focus = store.inputFocus ?? _lastVisibleFocus;
-        final bool isPassword = focus?.inputType == 'password';
-        final bool isOtpLike = _isOtpLikeFocus(focus, next);
-        // Use atomic replaceAll for mid-string replacements / autocomplete
-        // rewrites / bulk clears on regular inputs so cursor position or
-        // keyboard suggestions can never drift from the remote input.
-        // Keep incremental Backspaces + keystrokes for normal typing,
-        // single-char backspaces, passwords, and OTP boxes.
-        final bool useReplaceAll =
-            !isOtpLike &&
-            !isPassword &&
-            ((next.isEmpty && deletes > 6) ||
-                (deletes > 0 && insert.isNotEmpty) ||
-                insert.length > 4 ||
-                deletes > 12);
-        try {
-          if (useReplaceAll) {
-            await store.insertText(next, replaceAll: true);
-          } else {
-            final List<Future<void>> ops = <Future<void>>[];
-            for (int i = 0; i < deletes; i++) {
-              ops.add(
-                store.sendKey(
-                  type: 'keyDown',
-                  key: 'Backspace',
-                  code: 'Backspace',
-                  windowsVirtualKeyCode: 8,
-                ),
-              );
-              ops.add(
-                store.sendKey(
-                  type: 'keyUp',
-                  key: 'Backspace',
-                  code: 'Backspace',
-                  windowsVirtualKeyCode: 8,
-                ),
-              );
-            }
-            if (insert.isNotEmpty) {
-              ops.add(store.insertText(insert, replaceAll: false));
-            }
-            await Future.wait<void>(ops);
+      final BrowserInputFocus? focus = store.inputFocus ?? _lastVisibleFocus;
+      final bool isPassword = focus?.inputType == 'password';
+      final bool isOtpLike = _isOtpLikeFocus(focus, next);
+      // Use atomic replaceAll for mid-string replacements / autocomplete
+      // rewrites / bulk clears on regular inputs so cursor position or
+      // keyboard suggestions can never drift from the remote input.
+      // Keep incremental Backspaces + keystrokes for normal typing,
+      // single-char backspaces, passwords, and OTP boxes.
+      final bool useReplaceAll =
+          !isOtpLike &&
+          !isPassword &&
+          ((next.isEmpty && deletes > 6) ||
+              (deletes > 0 && insert.isNotEmpty) ||
+              insert.length > 4 ||
+              deletes > 12);
+      try {
+        if (useReplaceAll) {
+          await store
+              .insertText(next, replaceAll: true)
+              .timeout(_kImeRpcTimeout);
+        } else {
+          final List<Future<void>> ops = <Future<void>>[];
+          for (int i = 0; i < deletes; i++) {
+            ops.add(
+              store.sendKey(
+                type: 'keyDown',
+                key: 'Backspace',
+                code: 'Backspace',
+                windowsVirtualKeyCode: 8,
+              ),
+            );
+            ops.add(
+              store.sendKey(
+                type: 'keyUp',
+                key: 'Backspace',
+                code: 'Backspace',
+                windowsVirtualKeyCode: 8,
+              ),
+            );
           }
-        } on Object catch (error) {
-          // Preserve unsent text and retry shortly instead of silently
-          // dropping the user's edit on a transient transport error.
-          _pendingImeText ??= next;
-          hadError = true;
-          _reportInputError(error);
-          break;
+          if (insert.isNotEmpty) {
+            ops.add(store.insertText(insert, replaceAll: false));
+          }
+          if (ops.isNotEmpty) {
+            await Future.wait<void>(ops).timeout(_kImeRpcTimeout);
+          }
         }
-        _imeBaseline = next;
-        _lastLocalImeEditAt = DateTime.now();
+      } on Object catch (error) {
+        // Preserve unsent text and retry shortly instead of silently
+        // dropping the user's edit on a transient transport error or timeout.
+        _pendingImeText ??= next;
+        hadError = true;
+        _reportInputError(error);
+        break;
       }
-    } finally {
-      _imeFlushFuture = null;
-      if (mounted) {
-        if (hadError && _pendingImeText != null) {
-          _imeRetryTimer?.cancel();
-          _imeRetryTimer = Timer(const Duration(milliseconds: 350), () {
-            _imeRetryTimer = null;
-            if (mounted && _pendingImeText != null) {
-              unawaited(_flushImeQueue(store));
-            }
-          });
-        } else if (_imeFocus.hasFocus) {
-          _scheduleImeReconcile(store);
-        }
-      }
+      _imeBaseline = next;
+      _lastLocalImeEditAt = DateTime.now();
     }
+    return hadError;
   }
 
   void _queueMouseMove(BrowserStore store, Offset pagePos) {
@@ -1049,11 +1084,26 @@ class _BrowserPaneState extends State<BrowserPane>
                           final String local = _imeController.text;
                           if (focus != null &&
                               focus.focused &&
-                              focus.inputType != 'password' &&
-                              !_isOtpLikeFocus(focus, local) &&
-                              focus.value != local) {
-                            await store.insertText(local, replaceAll: true);
-                            _imeBaseline = local;
+                              focus.inputType != 'password') {
+                            final bool isOtpLike = _isOtpLikeFocus(
+                              focus,
+                              local,
+                            );
+                            if (isOtpLike) {
+                              if (focus.value.isEmpty &&
+                                  local.isNotEmpty &&
+                                  _imeBaseline != local) {
+                                await store
+                                    .insertText(local, replaceAll: false)
+                                    .timeout(_kImeRpcTimeout);
+                                _imeBaseline = local;
+                              }
+                            } else if (focus.value != local) {
+                              await store
+                                  .insertText(local, replaceAll: true)
+                                  .timeout(_kImeRpcTimeout);
+                              _imeBaseline = local;
+                            }
                           }
                           await store.sendKey(
                             type: 'keyDown',
