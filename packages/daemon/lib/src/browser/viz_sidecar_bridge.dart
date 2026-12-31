@@ -406,9 +406,10 @@ class VizSidecarBridge {
     if (scene == null) return;
     final DateTime now = DateTime.now();
     // Safety valve: if a client doesn't send `browser.compositor.ack` (e.g.
-    // older client or dropped packet), recover automatically after 2 seconds.
+    // older client or dropped packet), recover automatically after 5 seconds
+    // without snowballing frames onto a congested mobile relay link.
     if (sub.waitingAck &&
-        now.difference(sub.lastSentAt) < const Duration(seconds: 2)) {
+        now.difference(sub.lastSentAt) < const Duration(seconds: 5)) {
       return;
     }
     if (sub.waitingAck) {

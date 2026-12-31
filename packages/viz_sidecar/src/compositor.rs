@@ -26,6 +26,13 @@ const MAT4_IDENTITY: [f32; 16] = [
 // photographs and smooth gradients exceed this threshold and benefit from
 // high-quality (q=85) JPEG for 8-15x smaller mobile cellular payloads.
 const PHOTO_JPEG_WEBP_THRESHOLD_BYTES: usize = 16 * 1024;
+// Resources larger than this (e.g. full-screen 2x DPR animated <canvas> like
+// hero-fire at 1000x2621 = 2.6M px) skip full-res lossless WebP upfront to
+// avoid burning 80ms CPU and emitting 1.4 MB/frame over mobile relay links.
+const LARGE_RESOURCE_PIXELS: u64 = 300_000;
+const LARGE_OPAQUE_TARGET_PIXELS: u64 = 600_000;
+const LARGE_ALPHA_TARGET_PIXELS: u64 = 160_000;
+const ALPHA_QUANT_WEBP_THRESHOLD_BYTES: usize = 40 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StoredResource {
@@ -481,22 +488,29 @@ impl SidecarEngine {
                             });
                         }
 
+                        let (enc_w, enc_h) = self
+                            .encoded_cache
+                            .get(&tile_id)
+                            .map(|e| (e.width as f32, e.height as f32))
+                            .unwrap_or((res.width as f32, res.height as f32));
+                        let rx = enc_w / (res.width as f32).max(1.0);
+                        let ry = enc_h / (res.height as f32).max(1.0);
                         let qw = (quad.rect.w as f32).max(1.0);
                         let qh = (quad.rect.h as f32).max(1.0);
                         let vx_off = (quad.visible_rect.x - quad.rect.x) as f32;
                         let vy_off = (quad.visible_rect.y - quad.rect.y) as f32;
-                        let sx = (tex_coord_rect.x + (vx_off / qw) * tex_coord_rect.w)
-                            .clamp(0.0, res.width as f32);
-                        let sy = (tex_coord_rect.y + (vy_off / qh) * tex_coord_rect.h)
-                            .clamp(0.0, res.height as f32);
-                        let sw = (((quad.visible_rect.w as f32) / qw) * tex_coord_rect.w)
-                            .clamp(0.0, (res.width as f32) - sx);
-                        let sh = (((quad.visible_rect.h as f32) / qh) * tex_coord_rect.h)
-                            .clamp(0.0, (res.height as f32) - sy);
+                        let sx = ((tex_coord_rect.x + (vx_off / qw) * tex_coord_rect.w) * rx)
+                            .clamp(0.0, enc_w);
+                        let sy = ((tex_coord_rect.y + (vy_off / qh) * tex_coord_rect.h) * ry)
+                            .clamp(0.0, enc_h);
+                        let sw = ((((quad.visible_rect.w as f32) / qw) * tex_coord_rect.w) * rx)
+                            .clamp(0.0, enc_w - sx);
+                        let sh = ((((quad.visible_rect.h as f32) / qh) * tex_coord_rect.h) * ry)
+                            .clamp(0.0, enc_h - sy);
                         let full_tile = sx <= 0.01
                             && sy <= 0.01
-                            && (sw - res.width as f32).abs() <= 0.5
-                            && (sh - res.height as f32).abs() <= 0.5;
+                            && (sw - enc_w).abs() <= 0.5
+                            && (sh - enc_h).abs() <= 0.5;
 
                         out_quads.push(SpeedDialSceneQuad {
                             kind: "tile".to_string(),
@@ -960,12 +974,135 @@ fn is_fully_opaque(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4).all(|px| px[3] == 255)
 }
 
+fn box_downscale_rgba(pixels: &[u8], width: u32, height: u32, factor: u32) -> (u32, u32, Vec<u8>) {
+    if factor <= 1 || width <= 1 || height <= 1 {
+        return (width, height, pixels.to_vec());
+    }
+    let out_w = width.div_ceil(factor).max(1);
+    let out_h = height.div_ceil(factor).max(1);
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let w = width as usize;
+    let h = height as usize;
+    let f = factor as usize;
+
+    for oy in 0..(out_h as usize) {
+        let sy0 = oy * f;
+        let sy1 = (sy0 + f).min(h);
+        for ox in 0..(out_w as usize) {
+            let sx0 = ox * f;
+            let sx1 = (sx0 + f).min(w);
+            let mut sr: u32 = 0;
+            let mut sg: u32 = 0;
+            let mut sb: u32 = 0;
+            let mut sa: u32 = 0;
+            let mut count: u32 = 0;
+            for sy in sy0..sy1 {
+                let row = sy * w;
+                for sx in sx0..sx1 {
+                    let idx = (row + sx) * 4;
+                    sr += pixels[idx] as u32;
+                    sg += pixels[idx + 1] as u32;
+                    sb += pixels[idx + 2] as u32;
+                    sa += pixels[idx + 3] as u32;
+                    count += 1;
+                }
+            }
+            let di = (oy * (out_w as usize) + ox) * 4;
+            out[di] = (sr / count) as u8;
+            out[di + 1] = (sg / count) as u8;
+            out[di + 2] = (sb / count) as u8;
+            out[di + 3] = (sa / count) as u8;
+        }
+    }
+    (out_w, out_h, out)
+}
+
+/// Gentle 4-bit channel quantization for oversized smooth-gradient transparent
+/// canvases (preserves exact 0 and 255 and maintains premultiplied rgb <= a)
+/// so lossless WebP shrinks multi-megabyte animated glow layers by 30-80x.
+fn quantize_rgba_premul_4bit(pixels: &[u8]) -> Vec<u8> {
+    #[inline]
+    fn q4(v: u8) -> u8 {
+        if v == 0 || v == 255 {
+            v
+        } else {
+            let step = ((v as u16 + 8) / 16).min(15) as u8;
+            step * 17
+        }
+    }
+    let mut out = Vec::with_capacity(pixels.len());
+    for px in pixels.chunks_exact(4) {
+        let a = q4(px[3]);
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            out.push(q4(px[0]).min(a));
+            out.push(q4(px[1]).min(a));
+            out.push(q4(px[2]).min(a));
+            out.push(a);
+        }
+    }
+    out
+}
+
+fn downscale_factor_for_budget(width: u32, height: u32, max_pixels: u64) -> u32 {
+    let total = (width as u64) * (height as u64);
+    if total <= max_pixels {
+        return 1;
+    }
+    let ratio = (total as f64) / (max_pixels as f64);
+    (ratio.sqrt().ceil() as u32).clamp(2, 8)
+}
+
 fn encode_stored_resource(res: &StoredResource, tile_id: String) -> io::Result<EncodedTile> {
+    let total_pixels = (res.width as u64) * (res.height as u64);
+    let mut out_w = res.width;
+    let mut out_h = res.height;
+
     let (format, bytes) = if res.is_video {
-        (
-            "jpeg".to_string(),
-            encode_rgba_jpeg(res.width, res.height, &res.pixels, 84)?,
-        )
+        let factor = downscale_factor_for_budget(res.width, res.height, LARGE_OPAQUE_TARGET_PIXELS);
+        if factor > 1 {
+            let (dw, dh, scaled) = box_downscale_rgba(&res.pixels, res.width, res.height, factor);
+            out_w = dw;
+            out_h = dh;
+            ("jpeg".to_string(), encode_rgba_jpeg(dw, dh, &scaled, 80)?)
+        } else {
+            (
+                "jpeg".to_string(),
+                encode_rgba_jpeg(res.width, res.height, &res.pixels, 84)?,
+            )
+        }
+    } else if total_pixels > LARGE_RESOURCE_PIXELS {
+        if is_fully_opaque(&res.pixels) {
+            let factor =
+                downscale_factor_for_budget(res.width, res.height, LARGE_OPAQUE_TARGET_PIXELS);
+            let (dw, dh, buf) = if factor > 1 {
+                box_downscale_rgba(&res.pixels, res.width, res.height, factor)
+            } else {
+                (res.width, res.height, res.pixels.clone())
+            };
+            out_w = dw;
+            out_h = dh;
+            ("jpeg".to_string(), encode_rgba_jpeg(dw, dh, &buf, 82)?)
+        } else {
+            let factor =
+                downscale_factor_for_budget(res.width, res.height, LARGE_ALPHA_TARGET_PIXELS);
+            let (dw, dh, scaled) = box_downscale_rgba(&res.pixels, res.width, res.height, factor);
+            out_w = dw;
+            out_h = dh;
+            let webp = encode_rgba_webp(dw, dh, &scaled)?;
+            if webp.len() > ALPHA_QUANT_WEBP_THRESHOLD_BYTES {
+                let quantized = quantize_rgba_premul_4bit(&scaled);
+                let qwebp = encode_rgba_webp(dw, dh, &quantized)?;
+                if qwebp.len() < webp.len() {
+                    ("webp".to_string(), qwebp)
+                } else {
+                    ("webp".to_string(), webp)
+                }
+            } else {
+                ("webp".to_string(), webp)
+            }
+        }
     } else {
         match encode_rgba_webp(res.width, res.height, &res.pixels) {
             Ok(webp) => {
@@ -975,6 +1112,20 @@ fn encode_stored_resource(res: &StoredResource, tile_id: String) -> io::Result<E
                     if let Ok(jpeg) = encode_rgba_jpeg(res.width, res.height, &res.pixels, 85) {
                         if jpeg.len() * 2 < webp.len() {
                             ("jpeg".to_string(), jpeg)
+                        } else {
+                            ("webp".to_string(), webp)
+                        }
+                    } else {
+                        ("webp".to_string(), webp)
+                    }
+                } else if webp.len() > ALPHA_QUANT_WEBP_THRESHOLD_BYTES * 2 {
+                    let (dw, dh, scaled) = box_downscale_rgba(&res.pixels, res.width, res.height, 2);
+                    let quantized = quantize_rgba_premul_4bit(&scaled);
+                    if let Ok(qwebp) = encode_rgba_webp(dw, dh, &quantized) {
+                        if qwebp.len() * 2 < webp.len() {
+                            out_w = dw;
+                            out_h = dh;
+                            ("webp".to_string(), qwebp)
                         } else {
                             ("webp".to_string(), webp)
                         }
@@ -995,8 +1146,8 @@ fn encode_stored_resource(res: &StoredResource, tile_id: String) -> io::Result<E
     Ok(EncodedTile {
         tile_id,
         format,
-        width: res.width,
-        height: res.height,
+        width: out_w,
+        height: out_h,
         bytes,
         base64_data,
     })
@@ -1293,5 +1444,80 @@ mod tests {
         assert!((commit.quads[1].y - 52.0).abs() < 0.01);
         assert!((commit.quads[1].width - 100.0).abs() < 0.01);
         assert!((commit.quads[1].opacity.unwrap() - 0.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn downscales_and_compresses_oversized_transparent_canvas_and_scales_src_rect() {
+        let mut engine = SidecarEngine::new("tab-1");
+        let w = 800u32;
+        let h = 1200u32;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                // Smooth radial-like transparent ember gradient (like hero-fire).
+                let a = (((x / 4) + (y / 6)) % 200) as u8;
+                pixels[idx] = a;
+                pixels[idx + 1] = a / 2;
+                pixels[idx + 2] = a / 8;
+                pixels[idx + 3] = a;
+            }
+        }
+        let (tid, _) = engine
+            .ingest_resource(ResourcePixelsMsg {
+                resource_id: 77,
+                width: w,
+                height: h,
+                pixel_format: 1,
+                is_video: false,
+                pixels,
+            })
+            .unwrap();
+
+        let scene = SceneFrameMsg {
+            frame_seq: 1,
+            timestamp_us: 1000,
+            viewport_width: 800,
+            viewport_height: 1200,
+            device_scale_factor: 2.0,
+            page_scale_factor: 1.0,
+            root_scroll_x: 0.0,
+            root_scroll_y: 0.0,
+            root_bg_argb: 0xFF000000,
+            content_rect: RectI { x: 0, y: 0, w: 800, h: 1200 },
+            scroll_nodes: vec![],
+            hit_regions: vec![],
+            render_passes: vec![RenderPassMsg {
+                pass_id: 1,
+                output_rect: RectI { x: 0, y: 0, w: 800, h: 1200 },
+                damage_rect: RectI { x: 0, y: 0, w: 800, h: 1200 },
+                transform_to_root: MAT4_IDENTITY,
+                has_transparent_bg: false,
+                quads: vec![DrawQuadMsg {
+                    flags: 0,
+                    blend_mode: 0,
+                    opacity: 1.0,
+                    rect: RectI { x: 0, y: 0, w: 800, h: 1200 },
+                    visible_rect: RectI { x: 0, y: 0, w: 800, h: 600 },
+                    clip_rect: None,
+                    transform: MAT4_IDENTITY,
+                    payload: QuadPayload::Texture {
+                        resource_id: 77,
+                        uv_rect: RectF { x: 0.0, y: 0.0, w: 800.0, h: 1200.0 },
+                        bg_argb: 0,
+                    },
+                }],
+            }],
+        };
+
+        let (uploads, commit, _) = engine.process_scene(&scene);
+        assert_eq!(uploads.len(), 1);
+        let enc = engine.get_encoded_tile(&tid).unwrap();
+        assert!(enc.width < w && enc.height < h);
+        // Must compress dramatically below raw/lossless size.
+        assert!(enc.bytes.len() < 120 * 1024);
+        // src_h must be scaled into encoded tile coordinates (half of enc.height).
+        let q = &commit.quads[0];
+        assert!((q.src_h.unwrap() - (enc.height as f32) * 0.5).abs() < 1.0);
     }
 }

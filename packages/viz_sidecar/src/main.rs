@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const ANIMATION_PACE_INTERVAL: Duration = Duration::from_millis(50);
 
 use compositor::{EncodedTile, SidecarEngine, SpeedDialSceneCommit, SpeedDialTileNotification};
 use protocol::{read_message, VizMessage};
@@ -309,6 +311,8 @@ fn main() -> io::Result<()> {
         thread::spawn(move || {
             let mut reader = BufReader::new(stream);
             let mut engine = SidecarEngine::new(cfg_conn.target_id.clone());
+            let mut last_broadcast_at: Option<Instant> = None;
+            let mut last_layout_sig: Option<(u32, u32, i32, i32, i32, usize)> = None;
             eprintln!("[viz-sidecar] Chromium viz connection #{conn_id} accepted");
 
             loop {
@@ -354,6 +358,38 @@ fn main() -> io::Result<()> {
                         }
 
                         let seen = frames_conn.fetch_add(1, Ordering::Relaxed) + 1;
+                        // Pace pure background animations (unchanged viewport,
+                        // scroll, scale, and quad count) to ~20fps so 60Hz
+                        // <canvas> loops never saturate the daemon JSONL pipe,
+                        // while scrolls, zooms, and layout updates broadcast at
+                        // 0ms latency.
+                        let root_quads = scene
+                            .render_passes
+                            .last()
+                            .map(|p| p.quads.len())
+                            .unwrap_or(0);
+                        let layout_sig = (
+                            scene.viewport_width,
+                            scene.viewport_height,
+                            (scene.root_scroll_x * 2.0).round() as i32,
+                            (scene.root_scroll_y * 2.0).round() as i32,
+                            (scene.page_scale_factor * 100.0).round() as i32,
+                            root_quads,
+                        );
+                        let now = Instant::now();
+                        let layout_changed = last_layout_sig != Some(layout_sig);
+                        if !layout_changed
+                            && seen > 5
+                            && cfg_conn.max_frames.is_none()
+                            && last_broadcast_at
+                                .map(|t| now.duration_since(t) < ANIMATION_PACE_INTERVAL)
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        last_layout_sig = Some(layout_sig);
+                        last_broadcast_at = Some(now);
+
                         let (_tiles, commit, stats) = engine.process_scene(&scene);
                         if stats.frame_seq <= 5 || stats.new_tiles_sent > 0 || (stats.frame_seq % 120) == 0 {
                             eprintln!(
