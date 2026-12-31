@@ -719,6 +719,82 @@ void main() {
       // pageScale 0.5 -> (400, 700) in CDP layout coordinates.
       expect(tap.x, closeTo(400, 20));
       expect(tap.y, closeTo(700, 30));
+
+      // Horizontal-only nested scroller (maxScrollX > 0, maxScrollY == 0)
+      // covering the viewport (like speeddial.sh) must NOT hijack vertical
+      // root document scrolling into mouseWheel pass-through.
+      fake.emitBrowserScene(
+        BrowserSceneCommit(
+          targetId: tabId,
+          seq: 100,
+          viewportWidth: 411,
+          viewportHeight: 701,
+          deviceScaleFactor: 2.0,
+          pageScale: 1.0,
+          scrollNodes: const <BrowserScrollNode>[
+            BrowserScrollNode(
+              id: 0,
+              x: 0,
+              y: 0,
+              width: 411,
+              height: 701,
+              maxScrollX: 0,
+              maxScrollY: 7500,
+              contentWidth: 411,
+              contentHeight: 8201,
+            ),
+            BrowserScrollNode(
+              id: 4,
+              parentId: 0,
+              x: 0,
+              y: 0,
+              width: 720,
+              height: 673,
+              maxScrollX: 320,
+              maxScrollY: 0,
+              contentWidth: 1040,
+              contentHeight: 673,
+            ),
+          ],
+          quads: const <BrowserSceneQuad>[
+            BrowserSceneQuad(
+              kind: 'tile',
+              tileId: 'fake_tile_0',
+              scrollNodeId: 0,
+              x: 0,
+              y: 0,
+              width: 411,
+              height: 701,
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+
+      fake.recordedBrowserScrolls.clear();
+      fake.recordedBrowserPointers.clear();
+      await tester.dragFrom(center, const Offset(0, -140));
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(fake.recordedBrowserScrolls, isNotEmpty);
+      expect(fake.recordedBrowserScrolls.last.scrollY, greaterThan(0));
+      expect(
+        fake.recordedBrowserPointers.where((p) => p.kind == 'wheel'),
+        isEmpty,
+      );
+
+      // Horizontal drag inside that same nested scroller passes wheel events
+      // without emitting a stale root scroll reset on finger lift.
+      fake.recordedBrowserScrolls.clear();
+      fake.recordedBrowserPointers.clear();
+      await tester.dragFrom(center, const Offset(-100, 0));
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(
+        fake.recordedBrowserPointers.where((p) => p.kind == 'wheel'),
+        isNotEmpty,
+      );
+      expect(fake.recordedBrowserScrolls, isEmpty);
     },
   );
 

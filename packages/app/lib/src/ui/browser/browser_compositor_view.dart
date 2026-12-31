@@ -62,8 +62,6 @@ class BrowserCompositorController extends ChangeNotifier {
   Timer? _syncTimer;
   DateTime _lastSyncSentAt = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
-  double _lastServerScrollX = 0;
-  double _lastServerScrollY = 0;
   double _pendingVelX = 0;
   double _pendingVelY = 0;
   bool _disposed = false;
@@ -97,11 +95,6 @@ class BrowserCompositorController extends ChangeNotifier {
 
     double nextX = _scrollX;
     double nextY = _scrollY;
-    final bool serverMoved =
-        (root.scrollX - _lastServerScrollX).abs() > 2.0 ||
-        (root.scrollY - _lastServerScrollY).abs() > 2.0;
-    _lastServerScrollX = root.scrollX;
-    _lastServerScrollY = root.scrollY;
 
     if (!isInteracting) {
       final bool serverCaughtUp =
@@ -111,10 +104,10 @@ class BrowserCompositorController extends ChangeNotifier {
         _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
         nextX = root.scrollX;
         nextY = root.scrollY;
-      } else if (serverMoved && DateTime.now().isAfter(_scrollGraceUntil)) {
-        // Only adopt a different server scroll offset when the page itself
-        // actively moved after our local scroll grace window expired — never
-        // snap backwards to an unchanged stale pre-scroll frame over slow 5G.
+      } else if (DateTime.now().isAfter(_scrollGraceUntil)) {
+        // Once the in-flight sync grace window expires and the user is idle,
+        // always reconcile to Chromium's authoritative scroll offset so
+        // delta prediction can never remain permanently desynced.
         nextX = root.scrollX;
         nextY = root.scrollY;
       }
@@ -138,8 +131,6 @@ class BrowserCompositorController extends ChangeNotifier {
     _scrollY = 0;
     _maxScrollX = 0;
     _maxScrollY = 0;
-    _lastServerScrollX = 0;
-    _lastServerScrollY = 0;
     _zoomScale = 1.0;
     _zoomOffset = Offset.zero;
     _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -166,9 +157,12 @@ class BrowserCompositorController extends ChangeNotifier {
   }
 
   /// Cancels an active single-finger drag without starting a fling or sending
-  /// a scroll end (used when a second finger lands to transition into pinch).
-  void cancelDrag() {
+  /// a scroll end (used when transitioning into pinch or pass-through wheel).
+  void cancelDrag({bool clearGrace = false}) {
     _dragging = false;
+    if (clearGrace) {
+      _scrollGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
+    }
   }
 
   void applyScrollDelta(
@@ -490,6 +484,7 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
   Offset _gestureStartFocal = Offset.zero;
   bool _gestureWasPinch = false;
   bool _gesturePassThrough = false;
+  bool _gestureUsedPassThroughWheel = false;
   bool _mouseDragging = false;
   Offset _lastMouseDragPagePos = Offset.zero;
   PointerDeviceKind? _gestureKind;
@@ -693,17 +688,39 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
     return false;
   }
 
-  bool _isInsideNestedScroller(Offset viewportCssPos) {
+  /// Returns true only when [viewportCssPos] lies inside a nested scroll
+  /// container that can actually scroll along the dominant drag axis in the
+  /// requested direction. Horizontal-only carousels (maxScrollY == 0) never
+  /// hijack vertical page scrolls, and scrollers at their boundary chain
+  /// cleanly to root document scrolling.
+  bool _shouldPassThroughNestedScroll(
+    Offset viewportCssPos,
+    double scrollDeltaX,
+    double scrollDeltaY,
+  ) {
     final BrowserSceneCommit? scene = widget.store.currentScene;
     if (scene == null) return false;
+    final bool vertical = scrollDeltaY.abs() >= scrollDeltaX.abs();
     for (final BrowserScrollNode node in scene.scrollNodes) {
       if (node.id == 0) continue;
-      if (node.maxScrollX <= 0 && node.maxScrollY <= 0) continue;
-      if (viewportCssPos.dx >= node.x &&
-          viewportCssPos.dx <= node.x + node.width &&
-          viewportCssPos.dy >= node.y &&
-          viewportCssPos.dy <= node.y + node.height) {
-        return true;
+      if (viewportCssPos.dx < node.x ||
+          viewportCssPos.dx > node.x + node.width ||
+          viewportCssPos.dy < node.y ||
+          viewportCssPos.dy > node.y + node.height) {
+        continue;
+      }
+      if (vertical) {
+        if (node.maxScrollY <= 1.0) continue;
+        final bool canScroll = scrollDeltaY > 0
+            ? node.scrollY < node.maxScrollY - 1.0
+            : node.scrollY > 1.0;
+        if (canScroll) return true;
+      } else {
+        if (node.maxScrollX <= 1.0) continue;
+        final bool canScroll = scrollDeltaX > 0
+            ? node.scrollX < node.maxScrollX - 1.0
+            : node.scrollX > 1.0;
+        if (canScroll) return true;
       }
     }
     return false;
@@ -795,10 +812,15 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
               onPointerSignal: (PointerSignalEvent signal) {
                 if (widget.offline || signal is! PointerScrollEvent) return;
                 final Offset pos = screenToViewportCss(signal.localPosition);
+                final double scrollDx =
+                    signal.scrollDelta.dx * layoutPerWidgetX;
+                final double scrollDy =
+                    signal.scrollDelta.dy * layoutPerWidgetY;
                 if (_isPassThrough(pos) ||
-                    _isInsideNestedScroller(pos) ||
+                    _shouldPassThroughNestedScroll(pos, scrollDx, scrollDy) ||
                     (_controller.maxScrollX <= 0 &&
                         _controller.maxScrollY <= 0)) {
+                  _controller.cancelDrag(clearGrace: true);
                   widget.onPassThroughWheel(
                     pagePos: pos,
                     deltaX: signal.scrollDelta.dx,
@@ -806,10 +828,7 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   );
                   return;
                 }
-                _controller.applyScrollDelta(
-                  signal.scrollDelta.dx * layoutPerWidgetX,
-                  signal.scrollDelta.dy * layoutPerWidgetY,
-                );
+                _controller.applyScrollDelta(scrollDx, scrollDy);
               },
               onPointerPanZoomStart: (PointerPanZoomStartEvent event) {
                 _trackpadStartScale = _controller.zoomScale;
@@ -858,10 +877,13 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                 final Offset delta = event.localPanDelta;
                 if (delta == Offset.zero) return;
                 final Offset pos = screenToViewportCss(event.localPosition);
+                final double scrollDx = -delta.dx * layoutPerWidgetX;
+                final double scrollDy = -delta.dy * layoutPerWidgetY;
                 if (_isPassThrough(pos) ||
-                    _isInsideNestedScroller(pos) ||
+                    _shouldPassThroughNestedScroll(pos, scrollDx, scrollDy) ||
                     (_controller.maxScrollX <= 0 &&
                         _controller.maxScrollY <= 0)) {
+                  _controller.cancelDrag(clearGrace: true);
                   widget.onPassThroughWheel(
                     pagePos: pos,
                     deltaX: -delta.dx,
@@ -869,10 +891,7 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   );
                   return;
                 }
-                _controller.applyScrollDelta(
-                  -delta.dx * layoutPerWidgetX,
-                  -delta.dy * layoutPerWidgetY,
-                );
+                _controller.applyScrollDelta(scrollDx, scrollDy);
               },
               onPointerPanZoomEnd: (_) {
                 _trackpadPinching = false;
@@ -919,6 +938,7 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                   _gestureStartOffset = _controller.zoomOffset;
                   _gestureStartFocal = details.localFocalPoint;
                   _gestureWasPinch = details.pointerCount >= 2;
+                  _gestureUsedPassThroughWheel = false;
                   final Offset pos = screenToViewportCss(
                     details.localFocalPoint,
                   );
@@ -1023,18 +1043,23 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                     final Offset pos = screenToViewportCss(
                       details.localFocalPoint,
                     );
-                    if (_isInsideNestedScroller(pos)) {
+                    final double scrollDx = -delta.dx * layoutPerWidgetX;
+                    final double scrollDy = -delta.dy * layoutPerWidgetY;
+                    if (_shouldPassThroughNestedScroll(
+                      pos,
+                      scrollDx,
+                      scrollDy,
+                    )) {
+                      _gestureUsedPassThroughWheel = true;
+                      _controller.cancelDrag(clearGrace: true);
                       widget.onPassThroughWheel(
                         pagePos: pos,
-                        deltaX: -delta.dx * layoutPerWidgetX,
-                        deltaY: -delta.dy * layoutPerWidgetY,
+                        deltaX: scrollDx,
+                        deltaY: scrollDy,
                       );
                       return;
                     }
-                    _controller.applyScrollDelta(
-                      -delta.dx * layoutPerWidgetX,
-                      -delta.dy * layoutPerWidgetY,
-                    );
+                    _controller.applyScrollDelta(scrollDx, scrollDy);
                   }
                 },
                 onScaleEnd: (ScaleEndDetails details) {
@@ -1059,11 +1084,17 @@ class _BrowserCompositorViewState extends State<BrowserCompositorView>
                     return;
                   }
                   final bool wasPinch = _gestureWasPinch;
+                  final bool usedPassThroughWheel =
+                      _gestureUsedPassThroughWheel;
                   _gestureWasPinch = false;
+                  _gestureUsedPassThroughWheel = false;
                   if (wasPinch) {
                     if (_controller.zoomScale <= 1.03) {
                       _controller.resetZoom();
                     }
+                    return;
+                  }
+                  if (usedPassThroughWheel) {
                     return;
                   }
                   if (_controller.zoomScale > 1.02) return;
