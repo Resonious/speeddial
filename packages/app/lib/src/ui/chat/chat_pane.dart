@@ -275,6 +275,7 @@ class _SessionSurfaceState extends State<_SessionSurface> {
   bool _choosingFile = false;
   bool _restoring = false;
   bool _waking = false;
+  int _lastReconciledSendRevision = 0;
 
   Future<void> _restore() async {
     if (_restoring) return;
@@ -316,6 +317,10 @@ class _SessionSurfaceState extends State<_SessionSurface> {
   @override
   void initState() {
     super.initState();
+    _lastReconciledSendRevision = widget.data.drafts.reconciledRevisionFor(
+      widget.daemonId,
+      widget.sessionId,
+    );
     _commands = switch (widget.data.sessions
         .byId(widget.sessionId)
         ?.providerId) {
@@ -393,11 +398,22 @@ class _SessionSurfaceState extends State<_SessionSurface> {
         chat,
         data.sessions,
         data.connections,
+        data.drafts,
         data.replies,
         _followLatestRequest,
         _continuing,
       ]),
       builder: (BuildContext context, Widget? _) {
+        final int reconciledSendRevision = data.drafts.reconciledRevisionFor(
+          daemonId,
+          sessionId,
+        );
+        if (reconciledSendRevision != _lastReconciledSendRevision) {
+          _lastReconciledSendRevision = reconciledSendRevision;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) dismissToast(context, kConnectionLostMessage);
+          });
+        }
         final List<SessionEvent> events = chat.eventViewFor(sessionId);
         final SessionStatus status = chat.statusOf(sessionId);
         // A turn last heard running on a daemon out of reach may be long
@@ -657,6 +673,11 @@ class _SessionSurfaceState extends State<_SessionSurface> {
                 },
                 draft: data.drafts.textFor(daemonId, sessionId),
                 onDraftChanged: _saveDraft,
+                reconciledSendRevision: reconciledSendRevision,
+                reconciledDraftText: data.drafts.lastReconciledDraftTextFor(
+                  daemonId,
+                  sessionId,
+                ),
                 sharedAttachments: data.shares.stagedFor(daemonId, sessionId),
                 onRemoveSharedAttachment: (OutgoingAttachment file) =>
                     data.shares.removeStaged(
@@ -794,14 +815,18 @@ class _SessionSurfaceState extends State<_SessionSurface> {
 
   Future<void> _sendMessage(
     String text,
-    List<OutgoingAttachment> attachments,
-  ) async {
+    List<OutgoingAttachment> attachments, {
+    String? draftText,
+    VoidCallback? onDraftConfirmed,
+  }) async {
     try {
       await widget.data.chat.send(
         widget.daemonId,
         widget.sessionId,
         text,
         attachments: attachments,
+        draftText: draftText,
+        onDraftConfirmed: onDraftConfirmed,
       );
     } on DaemonError catch (error) {
       await _showError(error);
@@ -883,7 +908,27 @@ class _SessionSurfaceState extends State<_SessionSurface> {
     String text,
     List<OutgoingAttachment> attachments,
   ) async {
-    final String? providerId = widget.data.sessions
+    final AppData data = widget.data;
+    final List<OutgoingAttachment> shared = List<OutgoingAttachment>.of(
+      data.shares.stagedFor(widget.daemonId, widget.sessionId),
+    );
+    final List<ReplyDraft> replies = List<ReplyDraft>.of(
+      data.replies.repliesFor(widget.daemonId, widget.sessionId),
+    );
+    final List<int> replyIds = <int>[
+      for (final ReplyDraft reply in replies) reply.id,
+    ];
+    final String draftText = replies.isEmpty ? text : parseReplies(text).body;
+    void onDraftConfirmed() {
+      if (shared.isNotEmpty) {
+        data.shares.removeStaged(widget.daemonId, widget.sessionId, shared);
+      }
+      if (replyIds.isNotEmpty) {
+        data.replies.remove(widget.daemonId, widget.sessionId, replyIds);
+      }
+    }
+
+    final String? providerId = data.sessions
         .byId(widget.sessionId)
         ?.providerId;
     final int space = text.indexOf(' ');
@@ -891,7 +936,12 @@ class _SessionSurfaceState extends State<_SessionSurface> {
         ? text.substring(1, space < 0 ? text.length : space)
         : '';
     if ((providerId != 'codex' && providerId != 'ante') || name.isEmpty) {
-      await _sendMessage(text, attachments);
+      await _sendMessage(
+        text,
+        attachments,
+        draftText: draftText,
+        onDraftConfirmed: onDraftConfirmed,
+      );
       return;
     }
     if (attachments.isNotEmpty) {
@@ -916,11 +966,13 @@ class _SessionSurfaceState extends State<_SessionSurface> {
       return;
     }
     try {
-      await widget.data.chat.runCommand(
+      await data.chat.runCommand(
         widget.daemonId,
         widget.sessionId,
         name,
         arguments: arguments,
+        draftText: draftText,
+        onDraftConfirmed: onDraftConfirmed,
       );
     } on DaemonError catch (error) {
       await _showError(error);

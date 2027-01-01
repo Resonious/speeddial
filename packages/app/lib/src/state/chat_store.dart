@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart'
-    show ValueListenable, ValueNotifier, immutable;
+    show ValueListenable, ValueNotifier, VoidCallback, immutable;
 
 import 'store_base.dart';
 
@@ -10,6 +10,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../api/daemon_client.dart';
 import '../api/saved_history_client.dart';
+import 'drafts_store.dart';
 import 'streamed_attachment.dart';
 
 /// Composite `daemonId/sessionId` key backing the store's maps. Session ids
@@ -118,6 +119,14 @@ class _SessionBuffer {
   /// Ids in [outgoing] whose send the daemon already acknowledged.
   final Set<int> acknowledged = <int>{};
 
+  /// Ids of in-flight [outgoing] entries already retired by a live daemon echo
+  /// or queue update before the RPC response arrived.
+  final Set<int> retiredByEcho = <int>{};
+
+  /// Queue message ids present before each in-flight [outgoing] send started,
+  /// so a live `session.queue` notification can recognize a newly enqueued item.
+  final Map<int, Set<String>> inFlightQueueBaselines = <int, Set<String>>{};
+
   /// Seqs of `userMessage` events that retired an [outgoing] entry.
   final Set<int> deliveredSeqs = <int>{};
   late final Set<int> deliveredView = UnmodifiableSetView(deliveredSeqs);
@@ -186,17 +195,21 @@ class _ChunkRun {
 class ChatStore extends StoreBase {
   ChatStore({
     required DaemonClient Function(String daemonId) clientFor,
+    DraftsStore? drafts,
     this.historyPageSize = 500,
     this.retainedSessionLimit = 0,
   }) : assert(historyPageSize > 0),
        assert(retainedSessionLimit >= 0),
        // ignore: prefer_initializing_formals
-       _clientFor = clientFor;
+       _clientFor = clientFor,
+       // ignore: prefer_initializing_formals
+       _drafts = drafts;
 
   Object? _lastError;
   Object? get lastError => _lastError;
 
   final DaemonClient Function(String daemonId) _clientFor;
+  final DraftsStore? _drafts;
 
   /// Number of raw persisted events requested per backwards history page.
   final int historyPageSize;
@@ -496,17 +509,46 @@ class ChatStore extends StoreBase {
     }
   }
 
+  /// Returns the pre-send baseline for `(daemonId, sessionId)` when the
+  /// session's authoritative history is loaded and the daemon is connected,
+  /// or null otherwise.
+  ({int afterSeq, Set<String> existingQueueIds})? sendBaselineFor(
+    String daemonId,
+    String sessionId,
+  ) {
+    final _SessionBuffer? buffer = _buffers[_scopedKey(daemonId, sessionId)];
+    if (buffer == null || !buffer.historyLoaded || buffer.savedOnly) {
+      return null;
+    }
+    if (!_clientFor(daemonId).isConnected) return null;
+    return (
+      afterSeq: buffer.maxSeq,
+      existingQueueIds: <String>{
+        for (final QueuedMessage m
+            in buffer.queue?.messages ?? const <QueuedMessage>[])
+          m.id,
+      },
+    );
+  }
+
   /// Starts a turn. Events flow into the buffer via [watchSession].
   ///
   /// For a watched session the message is listed by [outgoingFor] from the
   /// moment the request leaves until the daemon's `userMessage` echo lands,
   /// so the UI can show it at once; a rejected send drops it again before
   /// the error is rethrown.
+  ///
+  /// When [draftText] is given (composer sends, not Continue/control actions),
+  /// a connection drop while `sessions.send` is in flight keeps a
+  /// [PendingDraftSend] in [DraftsStore] so reconnect/resync clears the
+  /// restored draft if the daemon did receive the message.
   Future<void> send(
     String daemonId,
     String sessionId,
     String text, {
     List<OutgoingAttachment> attachments = const [],
+    String? draftText,
+    VoidCallback? onDraftConfirmed,
   }) {
     // Inline payloads past the protocol caps go up as chunked uploads (and
     // reach the agent as a file) instead of being rejected by the daemon.
@@ -541,29 +583,42 @@ class ChatStore extends StoreBase {
       return queued != null;
     }
 
-    return _sendOutgoing(daemonId, sessionId, text, attachments, () async {
-      final DaemonClient client = _clientFor(daemonId);
-      if (upload == null) return deliver(client, outgoing);
-      final List<String> uploadIds = <String>[];
-      try {
-        final List<OutgoingAttachment> sent = await uploadStreamedAttachments(
-          client,
-          outgoing,
-          uploadIds,
-          upload,
-        );
-        return await deliver(client, sent);
-      } on Object {
-        for (final String id in uploadIds) {
-          // The send's own error is what gets recorded and rethrown; a failed
-          // cancel only leaves a staged upload the daemon expires in an hour.
-          unawaited(
-            client.cancelUpload(id).then<void>((_) {}, onError: (Object _) {}),
-          );
+    return _sendOutgoing(
+      daemonId,
+      sessionId,
+      text,
+      attachments,
+      (VoidCallback markDispatched) async {
+        final DaemonClient client = _clientFor(daemonId);
+        if (upload == null) {
+          markDispatched();
+          return deliver(client, outgoing);
         }
-        rethrow;
-      }
-    }, upload: upload);
+        final List<String> uploadIds = <String>[];
+        try {
+          final List<OutgoingAttachment> sent = await uploadStreamedAttachments(
+            client,
+            outgoing,
+            uploadIds,
+            upload,
+          );
+          markDispatched();
+          return await deliver(client, sent);
+        } on Object {
+          for (final String id in uploadIds) {
+            // The send's own error is what gets recorded and rethrown; a failed
+            // cancel only leaves a staged upload the daemon expires in an hour.
+            unawaited(
+              client.cancelUpload(id).then<void>((_) {}, onError: (Object _) {}),
+            );
+          }
+          rethrow;
+        }
+      },
+      upload: upload,
+      draftText: draftText,
+      onDraftConfirmed: onDraftConfirmed,
+    );
   }
 
   Future<List<NativeCommand>> listCommands(String daemonId, String sessionId) =>
@@ -576,6 +631,8 @@ class ChatStore extends StoreBase {
     String sessionId,
     String name, {
     String arguments = '',
+    String? draftText,
+    VoidCallback? onDraftConfirmed,
   }) => _sendOutgoing(
     daemonId,
     sessionId,
@@ -583,11 +640,14 @@ class ChatStore extends StoreBase {
     // as the turn's user event.
     '/$name${arguments.isEmpty ? '' : ' $arguments'}',
     const <OutgoingAttachment>[],
-    () async {
+    (VoidCallback markDispatched) async {
+      markDispatched();
       await _clientFor(daemonId)
           .runCommand(sessionId, name, arguments: arguments);
       return false;
     },
+    draftText: draftText,
+    onDraftConfirmed: onDraftConfirmed,
   );
 
   /// Runs [request], showing the message as outgoing until the daemon
@@ -598,8 +658,10 @@ class ChatStore extends StoreBase {
     String sessionId,
     String text,
     List<OutgoingAttachment> attachments,
-    Future<bool> Function() request, {
+    Future<bool> Function(VoidCallback markDispatched) request, {
     ValueListenable<double>? upload,
+    String? draftText,
+    VoidCallback? onDraftConfirmed,
   }) async {
     final _SessionBuffer? buffer = _buffers[_scopedKey(daemonId, sessionId)];
     final OutgoingMessage? message = buffer?.eventSub == null
@@ -613,18 +675,99 @@ class ChatStore extends StoreBase {
           );
     if (message != null) {
       buffer!.outgoing.add(message);
+      buffer.inFlightQueueBaselines[message.id] = <String>{
+        for (final QueuedMessage m
+            in buffer.queue?.messages ?? const <QueuedMessage>[])
+          m.id,
+      };
       _scheduleNotify();
     }
+    PendingDraftSend? pendingDraft;
+    void markDispatched() {
+      final DraftsStore? drafts = _drafts;
+      if (draftText == null || drafts == null) return;
+      final ({int afterSeq, Set<String> existingQueueIds})? baseline =
+          sendBaselineFor(daemonId, sessionId);
+      if (baseline == null) {
+        unawaited(
+          drafts
+              .clearPendingSend(daemonId, sessionId)
+              .then<void>((_) {}, onError: (Object _) {}),
+        );
+        return;
+      }
+      final PendingDraftSend next = PendingDraftSend(
+        draftText: draftText,
+        wireText: text,
+        attachmentNames: <String>[
+          for (final OutgoingAttachment a in attachments) a.name,
+        ],
+        attachmentMimeTypes: <String>[
+          for (final OutgoingAttachment a in attachments) a.mimeType,
+        ],
+        afterSeq: baseline.afterSeq,
+        existingQueueIds: baseline.existingQueueIds,
+        onConfirmed: onDraftConfirmed,
+      );
+      pendingDraft = next;
+      unawaited(
+        drafts
+            .setPendingSend(daemonId, sessionId, next)
+            .then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+
     final bool queued;
     try {
-      queued = await request();
+      queued = await request(markDispatched);
     } on Object catch (error) {
+      if (message != null) {
+        buffer!.inFlightQueueBaselines.remove(message.id);
+        // If the daemon's live userMessage echo or session.queue notification
+        // already retired this message before the socket closed, the daemon
+        // accepted it — do not surface a false send failure or restore the draft.
+        if (error is DaemonConnectionError &&
+            buffer.retiredByEcho.remove(message.id)) {
+          final PendingDraftSend? tracked = pendingDraft;
+          if (tracked != null) {
+            unawaited(
+              _drafts
+                  ?.clearPendingSend(daemonId, sessionId, ifMatches: tracked)
+                  .then<void>((_) {}, onError: (Object _) {}),
+            );
+          }
+          return;
+        }
+        buffer.retiredByEcho.remove(message.id);
+      }
+      if (error is! DaemonConnectionError) {
+        final PendingDraftSend? tracked = pendingDraft;
+        if (tracked != null) {
+          unawaited(
+            _drafts
+                ?.clearPendingSend(daemonId, sessionId, ifMatches: tracked)
+                .then<void>((_) {}, onError: (Object _) {}),
+          );
+        }
+      }
       _lastError = error;
       _scheduleNotify();
       if (message != null && buffer!.outgoing.remove(message)) {
         _scheduleNotify();
       }
       rethrow;
+    }
+    if (message != null) {
+      buffer!.inFlightQueueBaselines.remove(message.id);
+      buffer.retiredByEcho.remove(message.id);
+    }
+    final PendingDraftSend? tracked = pendingDraft;
+    if (tracked != null) {
+      unawaited(
+        _drafts
+            ?.clearPendingSend(daemonId, sessionId, ifMatches: tracked)
+            .then<void>((_) {}, onError: (Object _) {}),
+      );
     }
     if (message == null || !buffer!.outgoing.contains(message)) return;
     if (queued) {
@@ -736,7 +879,33 @@ class ChatStore extends StoreBase {
       }
     }
     buffer.queue = next;
+    if (next != null) {
+      _retireOutgoingFromQueue(buffer, next);
+      _reconcilePendingDraft(buffer, queue: next);
+    }
     _scheduleNotify();
+  }
+
+  /// Retires any in-flight [outgoing] message that appeared as a newly queued
+  /// entry on `session.queue`, so a subsequent connection drop before the RPC
+  /// ack does not treat an already-queued message as failed.
+  void _retireOutgoingFromQueue(_SessionBuffer buffer, SessionQueue queue) {
+    if (buffer.outgoing.isEmpty || buffer.inFlightQueueBaselines.isEmpty) return;
+    for (int i = buffer.outgoing.length - 1; i >= 0; i--) {
+      final OutgoingMessage message = buffer.outgoing[i];
+      final Set<String>? baseline = buffer.inFlightQueueBaselines[message.id];
+      if (baseline == null) continue;
+      final bool matched = queue.messages.any(
+        (QueuedMessage queued) =>
+            !baseline.contains(queued.id) &&
+            queued.text == message.text &&
+            queued.attachments.length == message.attachments.length,
+      );
+      if (!matched) continue;
+      buffer.outgoing.removeAt(i);
+      buffer.inFlightQueueBaselines.remove(message.id);
+      buffer.retiredByEcho.add(message.id);
+    }
   }
 
   /// Fetches the queue once per watch and after reconnects. Daemons that
@@ -1413,6 +1582,7 @@ class ChatStore extends StoreBase {
       case final UserMessageEvent message:
         _deliverOutgoing(buffer, message);
         if (live) _deliverQueued(buffer, message);
+        _reconcilePendingDraft(buffer, userMessage: message);
       case TurnCompleteEvent():
         if (live) _statusById[buffer.key] = SessionStatus.idle;
         _dropAcknowledged(buffer);
@@ -1441,10 +1611,43 @@ class ChatStore extends StoreBase {
         continue;
       }
       outgoing.removeAt(i);
+      buffer.inFlightQueueBaselines.remove(message.id);
+      buffer.retiredByEcho.add(message.id);
       buffer.acknowledged.remove(message.id);
       final int? seq = event.seq;
       if (seq != null) buffer.deliveredSeqs.add(seq);
       return;
+    }
+  }
+
+  /// Checks whether an ambiguous (connection-dropped or pre-restart) send for
+  /// [buffer]'s session has now been confirmed by [userMessage] or [queue].
+  void _reconcilePendingDraft(
+    _SessionBuffer buffer, {
+    UserMessageEvent? userMessage,
+    SessionQueue? queue,
+  }) {
+    final DraftsStore? drafts = _drafts;
+    if (drafts == null) return;
+    final PendingDraftSend? pending = drafts.pendingSendFor(
+      buffer.daemonId,
+      buffer.sessionId,
+    );
+    if (pending == null) return;
+    if (userMessage != null) {
+      if (!pending.matchesUserMessage(userMessage)) return;
+      final int? seq = userMessage.seq;
+      if (seq != null) buffer.deliveredSeqs.add(seq);
+      drafts.confirmPendingSend(buffer.daemonId, buffer.sessionId, pending);
+      return;
+    }
+    if (queue != null) {
+      for (final QueuedMessage queued in queue.messages) {
+        if (pending.matchesQueuedMessage(queued)) {
+          drafts.confirmPendingSend(buffer.daemonId, buffer.sessionId, pending);
+          return;
+        }
+      }
     }
   }
 

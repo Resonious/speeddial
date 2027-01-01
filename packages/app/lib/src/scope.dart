@@ -496,6 +496,7 @@ class AppData {
     );
     chat = ChatStore(
       clientFor: this.clientFor,
+      drafts: this.drafts,
       historyPageSize: chatHistoryPageSize,
       retainedSessionLimit: chatRetainedSessionLimit,
     );

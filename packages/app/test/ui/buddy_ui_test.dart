@@ -1531,6 +1531,76 @@ void main() {
   );
 
   testWidgets(
+    'Buddy connection drop after daemon accepted send clears restored draft on resync',
+    (WidgetTester tester) async {
+      final _AcceptedThenDroppedBuddyClient fake =
+          _AcceptedThenDroppedBuddyClient();
+      final AppData data = AppData();
+      addTearDown(data.dispose);
+      data.registerClient('test', fake);
+      await data.connections.addEndpoint(
+        id: 'test',
+        name: 'Test Daemon',
+        url: 'fake://test',
+        token: '',
+        persist: false,
+      );
+      data.connections.setStatus('test', ConnectionStatus.connected);
+      await data.buddies.refresh('test');
+      final Buddy buddy = data.buddies.buddiesFor('test').first;
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: Scaffold(
+              body: BuddyChatPane(daemonId: 'test', buddyId: buddy.id),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      const String text = 'remember to check staging';
+      await tester.enterText(
+        find.byKey(const Key('buddy-composer-input')),
+        text,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('buddy-send-button')));
+      await tester.pumpAndSettle();
+
+      // Draft was restored on connection drop.
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('buddy-composer-input')))
+            .controller!
+            .text,
+        text,
+      );
+
+      // Reconnect resync sees the accepted message in Buddy history and clears
+      // the restored draft.
+      fake.triggerResync();
+      await tester.pumpAndSettle();
+
+      expect(find.text(text), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('buddy-composer-input')))
+            .controller!
+            .text,
+        isEmpty,
+      );
+
+      // Drain toast timer so no pending timers outlive the test.
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
     'Buddy oversized attachment shows upload progress crust in BakingBubble',
     (WidgetTester tester) async {
       final _ControlledSendBuddyClient fake = _ControlledSendBuddyClient();
@@ -2369,5 +2439,52 @@ class _PagedHistoryBuddyClient extends FakeDaemonClient {
         ? eligible.sublist(eligible.length - limit)
         : eligible;
     return BuddyHistoryPage(events: page, hasMore: hasMore);
+  }
+}
+
+class _AcceptedThenDroppedBuddyClient extends FakeDaemonClient {
+  final Map<String, List<SessionEvent>> _extraHistory =
+      <String, List<SessionEvent>>{};
+  int _nextSeq = 100;
+
+  @override
+  Future<int> sendBuddyMessage(
+    String buddyId,
+    String text, {
+    List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
+  }) async {
+    final int seq = ++_nextSeq;
+    _extraHistory
+        .putIfAbsent(buddyId, () => <SessionEvent>[])
+        .add(
+          UserMessageEvent(
+            text: text,
+            seq: seq,
+            timestamp: DateTime.now().toUtc(),
+          ),
+        );
+    throw const DaemonConnectionError('peer closed');
+  }
+
+  @override
+  Future<BuddyHistoryPage> buddyHistory(
+    String buddyId, {
+    int? beforeSeq,
+    int limit = 200,
+    bool includeSilent = false,
+  }) async {
+    final BuddyHistoryPage base = await super.buddyHistory(
+      buddyId,
+      beforeSeq: beforeSeq,
+      limit: limit,
+      includeSilent: includeSilent,
+    );
+    final List<SessionEvent> extra =
+        _extraHistory[buddyId] ?? const <SessionEvent>[];
+    if (extra.isEmpty || beforeSeq != null) return base;
+    return BuddyHistoryPage(
+      events: <SessionEvent>[...base.events, ...extra],
+      hasMore: base.hasMore,
+    );
   }
 }

@@ -122,6 +122,8 @@ class Composer extends StatefulWidget {
     this.onThinkingChanged,
     this.draft = '',
     this.onDraftChanged,
+    this.reconciledSendRevision = 0,
+    this.reconciledDraftText,
     this.attachmentPicker,
     this.clipboardImageReader,
     this.sharedAttachments = const <OutgoingAttachment>[],
@@ -196,6 +198,12 @@ class Composer extends StatefulWidget {
   /// in flight cannot discard it.
   final Future<void> Function(String text)? onDraftChanged;
 
+  /// Increments whenever an ambiguous (connection-dropped or pre-restart) send
+  /// is confirmed delivered on the daemon, so any untouched restored draft for
+  /// [reconciledDraftText] can be cleared cleanly.
+  final int reconciledSendRevision;
+  final String? reconciledDraftText;
+
   /// Injectable file picker for tests; defaults to [FilePicker.platform]
   /// with `withData: true` when null. Files whose bytes come back null are
   /// skipped.
@@ -266,6 +274,23 @@ class _MoveCommandIntent extends Intent {
 
 class _DismissCommandIntent extends Intent {
   const _DismissCommandIntent();
+}
+
+/// Draft payload restored into the composer after a [DaemonConnectionError].
+/// Cleared automatically if reconnect/resync confirms the daemon received it
+/// before the user edits the draft.
+class _RestoredOnConnectionLoss {
+  const _RestoredOnConnectionLoss({
+    required this.draftText,
+    required this.localAttachments,
+    required this.sharedAttachments,
+    required this.replyIds,
+  });
+
+  final String draftText;
+  final List<OutgoingAttachment> localAttachments;
+  final List<OutgoingAttachment> sharedAttachments;
+  final List<int> replyIds;
 }
 
 /// Default file picker: multi-select with bytes on every desktop, mobile,
@@ -384,6 +409,11 @@ class _ComposerState extends State<Composer>
   /// Files picked but not yet sent; cleared on send, restored on failure.
   final List<OutgoingAttachment> _attachments = <OutgoingAttachment>[];
 
+  /// Draft restored after a connection drop, awaiting possible reconciliation.
+  _RestoredOnConnectionLoss? _restoredOnConnectionLoss;
+  bool _userEditedSinceMount = false;
+  bool _reconcileClearScheduled = false;
+
   /// The staged reply whose editor is open, if any.
   int? _openReply;
 
@@ -423,6 +453,55 @@ class _ComposerState extends State<Composer>
     if (!identical(oldWidget.commands, widget.commands)) {
       _refilterCommands();
     }
+    if (widget.reconciledSendRevision != oldWidget.reconciledSendRevision) {
+      _scheduleReconciledClear();
+    }
+  }
+
+  void _scheduleReconciledClear() {
+    if (_reconcileClearScheduled) return;
+    _reconcileClearScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _reconcileClearScheduled = false;
+      if (!mounted) return;
+      _applyReconciledClear();
+    });
+  }
+
+  void _applyReconciledClear() {
+    final _RestoredOnConnectionLoss? restored = _restoredOnConnectionLoss;
+    if (restored != null) {
+      _restoredOnConnectionLoss = null;
+      if (_controller.text.trim() == restored.draftText &&
+          _controller.text.isNotEmpty) {
+        _suppressDraftSave = true;
+        _controller.clear();
+        _suppressDraftSave = false;
+      }
+      if (restored.localAttachments.isNotEmpty) {
+        setState(() {
+          for (final OutgoingAttachment file in restored.localAttachments) {
+            _attachments.remove(file);
+          }
+        });
+      }
+      if (restored.sharedAttachments.isNotEmpty) {
+        widget.onSharedAttachmentsSent?.call(restored.sharedAttachments);
+      }
+      if (restored.replyIds.isNotEmpty) {
+        widget.onRepliesSent?.call(restored.replyIds);
+      }
+      return;
+    }
+    final String? reconciledText = widget.reconciledDraftText;
+    if (!_userEditedSinceMount &&
+        reconciledText != null &&
+        _controller.text.trim() == reconciledText &&
+        _controller.text.isNotEmpty) {
+      _suppressDraftSave = true;
+      _controller.clear();
+      _suppressDraftSave = false;
+    }
   }
 
   @override
@@ -438,6 +517,13 @@ class _ComposerState extends State<Composer>
   void _onTextChanged() {
     final String previousText = _lastText;
     _lastText = _controller.text;
+    if (!_suppressDraftSave && _controller.text != previousText) {
+      _userEditedSinceMount = true;
+    }
+    final _RestoredOnConnectionLoss? restored = _restoredOnConnectionLoss;
+    if (restored != null && _controller.text.trim() != restored.draftText) {
+      _restoredOnConnectionLoss = null;
+    }
     final bool hasText = _controller.text.trim().isNotEmpty;
     final List<NativeCommand> oldMatches = _commandMatches;
     final bool wasShowing = _showCommandMenu;
@@ -614,6 +700,8 @@ class _ComposerState extends State<Composer>
         !mounted) {
       return;
     }
+    _restoredOnConnectionLoss = null;
+    _userEditedSinceMount = true;
     _suppressDraftSave = true;
     _controller.clear();
     _suppressDraftSave = false;
@@ -645,19 +733,39 @@ class _ComposerState extends State<Composer>
     List<OutgoingAttachment> shared,
     List<ReplyDraft> replies,
   ) async {
+    final int reconciledBefore = widget.reconciledSendRevision;
     try {
       await widget.onSend(message, attachments);
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
+      if (error is DaemonConnectionError &&
+          widget.reconciledSendRevision != reconciledBefore) {
+        if (shared.isNotEmpty) widget.onSharedAttachmentsSent?.call(shared);
+        if (replies.isNotEmpty) {
+          widget.onRepliesSent?.call(<int>[
+            for (final ReplyDraft reply in replies) reply.id,
+          ]);
+        }
+        return;
+      }
+      final List<OutgoingAttachment> localOnly = attachments
+          .where((OutgoingAttachment a) => !shared.contains(a))
+          .toList(growable: false);
+      if (error is DaemonConnectionError) {
+        _restoredOnConnectionLoss = _RestoredOnConnectionLoss(
+          draftText: text,
+          localAttachments: localOnly,
+          sharedAttachments: shared,
+          replyIds: <int>[for (final ReplyDraft reply in replies) reply.id],
+        );
+      } else {
+        _restoredOnConnectionLoss = null;
+      }
       _controller.value = TextEditingValue(
         text: text,
         selection: TextSelection.collapsed(offset: text.length),
       );
-      setState(
-        () => _attachments.addAll(
-          attachments.where((OutgoingAttachment a) => !shared.contains(a)),
-        ),
-      );
+      setState(() => _attachments.addAll(localOnly));
       if (!(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
         unawaited(_bounce.forward(from: 0));
       }

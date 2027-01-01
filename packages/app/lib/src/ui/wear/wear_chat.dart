@@ -39,18 +39,41 @@ class _WearChatPageState extends State<WearChatPage> {
   List<_WearTimelineItem> _items = const <_WearTimelineItem>[];
   PermissionRequest? _permission;
   bool _sending = false;
+  int _lastReconciledSendRevision = 0;
 
   @override
   void initState() {
     super.initState();
+    _lastReconciledSendRevision = widget.data.drafts.reconciledRevisionFor(
+      widget.daemonId,
+      widget.sessionId,
+    );
     _composer = TextEditingController(
       text: widget.data.drafts.textFor(widget.daemonId, widget.sessionId),
     )..addListener(_saveDraft);
+    widget.data.drafts.addListener(_onDraftsChanged);
     widget.data.chat.watchSession(widget.daemonId, widget.sessionId);
+  }
+
+  void _onDraftsChanged() {
+    final int revision = widget.data.drafts.reconciledRevisionFor(
+      widget.daemonId,
+      widget.sessionId,
+    );
+    if (revision == _lastReconciledSendRevision) return;
+    _lastReconciledSendRevision = revision;
+    final String? reconciledText = widget.data.drafts
+        .lastReconciledDraftTextFor(widget.daemonId, widget.sessionId);
+    if (reconciledText != null &&
+        _composer.text.trim() == reconciledText &&
+        _composer.text.isNotEmpty) {
+      _composer.clear();
+    }
   }
 
   @override
   void dispose() {
+    widget.data.drafts.removeListener(_onDraftsChanged);
     widget.data.chat.unwatch(widget.sessionId);
     _composer
       ..removeListener(_saveDraft)
@@ -64,7 +87,12 @@ class _WearChatPageState extends State<WearChatPage> {
     if (text.isEmpty || _sending) return;
     setState(() => _sending = true);
     try {
-      await widget.data.chat.send(widget.daemonId, widget.sessionId, text);
+      await widget.data.chat.send(
+        widget.daemonId,
+        widget.sessionId,
+        text,
+        draftText: text,
+      );
       _composer.clear();
       _composerFocus.requestFocus();
     } on Object catch (error) {

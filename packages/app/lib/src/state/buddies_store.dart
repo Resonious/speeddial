@@ -6,6 +6,7 @@ import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../api/daemon_client.dart';
 import 'chat_store.dart';
+import 'drafts_store.dart' show PendingDraftSend;
 import 'streamed_attachment.dart';
 
 typedef _BuddyKey = ({String daemonId, String buddyId});
@@ -70,6 +71,10 @@ class BuddiesStore extends ChangeNotifier {
       <_BuddyKey, List<OutgoingMessage>>{};
   final Map<_BuddyKey, Map<int, int>> _acknowledgedSeqs =
       <_BuddyKey, Map<int, int>>{};
+  final Map<_BuddyKey, Set<int>> _retiredByEcho = <_BuddyKey, Set<int>>{};
+  final Map<_BuddyKey, PendingDraftSend> _pendingSends =
+      <_BuddyKey, PendingDraftSend>{};
+  final Map<_BuddyKey, int> _reconciledSendRevisions = <_BuddyKey, int>{};
   final Map<_BuddyKey, Set<int>> _deliveredSeqs = <_BuddyKey, Set<int>>{};
   final Map<_BuddyKey, bool> _showQuietChecks = <_BuddyKey, bool>{};
   final Map<_BuddyKey, List<BuddyMemo>> _memos = <_BuddyKey, List<BuddyMemo>>{};
@@ -135,6 +140,17 @@ class BuddiesStore extends ChangeNotifier {
       UnmodifiableSetView<int>(
         _deliveredSeqs[(daemonId: daemonId, buddyId: buddyId)] ?? const <int>{},
       );
+
+  /// Increments when a connection-interrupted send to `(daemonId, buddyId)` is
+  /// confirmed delivered on reconnect/resync.
+  int reconciledSendRevisionFor(String daemonId, String buddyId) =>
+      _reconciledSendRevisions[(daemonId: daemonId, buddyId: buddyId)] ?? 0;
+
+  /// Clears any unconfirmed send record for `(daemonId, buddyId)` (for example
+  /// when the user edits the restored draft).
+  void clearPendingSend(String daemonId, String buddyId) {
+    _pendingSends.remove((daemonId: daemonId, buddyId: buddyId));
+  }
 
   bool hasMoreHistoryFor(String daemonId, String buddyId) =>
       _hasMoreHistory[(daemonId: daemonId, buddyId: buddyId)] ?? false;
@@ -278,6 +294,7 @@ class BuddiesStore extends ChangeNotifier {
     switch (event) {
       case final UserMessageEvent message:
         _deliverOutgoing(key, message);
+        _reconcilePendingSend(key, message);
       case TurnCompleteEvent():
       case SessionErrorEvent():
         _dropAcknowledged(key);
@@ -300,12 +317,23 @@ class BuddiesStore extends ChangeNotifier {
         continue;
       }
       outgoing.removeAt(i);
+      (_retiredByEcho[key] ??= <int>{}).add(message.id);
       _acknowledgedSeqs[key]?.remove(message.id);
       if (seq != null) {
         (_deliveredSeqs[key] ??= <int>{}).add(seq);
       }
       return;
     }
+  }
+
+  void _reconcilePendingSend(_BuddyKey key, UserMessageEvent event) {
+    final PendingDraftSend? pending = _pendingSends[key];
+    if (pending == null || !pending.matchesUserMessage(event)) return;
+    _pendingSends.remove(key);
+    final int? seq = event.seq;
+    if (seq != null) (_deliveredSeqs[key] ??= <int>{}).add(seq);
+    _reconciledSendRevisions[key] = (_reconciledSendRevisions[key] ?? 0) + 1;
+    pending.onConfirmed?.call();
   }
 
   /// Retires an acknowledged outgoing message whose exact daemon-assigned [seq]
@@ -465,6 +493,7 @@ class BuddiesStore extends ChangeNotifier {
         for (final SessionEvent event in page.events) {
           _appendOrMerge(merged, event);
           _retireAcknowledgedBySeq(key, event.seq);
+          if (event is UserMessageEvent) _reconcilePendingSend(key, event);
         }
         int? firstSeq = page.events.isEmpty ? null : page.events.first.seq;
         int? lastSeq = page.events.isEmpty ? null : page.events.last.seq;
@@ -764,6 +793,8 @@ class BuddiesStore extends ChangeNotifier {
     String text, {
     List<OutgoingAttachment> attachments = const <OutgoingAttachment>[],
     void Function(double progress)? onUploadProgress,
+    String? draftText,
+    VoidCallback? onDraftConfirmed,
   }) async {
     final _BuddyKey key = (daemonId: daemonId, buddyId: buddyId);
     final List<OutgoingAttachment> outgoing = streamOversizedAttachments(
@@ -790,6 +821,7 @@ class BuddiesStore extends ChangeNotifier {
     );
     (_outgoing[key] ??= <OutgoingMessage>[]).add(pending);
     if (!_disposed) notifyListeners();
+    PendingDraftSend? tracked;
     try {
       _ensureDaemonSubscribed(daemonId);
       _ensureEventSubscribed(daemonId, buddyId);
@@ -801,11 +833,34 @@ class BuddiesStore extends ChangeNotifier {
               progress!,
             )
           : outgoing;
+      if (draftText != null &&
+          (_historyLoaded[key] ?? false) &&
+          client.isConnected) {
+        tracked = PendingDraftSend(
+          draftText: draftText,
+          wireText: text,
+          attachmentNames: <String>[
+            for (final OutgoingAttachment a in attachments) a.name,
+          ],
+          attachmentMimeTypes: <String>[
+            for (final OutgoingAttachment a in attachments) a.mimeType,
+          ],
+          afterSeq: _maxSeq[key] ?? 0,
+          onConfirmed: onDraftConfirmed,
+        );
+        _pendingSends[key] = tracked;
+      } else {
+        _pendingSends.remove(key);
+      }
       final int seq = await client.sendBuddyMessage(
         buddyId,
         text,
         attachments: sent,
       );
+      if (tracked != null && identical(_pendingSends[key], tracked)) {
+        _pendingSends.remove(key);
+      }
+      _retiredByEcho[key]?.remove(pending.id);
       if (_disposed) return;
       final List<OutgoingMessage>? list = _outgoing[key];
       if (list != null && list.contains(pending)) {
@@ -820,6 +875,19 @@ class BuddiesStore extends ChangeNotifier {
         }
       }
     } on Object catch (error) {
+      if (error is DaemonConnectionError &&
+          (_retiredByEcho[key]?.remove(pending.id) ?? false)) {
+        if (tracked != null && identical(_pendingSends[key], tracked)) {
+          _pendingSends.remove(key);
+        }
+        return;
+      }
+      _retiredByEcho[key]?.remove(pending.id);
+      if (error is! DaemonConnectionError &&
+          tracked != null &&
+          identical(_pendingSends[key], tracked)) {
+        _pendingSends.remove(key);
+      }
       _outgoing[key]?.remove(pending);
       _acknowledgedSeqs[key]?.remove(pending.id);
       for (final String id in uploadIds) {
@@ -1087,6 +1155,9 @@ class BuddiesStore extends ChangeNotifier {
     _pendingLive.remove(key);
     _outgoing.remove(key);
     _acknowledgedSeqs.remove(key);
+    _retiredByEcho.remove(key);
+    _pendingSends.remove(key);
+    _reconciledSendRevisions.remove(key);
     _deliveredSeqs.remove(key);
     _showQuietChecks.remove(key);
     _memos.remove(key);

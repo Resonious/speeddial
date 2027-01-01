@@ -45,6 +45,13 @@ void showToastOn(
       .show(message, tone, duration ?? _defaultDuration(tone));
 }
 
+/// Dismisses any visible toast showing [message] in the root overlay.
+void dismissToast(BuildContext context, String message) {
+  final OverlayState? overlay = Overlay.maybeOf(context, rootOverlay: true);
+  if (overlay == null) return;
+  _ToastController.maybeOf(overlay)?.dismissByMessage(message);
+}
+
 Duration _defaultDuration(ToastTone tone) => switch (tone) {
   ToastTone.info => const Duration(seconds: 4),
   ToastTone.success => const Duration(seconds: 3),
@@ -82,6 +89,9 @@ class _ToastController extends ChangeNotifier {
   static _ToastController of(OverlayState overlay) =>
       _controllers[overlay] ??= _ToastController(overlay);
 
+  static _ToastController? maybeOf(OverlayState overlay) =>
+      _controllers[overlay];
+
   final OverlayState _overlay;
   final List<_ToastEntry> _entries = <_ToastEntry>[];
   OverlayEntry? _overlayEntry;
@@ -116,6 +126,17 @@ class _ToastController extends ChangeNotifier {
     if (entry.leaving) return;
     entry.leaving = true;
     notifyListeners();
+  }
+
+  void dismissByMessage(String message) {
+    bool changed = false;
+    for (final _ToastEntry entry in _entries) {
+      if (!entry.leaving && entry.message == message) {
+        entry.leaving = true;
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
   }
 
   /// Called by a toast once its exit animation has finished.

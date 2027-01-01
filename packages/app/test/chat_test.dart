@@ -1623,7 +1623,313 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  // A real 1x1 transparent PNG, so image thumbnails decode in tests.
+  testWidgets(
+    'connection drop after daemon accepted send clears restored draft on resync',
+    (WidgetTester tester) async {
+      final _AcceptedThenDroppedFake fake = _AcceptedThenDroppedFake();
+      final (AppData app, _) = await pumpChat(tester, fake: fake);
+      final Session session = (await fake.listSessions()).first;
+      await tester.pumpAndSettle();
+
+      const String text = '4.1 also needs a from tag';
+      await tester.enterText(find.byType(TextField), text);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('toast')).evaluate().isNotEmpty,
+      );
+      expect(find.text(kConnectionLostMessage), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        text,
+      );
+
+      // Reconnect + resync discovers the persisted userMessage on the daemon.
+      fake.triggerResync();
+      await tester.pumpAndSettle();
+      await app.drafts.flush();
+
+      // The message is in the timeline, the composer & draft are cleared, and
+      // the stale connection-lost toast is dismissed.
+      expect(find.text(text), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(app.drafts.textFor('fake', session.id), isEmpty);
+      expect(find.text(kConnectionLostMessage), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'slow-waking session clears restored draft when live userMessage arrives after resync',
+    (WidgetTester tester) async {
+      final _DelayedAcceptDroppedFake fake = _DelayedAcceptDroppedFake();
+      final (AppData app, _) = await pumpChat(tester, fake: fake);
+      final Session session = (await fake.listSessions()).first;
+      await tester.pumpAndSettle();
+
+      const String text = 'Wake up and check logomark';
+      await tester.enterText(find.byType(TextField), text);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('toast')).evaluate().isNotEmpty,
+      );
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        text,
+      );
+
+      // Reconnect resync runs while the daemon is still waking the session:
+      // history does not contain the message yet, so the draft stays safe.
+      fake.triggerResync();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        text,
+      );
+
+      // Daemon finishes waking and broadcasts the live userMessage.
+      fake.deliverDelayedLive(session.id, text);
+      await tester.pumpAndSettle();
+      await app.drafts.flush();
+
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(app.drafts.textFor('fake', session.id), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'live echo before connection drop does not restore draft or show error toast',
+    (WidgetTester tester) async {
+      final _EchoBeforeDropFake fake = _EchoBeforeDropFake();
+      final (AppData app, _) = await pumpChat(tester, fake: fake);
+      final Session session = (await fake.listSessions()).first;
+      await tester.pumpAndSettle();
+
+      const String text = 'Echoed before close';
+      await tester.enterText(find.byType(TextField), text);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      await app.drafts.flush();
+
+      expect(find.byKey(const Key('toast')), findsNothing);
+      expect(find.text(text), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(app.drafts.textFor('fake', session.id), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'connection drop when daemon never received message keeps restored draft after resync',
+    (WidgetTester tester) async {
+      final _DroppedConnectionFake fake = _DroppedConnectionFake();
+      final (AppData app, _) = await pumpChat(tester, fake: fake);
+      final Session session = (await fake.listSessions()).first;
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'never arrived');
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('toast')).evaluate().isNotEmpty,
+      );
+      fake.triggerResync();
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'never arrived',
+      );
+      expect(app.drafts.textFor('fake', session.id), 'never arrived');
+
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'editing a restored draft before resync preserves the user edits',
+    (WidgetTester tester) async {
+      final _AcceptedThenDroppedFake fake = _AcceptedThenDroppedFake();
+      final (AppData app, _) = await pumpChat(tester, fake: fake);
+      final Session session = (await fake.listSessions()).first;
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), 'initial text');
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('toast')).evaluate().isNotEmpty,
+      );
+      // User edits the restored draft before resync lands.
+      await tester.enterText(
+        find.byType(TextField),
+        'initial text with follow-up',
+      );
+      await tester.pump();
+
+      fake.triggerResync();
+      await tester.pumpAndSettle();
+      await app.drafts.flush();
+
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'initial text with follow-up',
+      );
+      expect(
+        app.drafts.textFor('fake', session.id),
+        'initial text with follow-up',
+      );
+
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'app recreation after in-flight send accepted by daemon clears persisted draft '
+    'but keeps ordinary unsent drafts',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final _HungAcceptedSendFake fake = _HungAcceptedSendFake();
+      final Session session = (await fake.listSessions()).first;
+      fake.seedHistory(session.id, const <SessionEvent>[
+        UserMessageEvent(text: 'yes'),
+      ]);
+
+      final (AppData firstApp, _) = await pumpChat(tester, fake: fake);
+      await tester.pumpAndSettle();
+
+      const String sentText = 'sent right before app kill';
+      await tester.enterText(find.byType(TextField), sentText);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await firstApp.drafts.flush();
+
+      // App is killed before the RPC response arrives, while the daemon
+      // persisted the userMessage.
+      await tester.pumpWidget(const SizedBox.shrink());
+      firstApp.dispose();
+
+      final AppData restartedApp = AppData()..registerClient('fake', fake);
+      addTearDown(restartedApp.dispose);
+      await restartedApp.drafts.init();
+      await restartedApp.sessions.refresh('fake');
+      final List<Project> projects = await fake.listProjects();
+      restartedApp.selection
+        ..selectedDaemonId = 'fake'
+        ..selectedProjectId = projects.first.id
+        ..selectedSessionId = session.id;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildSpeedDialTheme(),
+          home: AppScope(
+            data: restartedApp,
+            child: const Scaffold(body: ChatPane()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await restartedApp.drafts.flush();
+
+      expect(find.text(sentText), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(restartedApp.drafts.textFor('fake', session.id), isEmpty);
+
+      // Typing a fresh draft matching an earlier message ("yes") must NOT be
+      // cleared on resync because it was never sent.
+      await tester.enterText(find.byType(TextField), 'yes');
+      await tester.pump();
+      await restartedApp.drafts.flush();
+      fake.triggerResync();
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'yes',
+      );
+      expect(restartedApp.drafts.textFor('fake', session.id), 'yes');
+    },
+  );
+
+  testWidgets(
+    'connection drop on queued send clears restored draft when resync loads queue',
+    (WidgetTester tester) async {
+      final _QueuedThenDroppedFake fake = _QueuedThenDroppedFake();
+      final (AppData app, _) = await pumpChat(tester, fake: fake);
+      final Session session = (await fake.listSessions()).first;
+      await tester.pumpAndSettle();
+
+      // Put the session into running state so Composer queues the message.
+      fake.markRunning(session.id);
+      await tester.pump();
+
+      const String queuedText = 'follow up after current turn';
+      await tester.enterText(find.byType(TextField), queuedText);
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('composer-queue')));
+      await tester.pump();
+
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('toast')).evaluate().isNotEmpty,
+      );
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        queuedText,
+      );
+
+      // Reconnect resync refreshes the queue and sees the newly queued item.
+      // Session is running (continuous flame animation), so pump rather than
+      // pumpAndSettle.
+      fake.triggerResync();
+      await pumpUntil(
+        tester,
+        () => tester
+            .widget<TextField>(find.byType(TextField))
+            .controller!
+            .text
+            .isEmpty,
+      );
+      await pumpUntil(
+        tester,
+        () => find.text(kConnectionLostMessage).evaluate().isEmpty,
+      );
+      await app.drafts.flush();
+
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(app.drafts.textFor('fake', session.id), isEmpty);
+      expect(find.text(kConnectionLostMessage), findsNothing);
+    },
+  );
   final Uint8List pngBytes = base64Decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhf'
     'DwAChwGA60e6kgAAAABJRU5ErkJggg==',
@@ -2237,6 +2543,223 @@ class _DroppedConnectionFake extends FakeDaemonClient {
     List<OutgoingAttachment>? attachments,
   }) async {
     throw const DaemonConnectionError('peer closed');
+  }
+}
+
+/// Persists the userMessage on the daemon without emitting live (simulating a
+/// socket that died after the request reached the daemon) and throws a
+/// [DaemonConnectionError].
+class _AcceptedThenDroppedFake extends FakeDaemonClient {
+  @override
+  Future<void> sendMessage(
+    String sessionId,
+    String text, {
+    List<OutgoingAttachment> attachments = const [],
+  }) async {
+    seedHistory(sessionId, <SessionEvent>[UserMessageEvent(text: text)]);
+    throw const DaemonConnectionError('peer closed');
+  }
+}
+
+/// Drops the socket before the daemon finishes waking; later emits the live
+/// [UserMessageEvent] directly onto the session stream.
+class _DelayedAcceptDroppedFake extends FakeDaemonClient {
+  final StreamController<({String sessionId, SessionEvent event})> _extra =
+      StreamController<({String sessionId, SessionEvent event})>.broadcast();
+
+  @override
+  Stream<SessionEvent> sessionEvents(String sessionId) {
+    final StreamController<SessionEvent> merged =
+        StreamController<SessionEvent>.broadcast();
+    final StreamSubscription<SessionEvent> baseSub = super
+        .sessionEvents(sessionId)
+        .listen(merged.add);
+    final StreamSubscription<SessionEvent> extraSub = _extra.stream
+        .where((e) => e.sessionId == sessionId)
+        .map((e) => e.event)
+        .listen(merged.add);
+    merged.onCancel = () {
+      baseSub.cancel();
+      extraSub.cancel();
+    };
+    return merged.stream;
+  }
+
+  @override
+  Future<void> sendMessage(
+    String sessionId,
+    String text, {
+    List<OutgoingAttachment> attachments = const [],
+  }) async {
+    throw const DaemonConnectionError('peer closed');
+  }
+
+  void deliverDelayedLive(String sessionId, String text) {
+    seedHistory(sessionId, <SessionEvent>[UserMessageEvent(text: text)]);
+    unawaited(
+      history(sessionId, limit: 1).then((page) {
+        if (page.events.isNotEmpty) {
+          _extra.add((sessionId: sessionId, event: page.events.last));
+        }
+      }),
+    );
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _extra.close();
+    await super.dispose();
+  }
+}
+
+/// Delivers the live `userMessage` echo over the stream first, then drops the
+/// socket before the RPC acknowledgement returns.
+class _EchoBeforeDropFake extends FakeDaemonClient {
+  final StreamController<({String sessionId, SessionEvent event})> _extra =
+      StreamController<({String sessionId, SessionEvent event})>.broadcast();
+
+  @override
+  Stream<SessionEvent> sessionEvents(String sessionId) {
+    final StreamController<SessionEvent> merged =
+        StreamController<SessionEvent>.broadcast();
+    final StreamSubscription<SessionEvent> baseSub = super
+        .sessionEvents(sessionId)
+        .listen(merged.add);
+    final StreamSubscription<SessionEvent> extraSub = _extra.stream
+        .where((e) => e.sessionId == sessionId)
+        .map((e) => e.event)
+        .listen(merged.add);
+    merged.onCancel = () {
+      baseSub.cancel();
+      extraSub.cancel();
+    };
+    return merged.stream;
+  }
+
+  @override
+  Future<void> sendMessage(
+    String sessionId,
+    String text, {
+    List<OutgoingAttachment> attachments = const [],
+  }) async {
+    seedHistory(sessionId, <SessionEvent>[UserMessageEvent(text: text)]);
+    final page = await history(sessionId, limit: 1);
+    _extra.add((sessionId: sessionId, event: page.events.last));
+    await Future<void>.delayed(Duration.zero);
+    throw const DaemonConnectionError('peer closed');
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _extra.close();
+    await super.dispose();
+  }
+}
+
+/// Persists the message on the daemon and never completes the RPC (simulating
+/// an app killed while the send ack was still in flight).
+class _HungAcceptedSendFake extends FakeDaemonClient {
+  @override
+  Future<void> sendMessage(
+    String sessionId,
+    String text, {
+    List<OutgoingAttachment> attachments = const [],
+  }) async {
+    seedHistory(sessionId, <SessionEvent>[UserMessageEvent(text: text)]);
+    await Completer<void>().future;
+  }
+}
+
+/// Adds a queued message on the daemon without broadcasting it live and throws
+/// [DaemonConnectionError]; the subsequent resync discovers it via `sessionQueue`.
+class _QueuedThenDroppedFake extends FakeDaemonClient {
+  final StreamController<Session> _sessionUpdates =
+      StreamController<Session>.broadcast();
+  final Map<String, List<QueuedMessage>> _queuedBySession =
+      <String, List<QueuedMessage>>{};
+
+  @override
+  Stream<Session> get sessionUpdates {
+    final StreamController<Session> merged =
+        StreamController<Session>.broadcast();
+    final StreamSubscription<Session> baseSub = super.sessionUpdates.listen(
+      merged.add,
+    );
+    final StreamSubscription<Session> extraSub = _sessionUpdates.stream.listen(
+      merged.add,
+    );
+    merged.onCancel = () {
+      baseSub.cancel();
+      extraSub.cancel();
+    };
+    return merged.stream;
+  }
+
+  void markRunning(String sessionId) {
+    unawaited(
+      listSessions().then((List<Session> sessions) {
+        final Session current = sessions.firstWhere((s) => s.id == sessionId);
+        _sessionUpdates.add(
+          Session(
+            id: current.id,
+            projectId: current.projectId,
+            providerId: current.providerId,
+            title: current.title,
+            status: SessionStatus.running,
+            model: current.model,
+            models: current.models,
+            cwd: current.cwd,
+            baseBranch: current.baseBranch,
+            thinkingLevel: current.thinkingLevel,
+            thinkingLevels: current.thinkingLevels,
+            sandboxMode: current.sandboxMode,
+            yolo: current.yolo,
+            shortPrompt: current.shortPrompt,
+            completionRevision: current.completionRevision,
+            done: current.done,
+            pinned: current.pinned,
+            archived: current.archived,
+            createdAt: current.createdAt,
+            lastActivityAt: current.lastActivityAt,
+            updatedAt: current.updatedAt.add(const Duration(seconds: 1)),
+          ),
+        );
+      }),
+    );
+  }
+
+  @override
+  Future<QueuedMessage?> queueMessage(
+    String sessionId,
+    String text, {
+    List<OutgoingAttachment> attachments = const [],
+  }) async {
+    _queuedBySession
+        .putIfAbsent(sessionId, () => <QueuedMessage>[])
+        .add(
+          QueuedMessage(
+            id: 'q-dropped-1',
+            text: text,
+            createdAt: DateTime.now().toUtc(),
+          ),
+        );
+    throw const DaemonConnectionError('peer closed');
+  }
+
+  @override
+  Future<SessionQueue> sessionQueue(String sessionId) async => SessionQueue(
+    sessionId: sessionId,
+    messages: List<QueuedMessage>.of(
+      _queuedBySession[sessionId] ?? const <QueuedMessage>[],
+    ),
+    canSteer: false,
+    paused: false,
+  );
+
+  @override
+  Future<void> dispose() async {
+    await _sessionUpdates.close();
+    await super.dispose();
   }
 }
 

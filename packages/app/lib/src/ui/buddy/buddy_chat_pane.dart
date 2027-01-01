@@ -106,6 +106,14 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
   bool _endingRemoteCall = false;
   int _lastMarkReadAttemptedUnread = 0;
   int _seenVoiceErrorSeq = 0;
+  int _lastReconciledSendRevision = 0;
+  ({
+    String draftText,
+    List<OutgoingAttachment> localAttachments,
+    List<OutgoingAttachment> sharedAttachments,
+    List<int> replyIds,
+  })?
+  _restoredOnConnectionLoss;
   String? _loadedKey;
   AppData? _data;
   ConnectionStatus? _lastConnStatus;
@@ -117,6 +125,16 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _pasteImageAction = PasteImageAction(_pasteImage);
+    _composerController.addListener(_onComposerTextChanged);
+  }
+
+  void _onComposerTextChanged() {
+    final restored = _restoredOnConnectionLoss;
+    if (restored != null &&
+        _composerController.text.trim() != restored.draftText) {
+      _restoredOnConnectionLoss = null;
+      _data?.buddies.clearPendingSend(widget.daemonId, widget.buddyId);
+    }
   }
 
   @override
@@ -130,6 +148,10 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
       _data = data;
       _lastConnStatus = data.connections.statusOf(widget.daemonId);
       _seenVoiceErrorSeq = data.buddyVoice.errorSequence;
+      _lastReconciledSendRevision = data.buddies.reconciledSendRevisionFor(
+        widget.daemonId,
+        widget.buddyId,
+      );
       data.connections.addListener(_onConnectionsChanged);
       data.buddies.addListener(_onBuddiesChanged);
       data.buddyVoice.addListener(_onVoiceChanged);
@@ -166,6 +188,13 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
       _activity = 0;
       _markingRead = false;
       _lastMarkReadAttemptedUnread = 0;
+      _restoredOnConnectionLoss = null;
+      _lastReconciledSendRevision =
+          _data?.buddies.reconciledSendRevisionFor(
+            widget.daemonId,
+            widget.buddyId,
+          ) ??
+          0;
       _lastConnStatus = _data?.connections.statusOf(widget.daemonId);
       _ensureLoaded();
     }
@@ -193,6 +222,38 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
 
   void _onBuddiesChanged() {
     _maybeMarkRead();
+    final AppData? data = _data;
+    if (data == null || !mounted) return;
+    final int revision = data.buddies.reconciledSendRevisionFor(
+      widget.daemonId,
+      widget.buddyId,
+    );
+    if (revision == _lastReconciledSendRevision) return;
+    _lastReconciledSendRevision = revision;
+    final restored = _restoredOnConnectionLoss;
+    if (restored == null) return;
+    _restoredOnConnectionLoss = null;
+    if (_composerController.text.trim() == restored.draftText &&
+        _composerController.text.isNotEmpty) {
+      _composerController.clear();
+    }
+    if (restored.localAttachments.isNotEmpty) {
+      setState(() {
+        for (final OutgoingAttachment file in restored.localAttachments) {
+          _attachments.remove(file);
+        }
+      });
+    }
+    if (restored.sharedAttachments.isNotEmpty) {
+      data.shares.removeStaged(
+        widget.daemonId,
+        _buddySessionKey,
+        restored.sharedAttachments,
+      );
+    }
+    if (restored.replyIds.isNotEmpty) {
+      data.replies.remove(widget.daemonId, _buddySessionKey, restored.replyIds);
+    }
   }
 
   void _onVoiceChanged() {
@@ -304,7 +365,9 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     _data?.buddies.removeListener(_onBuddiesChanged);
     _data?.buddyVoice.removeListener(_onVoiceChanged);
     _bounce.dispose();
-    _composerController.dispose();
+    _composerController
+      ..removeListener(_onComposerTextChanged)
+      ..dispose();
     _composerFocus.dispose();
     super.dispose();
   }
@@ -430,11 +493,19 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
     final List<ReplyDraft> replies = List<ReplyDraft>.of(
       data.replies.repliesFor(widget.daemonId, _buddySessionKey),
     );
+    final List<int> replyIds = <int>[
+      for (final ReplyDraft reply in replies) reply.id,
+    ];
     final String message = formatMessageWithReplies(replies, text);
     final bool alreadySending =
         _sending ||
         data.buddies.outgoingFor(widget.daemonId, widget.buddyId).isNotEmpty;
     if ((message.isEmpty && allAttachments.isEmpty) || alreadySending) return;
+    _restoredOnConnectionLoss = null;
+    final int reconciledBefore = data.buddies.reconciledSendRevisionFor(
+      widget.daemonId,
+      widget.buddyId,
+    );
     setState(() {
       _sending = true;
       _openReply = null;
@@ -448,6 +519,19 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
         widget.buddyId,
         message,
         attachments: allAttachments,
+        draftText: text,
+        onDraftConfirmed: () {
+          if (sharedAttachments.isNotEmpty) {
+            data.shares.removeStaged(
+              widget.daemonId,
+              _buddySessionKey,
+              sharedAttachments,
+            );
+          }
+          if (replyIds.isNotEmpty) {
+            data.replies.remove(widget.daemonId, _buddySessionKey, replyIds);
+          }
+        },
       );
       if (sharedAttachments.isNotEmpty) {
         data.shares.removeStaged(
@@ -457,14 +541,41 @@ class _BuddyChatPaneState extends State<BuddyChatPane>
         );
       }
       if (replies.isNotEmpty) {
-        data.replies.remove(widget.daemonId, _buddySessionKey, <int>[
-          for (final ReplyDraft reply in replies) reply.id,
-        ]);
+        data.replies.remove(widget.daemonId, _buddySessionKey, replyIds);
       }
       if (!mounted) return;
       setState(() => _followLatestRequest++);
     } on Object catch (error) {
       if (!mounted) return;
+      if (error is DaemonConnectionError &&
+          data.buddies.reconciledSendRevisionFor(
+                widget.daemonId,
+                widget.buddyId,
+              ) !=
+              reconciledBefore) {
+        if (sharedAttachments.isNotEmpty) {
+          data.shares.removeStaged(
+            widget.daemonId,
+            _buddySessionKey,
+            sharedAttachments,
+          );
+        }
+        if (replyIds.isNotEmpty) {
+          data.replies.remove(widget.daemonId, _buddySessionKey, replyIds);
+        }
+        setState(() => _followLatestRequest++);
+        return;
+      }
+      if (error is DaemonConnectionError) {
+        _restoredOnConnectionLoss = (
+          draftText: text,
+          localAttachments: localAttachments,
+          sharedAttachments: sharedAttachments,
+          replyIds: replyIds,
+        );
+      } else {
+        _restoredOnConnectionLoss = null;
+      }
       _composerController.value = TextEditingValue(
         text: text,
         selection: TextSelection.collapsed(offset: text.length),
