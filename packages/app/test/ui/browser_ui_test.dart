@@ -70,6 +70,25 @@ void main() {
       // Auto-switched to mobile viewport since no agent was active.
       expect(data.browser.activeTab?.viewportMode, BrowserViewportMode.mobile);
 
+      // Address bar stays vertically centered with the surrounding toolbar chrome.
+      final double urlCenterY = tester
+          .getCenter(find.byKey(const Key('browser-url-field')))
+          .dy;
+      for (final Key controlKey in const <Key>[
+        Key('browser-back'),
+        Key('browser-reload'),
+        Key('browser-viewport-toggle'),
+        Key('browser-keyboard-toggle'),
+        Key('browser-tabs-button'),
+        Key('browser-close'),
+      ]) {
+        expect(
+          tester.getCenter(find.byKey(controlKey)).dy,
+          closeTo(urlCenterY, 0.5),
+          reason: '$controlKey should align vertically with browser-url-field',
+        );
+      }
+
       // Toggle to desktop viewport.
       await tester.tap(find.byKey(const Key('browser-viewport-toggle')));
       await tester.pump(const Duration(milliseconds: 50));

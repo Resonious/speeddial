@@ -1192,14 +1192,20 @@ class _BrowserPaneState extends State<BrowserPane>
         tab?.viewportMode == BrowserViewportMode.mobile;
     final int tabCount = status?.tabs.length ?? 0;
 
+    final OutlineInputBorder urlBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(8),
+      borderSide: BorderSide(color: sdColors.border),
+    );
+
     return Container(
-      height: 46,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
+      constraints: const BoxConstraints(minHeight: 46),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
       decoration: BoxDecoration(
         color: scheme.surfaceContainer,
         border: Border(bottom: BorderSide(color: sdColors.border)),
       ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: <Widget>[
           IconButton(
             key: const Key('browser-back'),
@@ -1250,52 +1256,50 @@ class _BrowserPaneState extends State<BrowserPane>
           ),
           const SizedBox(width: 4),
           Expanded(
-            child: SizedBox(
-              height: 32,
-              child: TextField(
-                key: const Key('browser-url-field'),
-                controller: _urlController,
-                focusNode: _urlFocus,
-                enabled: tab != null && !offline,
-                keyboardType: TextInputType.url,
-                textInputAction: TextInputAction.go,
-                style: Theme.of(context).textTheme.bodySmall,
-                decoration: InputDecoration(
-                  hintText: 'Enter URL…',
-                  isDense: true,
-                  filled: true,
-                  fillColor: scheme.surface,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 7,
-                  ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: sdColors.border),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: sdColors.border),
-                  ),
+            child: TextField(
+              key: const Key('browser-url-field'),
+              controller: _urlController,
+              focusNode: _urlFocus,
+              enabled: tab != null && !offline,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.go,
+              textAlignVertical: TextAlignVertical.center,
+              maxLines: 1,
+              style: Theme.of(context).textTheme.bodySmall,
+              decoration: InputDecoration(
+                hintText: 'Enter URL…',
+                isDense: true,
+                filled: true,
+                fillColor: scheme.surface,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
                 ),
-                onSubmitted: (String value) {
-                  _urlFocus.unfocus();
-                  if (value.trim().isEmpty) return;
-                  unawaited(
-                    store.navigate(url: value.trim()).catchError((Object err) {
-                      if (mounted) {
-                        showToast(
-                          this.context,
-                          'Navigation failed: $err',
-                          tone: ToastTone.error,
-                        );
-                      }
-                    }),
-                  );
-                },
+                border: urlBorder,
+                enabledBorder: urlBorder,
+                disabledBorder: urlBorder,
+                focusedBorder: urlBorder.copyWith(
+                  borderSide: BorderSide(color: scheme.primary, width: 1.5),
+                ),
               ),
+              onSubmitted: (String value) {
+                _urlFocus.unfocus();
+                if (value.trim().isEmpty) return;
+                unawaited(
+                  store.navigate(url: value.trim()).catchError((Object err) {
+                    if (mounted) {
+                      showToast(
+                        this.context,
+                        'Navigation failed: $err',
+                        tone: ToastTone.error,
+                      );
+                    }
+                  }),
+                );
+              },
             ),
           ),
+          const SizedBox(width: 4),
           if (tab?.agentActive ?? false) ...<Widget>[
             const SizedBox(width: 6),
             Tooltip(
