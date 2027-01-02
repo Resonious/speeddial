@@ -619,6 +619,34 @@ class BuddyEngine {
       onBuddyUpdated?.call(buddy);
       return buddy;
     }
+    if (spec.id == 'freehand') {
+      FreehandClient.clearCaches();
+      if (!runtime.running) {
+        // Force a fresh Freehand session probe even when a warm client exists
+        // so newly configured Freehand connections and models are discovered.
+        await _ensureFreshSession(runtime, config, probeOnly: true);
+      } else {
+        final Map<String, String> managedEnv = _store.daemonEnvironment();
+        final List<String> catalogModels =
+            await FreehandClient.discoverCatalogModels(
+              _providers.resolveCommand(spec.commandFor(yolo: true)),
+              managedEnv,
+              forceRefresh: true,
+            );
+        if (catalogModels.isNotEmpty) {
+          final StoredBuddyConfig updated = _withAdvertisedOptions(
+            config,
+            models: catalogModels,
+            thinkingLevels: config.thinkingLevels,
+          );
+          _store.updateBuddyConfig(updated);
+        }
+      }
+      final StoredBuddyConfig refreshed = _requireConfig(buddyId);
+      final Buddy buddy = _decorate(refreshed);
+      onBuddyUpdated?.call(buddy);
+      return buddy;
+    }
     if (!runtime.running && runtime.client == null) {
       await _ensureFreshSession(runtime, config, probeOnly: true);
     }
@@ -3644,8 +3672,15 @@ class BuddyEngine {
         : <String>[
             for (final AcpConfigOptionValue v in thinkingOpt.options) v.value,
           ];
-    final String? effectiveModel =
-        existing.model ?? modelOpt?.currentValue;
+    final String? reportedModel = modelOpt?.currentValue;
+    final bool upgradeUnqualifiedFreehand =
+        existing.providerId == 'freehand' &&
+        existing.model != null &&
+        reportedModel != null &&
+        reportedModel.endsWith('/${existing.model}');
+    final String? effectiveModel = upgradeUnqualifiedFreehand
+        ? reportedModel
+        : (existing.model ?? reportedModel);
     final String? effectiveThinking =
         existing.thinkingLevel ?? thinkingOpt?.currentValue;
     final StoredBuddyConfig updated = _withAdvertisedOptions(

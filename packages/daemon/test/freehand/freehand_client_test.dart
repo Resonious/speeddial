@@ -258,13 +258,13 @@ void main() {
       final AcpConfigOption effortOpt = created.configOptions.firstWhere(
         (AcpConfigOption o) => o.category == 'thought_level',
       );
-      expect(modelOpt.currentValue, 'gemini-4-neon');
+      expect(modelOpt.currentValue, 'Google Gemini/gemini-4-neon');
       expect(modelOpt.options.map((AcpConfigOptionValue v) => v.value), <String>[
-        'gemini-4-neon',
-        'models/gemini-4-neon',
-        'models/gemini-4-argon',
-        'models/gemini-2.5-flash',
-        'models/deep-research-preview',
+        'Google Gemini/gemini-4-neon',
+        'Google Gemini/models/gemini-4-neon',
+        'Google Gemini/models/gemini-4-argon',
+        'Google Gemini/models/gemini-2.5-flash',
+        'Google Gemini/models/deep-research-preview',
       ]);
       expect(effortOpt.currentValue, 'xhigh');
       expect(
@@ -287,7 +287,7 @@ void main() {
       final List<AcpConfigOption> afterModel = await client.setConfigOption(
         created.sessionId,
         'model',
-        'models/gemini-4-argon',
+        'Google Gemini/models/gemini-4-argon',
       );
       expect(fakeAcp.loadCalls, hasLength(1));
       expect(fakeAcp.loadCalls.single.mcpServers, mcp);
@@ -299,7 +299,7 @@ void main() {
       final AcpConfigOption updatedEffort = afterModel.firstWhere(
         (AcpConfigOption o) => o.category == 'thought_level',
       );
-      expect(updatedModel.currentValue, 'models/gemini-4-argon');
+      expect(updatedModel.currentValue, 'Google Gemini/models/gemini-4-argon');
       expect(updatedEffort.currentValue, 'medium');
       expect(
         updatedEffort.options.map((AcpConfigOptionValue v) => v.value),
@@ -410,8 +410,8 @@ void main() {
         (AcpConfigOption o) => o.category == 'model',
       );
       expect(modelOpt.options.map((AcpConfigOptionValue v) => v.value), <String>[
-        'custom-a',
-        'custom-b',
+        'Custom/custom-a',
+        'Custom/custom-b',
       ]);
       // Unknown host falls back to Freehand's default 5 effort levels.
       final AcpConfigOption effortOpt = created.configOptions.firstWhere(
@@ -532,8 +532,8 @@ void main() {
         (AcpConfigOption o) => o.category == 'model',
       );
       expect(modelOpt.options.map((AcpConfigOptionValue v) => v.value), <String>[
-        'openai/gpt-6.3-astra',
-        'google/gemini-4-neon',
+        'OpenRouter/openai/gpt-6.3-astra',
+        'OpenRouter/google/gemini-4-neon',
       ]);
       expect(probeEnv, isNotNull);
       expect(metadataEnv, isNotNull);
@@ -616,9 +616,304 @@ void main() {
       );
       expect(
         modelOpt.options.map((AcpConfigOptionValue v) => v.value),
-        const <String>['openai/gpt-6.3-astra', 'claude-sonnet-4-6'],
+        const <String>[
+          'OpenRouter/openai/gpt-6.3-astra',
+          'OpenRouter/claude-sonnet-4-6',
+        ],
       );
     },
     testOn: 'posix',
+  );
+
+  test(
+    'discovers all ready connections, switches connection config, and resolves legacy unqualified models',
+    () async {
+      File(p.join(freehandHome, 'config.json')).writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'active_connection': 'gem',
+          'provider': 'openai-chat',
+          'model': 'models/gemini-4-neon',
+          'api_base': 'https://generativelanguage.googleapis.com/v1beta/openai',
+          'api_key_env': 'GEMINI_API_KEY',
+          'connections': <String, Object?>{
+            'current': <String, Object?>{
+              'name': 'OpenAI',
+              'config': <String, Object?>{},
+            },
+            'gem': <String, Object?>{
+              'name': 'Google Gemini',
+              'config': <String, Object?>{
+                'provider': 'openai-chat',
+                'model': 'models/gemini-4-neon',
+                'api_base':
+                    'https://generativelanguage.googleapis.com/v1beta/openai',
+                'api_key_env': 'GEMINI_API_KEY',
+              },
+            },
+            'or': <String, Object?>{
+              'name': 'OpenRouter',
+              'config': <String, Object?>{
+                'provider': 'openai-chat',
+                'model': 'openai/gpt-6.3-astra',
+                'api_base': 'https://openrouter.ai/api/v1',
+                'api_key_env': 'OPENROUTER_API_KEY',
+              },
+            },
+            'xai': <String, Object?>{
+              'name': 'xAI',
+              'config': <String, Object?>{
+                'provider': 'openai-chat',
+                'model': 'grok-4.7',
+                'api_base': 'https://api.x.ai/v1',
+                'api_key_env': 'XAI_API_KEY',
+              },
+            },
+          },
+        }),
+      );
+      File(p.join(freehandHome, 'auth.json')).writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'active': null,
+          'accounts': <String, Object?>{},
+          'api_keys': <String, Object?>{
+            'OPENROUTER_API_KEY': 'sk-or-test',
+            'XAI_API_KEY': 'xai-test',
+          },
+        }),
+      );
+
+      final Map<String, String> env = <String, String>{
+        'FREEHAND_HOME': freehandHome,
+        'GEMINI_API_KEY': 'gem-test',
+      };
+      // Zero-network local catalog lists only ready connections, active first.
+      expect(
+        FreehandClient.localCatalogModels(env),
+        const <String>[
+          'Google Gemini/models/gemini-4-neon',
+          'OpenRouter/openai/gpt-6.3-astra',
+          'xAI/grok-4.7',
+        ],
+      );
+
+      final _FakeAcp fakeAcp = _FakeAcp(
+        freehandHome: freehandHome,
+        initialConfig: <String, Object?>{
+          'connection_id': 'gem',
+          'provider': 'openai-chat',
+          'api_base': 'https://generativelanguage.googleapis.com/v1beta/openai',
+          'api_key_env': 'GEMINI_API_KEY',
+          'model': 'models/gemini-4-neon',
+          'reasoning_effort': 'high',
+        },
+      );
+      final FreehandClient client = FreehandClient.wrap(
+        fakeAcp,
+        command: const <String>['freehand', 'acp'],
+        environment: env,
+        connectionsProbe: (
+          String executable,
+          Map<String, String> probeEnv, {
+          String? includeConnectionId,
+        }) async => const <FreehandConnectionCatalog>[
+          FreehandConnectionCatalog(
+            id: 'gem',
+            name: 'Google Gemini',
+            defaultModel: 'models/gemini-4-neon',
+            models: <String>['models/gemini-4-neon', 'models/gemini-4-argon'],
+          ),
+          FreehandConnectionCatalog(
+            id: 'or',
+            name: 'OpenRouter',
+            defaultModel: 'openai/gpt-6.3-astra',
+            models: <String>[
+              'openai/gpt-6.3-astra',
+              'anthropic/claude-opus-4-6',
+            ],
+          ),
+          FreehandConnectionCatalog(
+            id: 'xai',
+            name: 'xAI',
+            defaultModel: 'grok-4.7',
+            models: <String>['grok-4.7', 'grok-4.6'],
+          ),
+        ],
+        metadataPathResolver: (_, _) => metadataPath,
+      );
+      addTearDown(client.dispose);
+
+      final created = await client.newSession(cwd: tempDir.path);
+      final AcpConfigOption modelOpt = created.configOptions.firstWhere(
+        (AcpConfigOption o) => o.category == 'model',
+      );
+      expect(modelOpt.currentValue, 'Google Gemini/models/gemini-4-neon');
+      expect(
+        modelOpt.options.map((AcpConfigOptionValue v) => v.value),
+        const <String>[
+          'Google Gemini/models/gemini-4-neon',
+          'Google Gemini/models/gemini-4-argon',
+          'OpenRouter/openai/gpt-6.3-astra',
+          'OpenRouter/anthropic/claude-opus-4-6',
+          'xAI/grok-4.7',
+          'xAI/grok-4.6',
+        ],
+      );
+
+      // Switch to OpenRouter via connection-qualified id.
+      final List<AcpConfigOption> afterOr = await client.setConfigOption(
+        created.sessionId,
+        'model',
+        'OpenRouter/anthropic/claude-opus-4-6',
+      );
+      expect(
+        afterOr
+            .firstWhere((AcpConfigOption o) => o.category == 'model')
+            .currentValue,
+        'OpenRouter/anthropic/claude-opus-4-6',
+      );
+      final Map<String, Object?> orConfig = Map<String, Object?>.from(
+        jsonDecode(
+          File(
+            p.join(freehandHome, 'sessions', created.sessionId, 'config.json'),
+          ).readAsStringSync(),
+        ) as Map,
+      );
+      expect(orConfig['connection_id'], 'or');
+      expect(orConfig['api_base'], 'https://openrouter.ai/api/v1');
+      expect(orConfig['api_key_env'], 'OPENROUTER_API_KEY');
+      expect(orConfig['model'], 'anthropic/claude-opus-4-6');
+
+      // Legacy unqualified model (`grok-4.7`) resolves to xAI instead of
+      // sending `grok-4.7` to OpenRouter.
+      final List<AcpConfigOption> afterLegacy = await client.setConfigOption(
+        created.sessionId,
+        'model',
+        'grok-4.7',
+      );
+      expect(
+        afterLegacy
+            .firstWhere((AcpConfigOption o) => o.category == 'model')
+            .currentValue,
+        'xAI/grok-4.7',
+      );
+      final Map<String, Object?> xaiConfig = Map<String, Object?>.from(
+        jsonDecode(
+          File(
+            p.join(freehandHome, 'sessions', created.sessionId, 'config.json'),
+          ).readAsStringSync(),
+        ) as Map,
+      );
+      expect(xaiConfig['connection_id'], 'xai');
+      expect(xaiConfig['api_base'], 'https://api.x.ai/v1');
+      expect(xaiConfig['api_key_env'], 'XAI_API_KEY');
+      expect(xaiConfig['model'], 'grok-4.7');
+    },
+  );
+
+  test(
+    'delegates cross-API connection switches with a non-empty transcript to sessionMover',
+    () async {
+      File(p.join(freehandHome, 'config.json')).writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'active_connection': 'xai',
+          'connections': <String, Object?>{
+            'xai': <String, Object?>{
+              'name': 'xAI',
+              'config': <String, Object?>{
+                'provider': 'openai-chat',
+                'model': 'grok-4.7',
+                'api_base': 'https://api.x.ai/v1',
+                'api_key_env': 'XAI_API_KEY',
+              },
+              'models': <String>['grok-4.7'],
+            },
+            'anth': <String, Object?>{
+              'name': 'Anthropic',
+              'config': <String, Object?>{
+                'provider': 'anthropic',
+                'model': 'claude-opus-5-5',
+                'api_key_env': 'ANTHROPIC_API_KEY',
+              },
+              'models': <String>['claude-opus-5-5'],
+            },
+          },
+        }),
+      );
+      final _FakeAcp fakeAcp = _FakeAcp(
+        freehandHome: freehandHome,
+        initialConfig: <String, Object?>{
+          'connection_id': 'xai',
+          'provider': 'openai-chat',
+          'api_base': 'https://api.x.ai/v1',
+          'api_key_env': 'XAI_API_KEY',
+          'model': 'grok-4.7',
+          'reasoning_effort': 'high',
+        },
+      );
+      String? movedToConn;
+      String? movedToModel;
+      final FreehandClient client = FreehandClient.wrap(
+        fakeAcp,
+        command: const <String>['freehand', 'acp'],
+        environment: <String, String>{
+          'FREEHAND_HOME': freehandHome,
+          'XAI_API_KEY': 'x',
+          'ANTHROPIC_API_KEY': 'a',
+        },
+        modelsProbe: (_, _) async => const <String>[],
+        sessionMover: ({
+          required String executable,
+          required Map<String, String> environment,
+          required String sessionDir,
+          required String cwd,
+          required String connectionId,
+          required String model,
+          String? reasoningEffort,
+        }) async {
+          movedToConn = connectionId;
+          movedToModel = model;
+          File(p.join(sessionDir, 'config.json')).writeAsStringSync(
+            jsonEncode(<String, Object?>{
+              'connection_id': connectionId,
+              'provider': 'anthropic',
+              'api_base': 'https://api.anthropic.com',
+              'api_key_env': 'ANTHROPIC_API_KEY',
+              'model': model,
+              'reasoning_effort': reasoningEffort ?? 'high',
+              'workdir': cwd,
+            }),
+          );
+          return true;
+        },
+        metadataPathResolver: (_, _) => null,
+      );
+      addTearDown(client.dispose);
+
+      final created = await client.newSession(cwd: tempDir.path);
+      // Simulate a session that already has a transcript in openai-chat format.
+      File(
+        p.join(freehandHome, 'sessions', created.sessionId, 'transcript.json'),
+      ).writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'items': <Object?>[
+            <String, Object?>{'role': 'user', 'content': 'hello'},
+          ],
+        }),
+      );
+
+      final List<AcpConfigOption> updated = await client.setConfigOption(
+        created.sessionId,
+        'model',
+        'Anthropic/claude-opus-5-5',
+      );
+      expect(movedToConn, 'anth');
+      expect(movedToModel, 'claude-opus-5-5');
+      expect(
+        updated
+            .firstWhere((AcpConfigOption o) => o.category == 'model')
+            .currentValue,
+        'Anthropic/claude-opus-5-5',
+      );
+    },
   );
 }

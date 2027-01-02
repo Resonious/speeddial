@@ -40,6 +40,7 @@ import 'package:path/path.dart' as p;
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../executable_lookup.dart';
+import '../freehand/freehand_client.dart';
 import '../paths.dart';
 import 'claude_instructions.dart';
 
@@ -135,6 +136,7 @@ class ProviderRegistry {
     Map<String, Object?>? configOverrides,
     ModelsProbe? modelsProbe,
     CatalogProbe? catalogProbe,
+    CatalogProbe? freehandCatalogProbe,
     Map<String, String>? environment,
     ProviderEnvironmentProvider? environmentProvider,
   }) : _environmentOverride = environment,
@@ -151,6 +153,11 @@ class ProviderRegistry {
            catalogProbe ??
            ((List<String> command) => _runCatalogCommand(
              command,
+             _effectiveEnvironment(environment, environmentProvider),
+           )),
+       _freehandCatalogProbe =
+           freehandCatalogProbe ??
+           ((List<String> _) async => FreehandClient.localCatalogModels(
              _effectiveEnvironment(environment, environmentProvider),
            )) {
     _providers = <String, ProviderSpec>{
@@ -206,6 +213,7 @@ class ProviderRegistry {
   final ProviderEnvironmentProvider? _environmentProvider;
   final ModelsProbe _modelsProbe;
   final CatalogProbe _catalogProbe;
+  final CatalogProbe _freehandCatalogProbe;
 
   /// Successful probe results by provider id.
   final Map<String, List<String>> _probedModels = <String, List<String>>{};
@@ -220,6 +228,7 @@ class ProviderRegistry {
     _environmentRevision++;
     _probedModels.clear();
     _probesInFlight.clear();
+    FreehandClient.clearCaches();
   }
 
   /// Path of the user config file (`~/.speeddial/config.json`).
@@ -295,7 +304,22 @@ class ProviderRegistry {
         spec.modelsCommand != null && spec.modelsCommand!.isNotEmpty;
     final bool hasCatalogCommand =
         spec.catalogCommand != null && spec.catalogCommand!.isNotEmpty;
-    if ((!hasModelsCommand && !hasCatalogCommand) || !isAvailable(spec.id)) {
+    if (!hasModelsCommand && !hasCatalogCommand) {
+      if (spec.id == 'freehand' && isAvailable(spec.id)) {
+        // Freehand's local catalog reads `$FREEHAND_HOME/config.json` and
+        // `auth.json` directly (zero network/subprocesses), so it always
+        // reflects newly configured Freehand connections without caching.
+        return () async {
+          try {
+            return await _freehandCatalogProbe(spec.command);
+          } on Object {
+            return const <String>[];
+          }
+        }();
+      }
+      return Future<List<String>>.value(const <String>[]);
+    }
+    if (!isAvailable(spec.id)) {
       return Future<List<String>>.value(const <String>[]);
     }
     final List<String> command = hasModelsCommand

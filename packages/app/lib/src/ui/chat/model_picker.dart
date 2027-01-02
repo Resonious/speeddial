@@ -7,12 +7,18 @@ import '../../theme.dart';
 /// keyboard-navigation scroll math.
 const double _rowHeight = 44;
 
+/// Sentinel entry representing the default/cleared choice inside
+/// [_ModelPickerDialog] when `defaultLabel` is supplied.
+const String _kDefaultModelSentinel = '\u0000default-model';
+
 Future<void> showModelPicker(
   BuildContext context, {
   required List<String> models,
   required String? model,
   required ValueChanged<String> onChanged,
   bool providerQualified = false,
+  String? defaultLabel,
+  VoidCallback? onSelectDefault,
 }) => showDialog<void>(
   context: context,
   builder: (_) => _ModelPickerDialog(
@@ -20,6 +26,8 @@ Future<void> showModelPicker(
     model: model,
     onChanged: onChanged,
     providerQualified: providerQualified,
+    defaultLabel: defaultLabel,
+    onSelectDefault: onSelectDefault,
   ),
 );
 
@@ -105,12 +113,16 @@ class _ModelPickerDialog extends StatefulWidget {
     required this.model,
     required this.onChanged,
     this.providerQualified = false,
+    this.defaultLabel,
+    this.onSelectDefault,
   });
 
   final List<String> models;
   final String? model;
   final ValueChanged<String> onChanged;
   final bool providerQualified;
+  final String? defaultLabel;
+  final VoidCallback? onSelectDefault;
 
   @override
   State<_ModelPickerDialog> createState() => _ModelPickerDialogState();
@@ -128,15 +140,20 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
   int _active = 0;
   String? _provider;
   late final List<String> _providers = widget.providerQualified
-      ? (widget.models.map((id) => id.split('/').first).toSet().toList()
+      ? (widget.models
+            .where((String id) => id.contains('/'))
+            .map((String id) => id.substring(0, id.indexOf('/')))
+            .toSet()
+            .toList()
           ..sort())
-      : const [];
-  double get _itemHeight => widget.providerQualified ? 56 : _rowHeight;
+      : const <String>[];
+  double get _itemHeight =>
+      widget.providerQualified && _providers.isNotEmpty ? 56 : _rowHeight;
 
   @override
   void initState() {
     super.initState();
-    _matches = widget.models;
+    _matches = _filteredMatches('');
     _active = _activeFor(widget.model);
     _query.addListener(_refilter);
   }
@@ -149,10 +166,29 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
     super.dispose();
   }
 
+  List<String> _filteredMatches(String needle) {
+    final String? defaultLabel = widget.defaultLabel;
+    final bool includeDefault =
+        defaultLabel != null &&
+        _provider == null &&
+        (needle.isEmpty || defaultLabel.toLowerCase().contains(needle));
+    return <String>[
+      if (includeDefault) _kDefaultModelSentinel,
+      for (final String id in widget.models)
+        if ((_provider == null || id.startsWith('$_provider/')) &&
+            id.toLowerCase().contains(needle))
+          id,
+    ];
+  }
+
   /// Where [id] sits in the current matches — the row to highlight (or the
   /// top when absent, e.g. after a query narrowed the list).
   int _activeFor(String? id) {
-    final int index = id == null ? -1 : _matches.indexOf(id);
+    if (id == null) {
+      final int defaultIndex = _matches.indexOf(_kDefaultModelSentinel);
+      return defaultIndex < 0 ? 0 : defaultIndex;
+    }
+    final int index = _matches.indexOf(id);
     return index < 0 ? 0 : index;
   }
 
@@ -176,13 +212,7 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
   void _refilter() {
     final String needle = _query.text.toLowerCase().trim();
     setState(() {
-      _matches = widget.models
-          .where(
-            (String id) =>
-                (_provider == null || id.startsWith('$_provider/')) &&
-                id.toLowerCase().contains(needle),
-          )
-          .toList(growable: false);
+      _matches = _filteredMatches(needle);
       _active = _activeFor(widget.model);
     });
   }
@@ -207,6 +237,10 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
 
   void _select(String id) {
     Navigator.of(context).pop();
+    if (id == _kDefaultModelSentinel) {
+      widget.onSelectDefault?.call();
+      return;
+    }
     widget.onChanged(id);
   }
 
@@ -290,6 +324,8 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
   /// the active (keyboard/hover) row.
   Widget _row(ThemeData theme, int index) {
     final String id = _matches[index];
+    final bool isDefault = id == _kDefaultModelSentinel;
+    final bool selected = isDefault ? widget.model == null : id == widget.model;
     final bool active = index == _active;
     return InkWell(
       onTap: () => _select(id),
@@ -306,7 +342,7 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
               children: <Widget>[
                 SizedBox(
                   width: 20,
-                  child: id == widget.model
+                  child: selected
                       ? Icon(
                           Icons.check,
                           size: 16,
@@ -316,11 +352,21 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: widget.providerQualified && id.contains('/')
+                  child: isDefault
+                      ? Text(
+                          widget.defaultLabel!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontStyle: FontStyle.italic,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        )
+                      : widget.providerQualified && id.contains('/')
                       ? Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
+                          children: <Widget>[
                             Text(
                               id.substring(id.indexOf('/') + 1),
                               maxLines: 1,

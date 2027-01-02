@@ -2549,7 +2549,179 @@ void main() {
         );
       },
     );
+
+    test(
+      'probeModels refreshes Freehand even with a warm idle client and upgrades legacy model ids',
+      () async {
+        final Directory tmp = Directory.systemTemp.createTempSync(
+          'speeddial-buddy-freehand-probe-',
+        );
+        addTearDown(() => tmp.deleteSync(recursive: true));
+        final DaemonStore localStore = DaemonStore('${tmp.path}/speeddial.db');
+        final ProviderRegistry localProviders = ProviderRegistry(
+          configOverrides: <String, Object?>{
+            'providers': <String, Object?>{
+              'freehand': <String, Object?>{
+                'name': 'Freehand',
+                'command': <String>[Platform.resolvedExecutable, 'acp'],
+              },
+            },
+          },
+          modelsProbe: (_) async => const <String>[],
+          catalogProbe: (_) async => const <String>[],
+          freehandCatalogProbe: (_) async => const <String>[],
+        );
+        int spawnCount = 0;
+        final BuddyEngine localEngine = BuddyEngine(
+          store: localStore,
+          providers: localProviders,
+          watcherPollInterval: const Duration(hours: 1),
+          agentSpawner: ({
+            required ProviderSpec spec,
+            required String cwd,
+            required Map<String, String>? environment,
+            required String? systemPromptAppend,
+            required AgentPermissionHandler requestPermission,
+            required AgentQuestionHandler requestQuestions,
+            required AcpReadTextFileHandler readTextFile,
+            required AcpWriteTextFileHandler writeTextFile,
+          }) {
+            spawnCount += 1;
+            final bool first = spawnCount == 1;
+            return _ConfigurableBuddyAgentClient(
+              initialOptions: <AcpConfigOption>[
+                AcpConfigOption(
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: first
+                      ? 'xAI/grok-4.7'
+                      : 'Google Gemini/models/gemini-4-neon',
+                  options: first
+                      ? const <AcpConfigOptionValue>[
+                          AcpConfigOptionValue(
+                            value: 'xAI/grok-4.7',
+                            name: 'xAI/grok-4.7',
+                          ),
+                        ]
+                      : const <AcpConfigOptionValue>[
+                          AcpConfigOptionValue(
+                            value: 'Google Gemini/models/gemini-4-neon',
+                            name: 'Google Gemini/models/gemini-4-neon',
+                          ),
+                          AcpConfigOptionValue(
+                            value: 'OpenRouter/openai/gpt-6.3-astra',
+                            name: 'OpenRouter/openai/gpt-6.3-astra',
+                          ),
+                          AcpConfigOptionValue(
+                            value: 'xAI/grok-4.7',
+                            name: 'xAI/grok-4.7',
+                          ),
+                        ],
+                ),
+                const AcpConfigOption(
+                  id: 'thought_level',
+                  name: 'Reasoning effort',
+                  category: 'thought_level',
+                  type: 'select',
+                  currentValue: 'high',
+                  options: <AcpConfigOptionValue>[
+                    AcpConfigOptionValue(value: 'low', name: 'low'),
+                    AcpConfigOptionValue(value: 'high', name: 'high'),
+                  ],
+                ),
+              ],
+            );
+          },
+        );
+        await localEngine.restore();
+        addTearDown(() async {
+          await localEngine.dispose();
+          localStore.dispose();
+        });
+
+        final Buddy buddy = await localEngine.createBuddy(
+          name: 'Freehand Probe Buddy',
+          providerId: 'freehand',
+          model: 'openai/gpt-6.3-astra',
+        );
+
+        final Buddy firstProbe = await localEngine.probeModels(buddy.id);
+        expect(spawnCount, 1);
+        expect(firstProbe.models, const <String>['xAI/grok-4.7']);
+
+        // Second probe while the first client is still warm & idle MUST
+        // re-probe Freehand and upgrade the legacy unqualified model id.
+        final Buddy secondProbe = await localEngine.probeModels(buddy.id);
+        expect(spawnCount, 2);
+        expect(secondProbe.model, 'OpenRouter/openai/gpt-6.3-astra');
+        expect(
+          secondProbe.models,
+          const <String>[
+            'Google Gemini/models/gemini-4-neon',
+            'OpenRouter/openai/gpt-6.3-astra',
+            'xAI/grok-4.7',
+          ],
+        );
+        expect(secondProbe.thinkingLevels, const <String>['low', 'high']);
+      },
+    );
   });
+}
+
+class _ConfigurableBuddyAgentClient extends _ControllableBuddyAgentClient {
+  _ConfigurableBuddyAgentClient({required this.initialOptions});
+
+  final List<AcpConfigOption> initialOptions;
+
+  @override
+  Future<({String sessionId, List<AcpConfigOption> configOptions})> newSession({
+    required String cwd,
+    List<Map<String, Object?>> mcpServers = const <Map<String, Object?>>[],
+    String? model,
+    String? provider,
+    SessionSandboxMode? sandboxMode,
+    bool yolo = false,
+    bool shortPrompt = false,
+  }) async {
+    final created = await super.newSession(
+      cwd: cwd,
+      mcpServers: mcpServers,
+      model: model,
+      provider: provider,
+      sandboxMode: sandboxMode,
+      yolo: yolo,
+      shortPrompt: shortPrompt,
+    );
+    return (sessionId: created.sessionId, configOptions: initialOptions);
+  }
+
+  @override
+  Future<List<AcpConfigOption>> setConfigOption(
+    String sessionId,
+    String configId,
+    String value,
+  ) async {
+    return <AcpConfigOption>[
+      for (final AcpConfigOption opt in initialOptions)
+        if (opt.id == configId)
+          AcpConfigOption(
+            id: opt.id,
+            name: opt.name,
+            category: opt.category,
+            type: opt.type,
+            currentValue: opt.options
+                    .map((AcpConfigOptionValue v) => v.value)
+                    .where((String v) => v == value || v.endsWith('/$value'))
+                    .firstOrNull ??
+                opt.currentValue,
+            options: opt.options,
+          )
+        else
+          opt,
+    ];
+  }
 }
 
 class _ControllableBuddyAgentClient implements AgentClient {

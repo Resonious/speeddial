@@ -825,15 +825,17 @@ void main() {
       expect(defaulted.model, 'omp-default');
       expect(defaulted.models, ompModels);
 
-      // Freehand sessions advertise selectable models and effort levels.
+      // Freehand sessions advertise connection-qualified models and effort levels.
       final Session freehandSession = await fake.createSession(
         projectId: projectId,
         providerId: 'freehand',
       );
-      expect(freehandSession.model, 'gemini-4-neon');
+      expect(freehandSession.model, 'Google Gemini/models/gemini-4-neon');
       expect(freehandSession.models, const <String>[
-        'gemini-4-neon',
-        'gemini-4-argon',
+        'Google Gemini/models/gemini-4-neon',
+        'Google Gemini/models/gemini-4-argon',
+        'OpenRouter/openai/gpt-6.3-astra',
+        'xAI/grok-4.7',
       ]);
       expect(freehandSession.thinkingLevel, 'high');
       expect(freehandSession.thinkingLevels, const <String>[

@@ -91,6 +91,16 @@ ProviderInfo = {
                              // — Ante initially selects the provider at session creation, so
                              // clients present a provider picker and submit the
                              // provider's first entry.
+                             // Freehand entries are connection-qualified
+                             // ("OpenRouter/openai/gpt-6.3-astra",
+                             // "Google Gemini/models/gemini-4-neon"): Freehand
+                             // users configure named connections in
+                             // `$FREEHAND_HOME/config.json`. `ProviderInfo.models`
+                             // enumerates ready connections locally (active
+                             // connection first, each connection's default model
+                             // followed by any saved model list); live Freehand
+                             // sessions and `buddies.probeModels` discover the full
+                             // model lists across all ready connections in parallel.
   sandboxModes: SessionSandboxMode[], // selectable isolation modes; [] when provider-managed
 }
 
@@ -162,10 +172,12 @@ Session = {
                              // true + error means preparation failed; send retries
   model: string | null,       // current model id — agent-reported when the provider
                               // advertises a model config option, else a local preference
-                              // (for Ante: provider-qualified, e.g. openrouter/google/gemini-4-argon)
+                              // (for Ante: provider-qualified, e.g. openrouter/google/gemini-4-argon;
+                              // for Freehand: connection-qualified, e.g. OpenRouter/openai/gpt-6.3-astra)
   models: string[],           // selectable model ids advertised by the agent (ACP config
                               // option); empty when the provider has none (for Ante: the
-                              // qualified models across usable catalog providers)
+                              // qualified models across usable catalog providers; for Freehand:
+                              // connection-qualified models across all ready connections)
   cwd: string,                // working dir of the agent (project path or worktree)
   baseBranch: string | null,  // base branch the session's worktree was created from
   thinkingLevel: string | null,   // current agent thinking level (e.g. omp's "auto");

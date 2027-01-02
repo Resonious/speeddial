@@ -340,6 +340,40 @@ void main() {
     expect(created.models, contains('openai-compatible/my-custom-model'));
   });
 
+  testWidgets('picking a Freehand provider pins its connection-qualified model', (
+    WidgetTester tester,
+  ) async {
+    final (:app, :projectId) = await pumpSheet(tester);
+
+    await tester.tap(find.byKey(const Key('new-session-provider')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Freehand').last);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('new-session-model')));
+    await tester.pumpAndSettle();
+    expect(find.text('Google Gemini — models/gemini-4-neon'), findsOneWidget);
+    expect(find.text('OpenRouter — openai/gpt-6.3-astra'), findsOneWidget);
+    expect(find.text('xAI — grok-4.7'), findsOneWidget);
+    await tester.tap(find.text('OpenRouter — openai/gpt-6.3-astra').last);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('new-session-submit')));
+    await tester.pumpAndSettle();
+
+    final Session created = createdSession(app, projectId);
+    expect(created.providerId, 'freehand');
+    expect(created.model, 'OpenRouter/openai/gpt-6.3-astra');
+    expect(
+      created.models,
+      containsAll(<String>[
+        'Google Gemini/models/gemini-4-neon',
+        'OpenRouter/openai/gpt-6.3-astra',
+        'xAI/grok-4.7',
+      ]),
+    );
+  });
+
   testWidgets('yolo mode is off by default and sent when checked', (
     WidgetTester tester,
   ) async {

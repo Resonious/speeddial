@@ -586,7 +586,11 @@ class FakeDaemonClient implements DaemonClient {
           name: 'Freehand',
           available: true,
           command: 'freehand acp',
-          models: <String>[],
+          models: <String>[
+            'Google Gemini/models/gemini-4-neon',
+            'OpenRouter/openai/gpt-6.3-astra',
+            'xAI/grok-4.7',
+          ],
         ),
       ],
     );
@@ -1203,12 +1207,17 @@ class FakeDaemonClient implements DaemonClient {
         'openai-subscription/gpt-5.6-luna',
         'zai/glm-5.2',
       ],
-      'freehand' => const <String>['gemini-4-neon', 'gemini-4-argon'],
+      'freehand' => const <String>[
+        'Google Gemini/models/gemini-4-neon',
+        'Google Gemini/models/gemini-4-argon',
+        'OpenRouter/openai/gpt-6.3-astra',
+        'xAI/grok-4.7',
+      ],
       _ => const <String>[],
     };
     final String? resolvedModel;
     final List<String> sessionModels;
-    if (providerId == 'ante') {
+    if (providerId == 'ante' || providerId == 'freehand') {
       resolvedModel = model ?? models.first;
       sessionModels = <String>{...models, resolvedModel}.toList();
     } else {
@@ -3823,7 +3832,50 @@ class FakeDaemonClient implements DaemonClient {
     if (existing == null) {
       throw DaemonError(kErrNotFound, 'Unknown buddy: $buddyId');
     }
-    return existing;
+    final List<String> probedModels = switch (existing.providerId) {
+      'omp' => const <String>['omp-default', 'kimi-k3', 'gpt-5.2'],
+      'ante' => const <String>[
+        'cerebras/gemma-4-31b',
+        'openai-subscription/gpt-5.6-sol',
+        'openai-subscription/gpt-5.6-luna',
+        'zai/glm-5.2',
+      ],
+      'freehand' => const <String>[
+        'Google Gemini/models/gemini-4-neon',
+        'Google Gemini/models/gemini-4-argon',
+        'OpenRouter/openai/gpt-6.3-astra',
+        'xAI/grok-4.7',
+      ],
+      _ => existing.models,
+    };
+    final List<String> probedThinking = switch (existing.providerId) {
+      'omp' => const <String>['off', 'auto', 'low', 'high', 'max'],
+      'freehand' => const <String>['low', 'medium', 'high', 'xhigh'],
+      _ => existing.thinkingLevels,
+    };
+    String? effectiveModel = existing.model;
+    if (existing.providerId == 'freehand' && effectiveModel != null) {
+      for (final String candidate in probedModels) {
+        if (candidate.endsWith('/$effectiveModel')) {
+          effectiveModel = candidate;
+          break;
+        }
+      }
+    }
+    final Buddy updated = existing.copyWith(
+      model: () =>
+          effectiveModel ??
+          (probedModels.isNotEmpty ? probedModels.first : null),
+      models: probedModels,
+      thinkingLevel: () =>
+          existing.thinkingLevel ??
+          (probedThinking.isNotEmpty ? probedThinking.first : null),
+      thinkingLevels: probedThinking,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    _buddies[buddyId] = updated;
+    if (!_disposed) _buddyUpdatesController.add(updated);
+    return updated;
   }
 
   @override

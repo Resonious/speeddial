@@ -336,16 +336,15 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
                 },
         ),
         const SizedBox(height: 4),
-        // The sheet-level picker is Ante-only, and it picks the upstream
-        // PROVIDER: Ante selects it at session creation; /provider can
-        // switch it later. The model within a provider switches freely
-        // from the composer. ACP/Codex advertise their config options
-        // on the live session, so their model selection stays in the
-        // composer entirely. One dropdown entry per upstream provider; its
-        // value is that provider's first catalog model (the daemon orders
-        // the settings-chosen default first), and its label shows both.
+        // The sheet-level picker covers harnesses with multiple upstream
+        // providers/connections (Ante and Freehand). One dropdown entry per
+        // upstream provider; its value is that provider's first catalog model
+        // (the daemon orders each provider's default first), and its label
+        // shows both. Other ACP/Codex harnesses select models on the live
+        // session in the composer.
         if (_selectedProvider != null &&
-            _selectedProvider!.protocol == 'ante' &&
+            (_selectedProvider!.protocol == 'ante' ||
+                _selectedProvider!.id == 'freehand') &&
             _selectedProvider!.models.isNotEmpty) ...<Widget>[
           KeyedSubtree(
             // Remount when the provider (or the custom-model mode) changes:
@@ -360,7 +359,11 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
                 initialSelection: _customModel != null
                     ? _kCustomModelChoice
                     : _modelId ?? '',
-                label: const Text('Ante provider'),
+                label: Text(
+                  _selectedProvider!.protocol == 'ante'
+                      ? 'Ante provider'
+                      : 'Freehand provider',
+                ),
                 expandedInsets: EdgeInsets.zero,
                 enableFilter: true,
                 requestFocusOnTap: true,
@@ -392,10 +395,9 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
             ),
           ),
           if (_customModel != null) ...<Widget>[
-            // Ante catalog providers with no preferred models (e.g. a
-            // custom OpenAI-compatible upstream) cannot be enumerated; the
-            // model id is whatever the provider's API accepts, so let the
-            // user type the qualified `provider/model` id.
+            // Catalog providers with no preferred models (e.g. a custom
+            // OpenAI-compatible upstream) cannot be enumerated; let the user
+            // type the qualified `provider/model` id.
             const SizedBox(height: 4),
             TextField(
               key: const Key('new-session-custom-model'),
@@ -404,10 +406,12 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
               style: theme.textTheme.bodyMedium?.copyWith(
                 fontFamily: 'monospace',
               ),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Custom model (provider/model)',
-                hintText: 'openai-compatible/my-model',
-                border: OutlineInputBorder(),
+                hintText: _selectedProvider!.protocol == 'ante'
+                    ? 'openai-compatible/my-model'
+                    : 'OpenRouter/openai/gpt-6.3-astra',
+                border: const OutlineInputBorder(),
                 isDense: true,
               ),
               onChanged: (String value) => _customModel = value,

@@ -656,11 +656,14 @@ class _SessionSurfaceState extends State<_SessionSurface> {
                 onSlashStarted: () => unawaited(_loadCommands()),
                 usage: usage,
                 footerCenter: widget.mobileHomeChip,
-                providerQualifiedModels: session?.providerId == 'ante',
+                providerQualifiedModels:
+                    session?.providerId == 'ante' ||
+                    session?.providerId == 'freehand',
                 model: session?.model,
                 models: session?.models ?? const <String>[],
                 onModelChanged:
-                    session?.providerId == 'ante' &&
+                    (session?.providerId == 'ante' ||
+                            session?.providerId == 'freehand') &&
                         (running || sending || _controlling || _forking)
                     ? null
                     : (String model) {

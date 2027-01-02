@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:speeddial_protocol/speeddial_protocol.dart';
 
 import '../../scope.dart';
+import '../chat/model_picker.dart';
 import '../toast.dart';
 import 'buddy_color.dart';
 
@@ -171,33 +172,88 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
     }
   }
 
+  static bool _isProviderQualified(String? providerId) =>
+      providerId == 'ante' || providerId == 'freehand';
+
+  static List<String> _mergeModels({
+    required String? providerId,
+    required List<String> advertised,
+    required List<String> catalog,
+    required String? current,
+  }) {
+    final bool qualified = _isProviderQualified(providerId);
+    final Set<String> catalogProviders = qualified
+        ? <String>{
+            for (final String m in catalog)
+              if (m.contains('/')) m.substring(0, m.indexOf('/')),
+          }
+        : const <String>{};
+    final bool catalogHasQualified = catalogProviders.isNotEmpty;
+    bool isQualifiedCandidate(String m) {
+      final int slash = m.indexOf('/');
+      if (slash <= 0) return false;
+      if (providerId == 'freehand' && catalogHasQualified) {
+        return catalogProviders.contains(m.substring(0, slash));
+      }
+      return true;
+    }
+
+    final Set<String> out = <String>{};
+    for (final String m in advertised) {
+      // Drop stale legacy unqualified entries (e.g. pre-multi-connection
+      // Freehand models like `grok-4.7` or `openai/gpt-6.3-astra`) once
+      // connection-qualified catalog entries are available.
+      if (catalogHasQualified && !isQualifiedCandidate(m)) continue;
+      out.add(m);
+    }
+    out.addAll(catalog);
+    if (current != null &&
+        current.isNotEmpty &&
+        (!catalogHasQualified || isQualifiedCandidate(current))) {
+      out.add(current);
+    }
+    return out.toList(growable: false);
+  }
+
   List<String> get _selectableModels {
-    final Set<String> out = <String>{..._advertisedModels};
     final ProviderInfo? provider = _providers
         .where((ProviderInfo p) => p.id == _providerId)
         .firstOrNull;
-    if (provider != null) out.addAll(provider.models);
-    if (_model != null && _model!.isNotEmpty) out.add(_model!);
-    return out.toList(growable: false);
+    return _mergeModels(
+      providerId: _providerId,
+      advertised: _advertisedModels,
+      catalog: provider?.models ?? const <String>[],
+      current: _model,
+    );
   }
 
   List<String> get _selectableSubModels {
     final String? targetProviderId = _subSessionProviderId ?? _providerId;
-    final Set<String> out = <String>{};
-    if (targetProviderId == _providerId) out.addAll(_advertisedModels);
     final ProviderInfo? provider = _providers
         .where((ProviderInfo p) => p.id == targetProviderId)
         .firstOrNull;
-    if (provider != null) out.addAll(provider.models);
-    if (_subSessionModel != null && _subSessionModel!.isNotEmpty) {
-      out.add(_subSessionModel!);
-    }
-    return out.toList(growable: false);
+    return _mergeModels(
+      providerId: targetProviderId,
+      advertised: targetProviderId == _providerId
+          ? _advertisedModels
+          : const <String>[],
+      catalog: provider?.models ?? const <String>[],
+      current: _subSessionModel,
+    );
   }
 
   Future<void> _probeModels() async {
     final Buddy? existing = widget.existing;
     if (existing == null || _probing) return;
+    if (_providerId != existing.providerId) {
+      await _loadProviders();
+      if (!mounted) return;
+      showToast(
+        context,
+        'Refreshed catalog; save to probe the selected harness',
+      );
+      return;
+    }
     setState(() => _probing = true);
     try {
       final Buddy refreshed = await AppScope.of(
@@ -207,9 +263,18 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
       setState(() {
         _advertisedModels = refreshed.models;
         _advertisedThinkingLevels = refreshed.thinkingLevels;
-        _model ??= refreshed.model;
+        if (_model == null) {
+          _model = refreshed.model;
+        } else if (refreshed.model != null &&
+            refreshed.model!.endsWith('/$_model')) {
+          _model = refreshed.model;
+        }
         if (_model != null) _customModelController.text = _model!;
-        _thinkingLevel ??= refreshed.thinkingLevel;
+        if (_thinkingLevel == null ||
+            (_advertisedThinkingLevels.isNotEmpty &&
+                !_advertisedThinkingLevels.contains(_thinkingLevel))) {
+          _thinkingLevel = refreshed.thinkingLevel;
+        }
       });
       showToast(context, 'Loaded provider options', tone: ToastTone.success);
     } on Object catch (error) {
@@ -484,26 +549,29 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
               children: <Widget>[
                 Expanded(
                   child: models.isNotEmpty
-                      ? DropdownButtonFormField<String?>(
+                      ? _ModelPickerField(
                           key: const Key('buddy-config-model'),
-                          initialValue: models.contains(_model) ? _model : null,
-                          decoration: const InputDecoration(
-                            labelText: 'Model',
-                            border: OutlineInputBorder(),
-                          ),
-                          items: <DropdownMenuItem<String?>>[
-                            const DropdownMenuItem<String?>(
-                              value: null,
-                              child: Text('Harness default'),
+                          labelText: 'Model',
+                          value: _model,
+                          defaultLabel: 'Harness default',
+                          providerQualified: _isProviderQualified(_providerId),
+                          onTap: () => showModelPicker(
+                            context,
+                            models: models,
+                            model: _model,
+                            providerQualified: _isProviderQualified(
+                              _providerId,
                             ),
-                            for (final String m in models)
-                              DropdownMenuItem<String?>(
-                                value: m,
-                                child: Text(m, overflow: TextOverflow.ellipsis),
-                              ),
-                          ],
-                          onChanged: (String? value) =>
-                              setState(() => _model = value),
+                            defaultLabel: 'Harness default',
+                            onSelectDefault: () => setState(() {
+                              _model = null;
+                              _customModelController.clear();
+                            }),
+                            onChanged: (String value) => setState(() {
+                              _model = value;
+                              _customModelController.text = value;
+                            }),
+                          ),
                         )
                       : TextFormField(
                           key: const Key('buddy-config-model-text'),
@@ -604,32 +672,35 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
               ),
             const SizedBox(height: 12),
             if (subModels.isNotEmpty)
-              DropdownButtonFormField<String?>(
+              _ModelPickerField(
                 key: const Key('buddy-config-sub-model'),
-                initialValue: subModels.contains(_subSessionModel)
-                    ? _subSessionModel
-                    : null,
-                decoration: const InputDecoration(
-                  labelText: 'Session model',
-                  border: OutlineInputBorder(),
+                labelText: 'Session model',
+                value: _subSessionModel,
+                defaultLabel: _subSessionProviderId == null
+                    ? 'Same as Buddy'
+                    : 'Harness default',
+                providerQualified: _isProviderQualified(
+                  _subSessionProviderId ?? _providerId,
                 ),
-                items: <DropdownMenuItem<String?>>[
-                  DropdownMenuItem<String?>(
-                    value: null,
-                    child: Text(
-                      _subSessionProviderId == null
-                          ? 'Same as Buddy'
-                          : 'Harness default',
-                    ),
+                onTap: () => showModelPicker(
+                  context,
+                  models: subModels,
+                  model: _subSessionModel,
+                  providerQualified: _isProviderQualified(
+                    _subSessionProviderId ?? _providerId,
                   ),
-                  for (final String m in subModels)
-                    DropdownMenuItem<String?>(
-                      value: m,
-                      child: Text(m, overflow: TextOverflow.ellipsis),
-                    ),
-                ],
-                onChanged: (String? value) =>
-                    setState(() => _subSessionModel = value),
+                  defaultLabel: _subSessionProviderId == null
+                      ? 'Same as Buddy'
+                      : 'Harness default',
+                  onSelectDefault: () => setState(() {
+                    _subSessionModel = null;
+                    _subModelController.clear();
+                  }),
+                  onChanged: (String value) => setState(() {
+                    _subSessionModel = value;
+                    _subModelController.text = value;
+                  }),
+                ),
               )
             else
               TextFormField(
@@ -917,6 +988,82 @@ class _BuddyConfigPageState extends State<BuddyConfigPage> {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Outlined form field that opens the searchable, provider-filterable
+/// [showModelPicker] dialog instead of a flat dropdown menu.
+class _ModelPickerField extends StatelessWidget {
+  const _ModelPickerField({
+    super.key,
+    required this.labelText,
+    required this.value,
+    required this.defaultLabel,
+    required this.providerQualified,
+    required this.onTap,
+  });
+
+  final String labelText;
+  final String? value;
+  final String defaultLabel;
+  final bool providerQualified;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final String? selected = (value == null || value!.isEmpty) ? null : value;
+    final int slash =
+        selected != null && providerQualified ? selected.indexOf('/') : -1;
+    final Widget label = selected == null
+        ? Text(
+            defaultLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyLarge?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          )
+        : slash > 0 && slash < selected.length - 1
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                selected.substring(slash + 1),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyLarge,
+              ),
+              Text(
+                selected.substring(0, slash),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          )
+        : Text(
+            selected,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyLarge,
+          );
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(4),
+      onTap: onTap,
+      child: InputDecorator(
+        decoration: InputDecoration(
+          labelText: labelText,
+          border: const OutlineInputBorder(),
+          suffixIcon: const Icon(Icons.arrow_drop_down),
+        ),
+        child: label,
       ),
     );
   }

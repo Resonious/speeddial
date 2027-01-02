@@ -149,15 +149,21 @@ lib/src/ante/       Ante's `ante serve --stdio` JSONL client. Reports the resolv
                     removes stale cached conversation/derived state, and filters stale
                     history pages. Message actions and slash aliases share the same operations; partial-message forks keep portable semantics.
 lib/src/freehand/   FreehandClient wraps `freehand acp` (AcpClient) to expose live
-                    `model` and `thought_level` config options until Freehand adds native
-                    ACP config options. It reads the session's `$FREEHAND_HOME/sessions/<id>/config.json`,
-                    discovers selectable models from saved connection models or `freehand models`
-                    (cached per connection, falling back to `$FREEHAND_HOME/models.json`),
+                    connection-qualified `model` (`<Connection>/<model>`) and `thought_level`
+                    config options until Freehand adds native ACP config options. It reads
+                    `$FREEHAND_HOME/config.json` and the session's `sessions/<id>/config.json`,
+                    discovers selectable models across all ready Freehand connections in
+                    parallel (via Freehand's Python interpreter when available, falling back
+                    to saved connection lists / `freehand models` / `$FREEHAND_HOME/models.json`),
+                    exposes zero-network local connection catalogs to `ProviderRegistry`,
                     resolves per-model effort levels from synced/bundled metadata (defaulting to
-                    Freehand's five levels), and applies model or effort switches by atomically
-                    updating `config.json` and reloading the session via `session/load` while
-                    suppressing replayed history updates. Native ACP config options take
-                    precedence automatically if advertised.
+                    Freehand's five levels), and applies model or connection switches by
+                    atomically updating `config.json` (converting `transcript.json` via
+                    Freehand when moving a non-empty transcript across incompatible wire APIs)
+                    and reloading the session via `session/load` while suppressing replayed
+                    history updates. Legacy unqualified model ids resolve cleanly against the
+                    configured connections. Native ACP config options take precedence
+                    automatically if advertised.
 lib/src/mcp/        BuiltInMcpServer: daemon-owned MCP server injected into every
                     compatible provider session. Agents advertising
                     `mcpCapabilities.http: true` (such as Antigravity) connect directly

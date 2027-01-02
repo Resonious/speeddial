@@ -1222,6 +1222,88 @@ void main() {
   });
 
   testWidgets(
+    'BuddyConfigPage uses searchable provider-filtered picker for Freehand and probes models',
+    (WidgetTester tester) async {
+      final AppData data = await _createTestAppData();
+      addTearDown(data.dispose);
+      final Buddy created = await data.buddies.createBuddy(
+        'test',
+        name: 'Freehand Buddy',
+        providerId: 'freehand',
+        model: 'openai/gpt-6.3-astra',
+      );
+      // Simulate a Buddy whose cached SQLite models came from the old flat
+      // single-connection Grok probe before multi-connection qualification.
+      final Buddy staleGrok = created.copyWith(
+        models: const <String>['grok-4.7', 'grok-4.6', 'grok-imagine-image'],
+      );
+
+      await tester.pumpWidget(
+        AppScope(
+          data: data,
+          child: MaterialApp(
+            theme: buildSpeedDialTheme(),
+            home: BuddyConfigPage(daemonId: 'test', existing: staleGrok),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open the searchable Model picker: stale unqualified grok entries and
+      // the legacy unqualified model are filtered out so only real Freehand
+      // connections appear as provider chips.
+      await tester.ensureVisible(find.byKey(const Key('buddy-config-model')));
+      await tester.tap(find.byKey(const Key('buddy-config-model')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('model-picker-query')), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'All providers'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Google Gemini'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'OpenRouter'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'xAI'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'openai'), findsNothing);
+      expect(find.text('grok-imagine-image'), findsNothing);
+
+      // Dismiss picker and tap Probe: upgrades legacy `openai/gpt-6.3-astra`
+      // to `OpenRouter/openai/gpt-6.3-astra` and loads all probed models.
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Probe'));
+      await tester.pumpAndSettle();
+
+      // Reopen picker, filter by Google Gemini, and pick a probed model.
+      await tester.tap(find.byKey(const Key('buddy-config-model')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Google Gemini'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(Dialog),
+          matching: find.text('openai/gpt-6.3-astra'),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(Dialog),
+          matching: find.text('models/gemini-4-argon'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('models/gemini-4-argon'));
+      await tester.pumpAndSettle();
+
+      // Save and verify the connection-qualified model persists.
+      await tester.tap(find.byKey(const Key('buddy-config-save')));
+      await tester.pumpAndSettle();
+      expect(
+        data.buddies.buddyById('test', created.id)?.model,
+        'Google Gemini/models/gemini-4-argon',
+      );
+    },
+  );
+
+  testWidgets(
     'reconnect resync does not clear unread for a previously opened unseen Buddy',
     (WidgetTester tester) async {
       final _UnreadTrackingBuddyClient client = _UnreadTrackingBuddyClient();

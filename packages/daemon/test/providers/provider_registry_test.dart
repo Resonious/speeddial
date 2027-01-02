@@ -14,7 +14,11 @@ import 'package:test/test.dart';
 Future<List<String>> noModels(List<String> command) async => const <String>[];
 
 ProviderRegistry registryWith(Map<String, Object?> overrides) =>
-    ProviderRegistry(configOverrides: overrides, modelsProbe: noModels);
+    ProviderRegistry(
+      configOverrides: overrides,
+      modelsProbe: noModels,
+      freehandCatalogProbe: noModels,
+    );
 
 Map<String, Object?> fakeProvider(String name, List<String> command) =>
     <String, Object?>{
@@ -71,7 +75,10 @@ Map<String, Object?> spawnableAnte({Map<String, Object?>? extra}) =>
 
 void main() {
   test('built-in providers are present and listed first', () async {
-    final registry = ProviderRegistry(modelsProbe: noModels);
+    final registry = ProviderRegistry(
+      modelsProbe: noModels,
+      freehandCatalogProbe: noModels,
+    );
     final providers = await registry.list();
 
     expect(providers.map((info) => info.id), <String>[
@@ -845,5 +852,79 @@ void main() {
       expect(omp.models, isEmpty);
       expect(probes, 0);
     });
+
+    test(
+      'Freehand exposes ready connections locally from FREEHAND_HOME',
+      () async {
+        final Directory tempHome = Directory.systemTemp.createTempSync(
+          'speeddial-freehand-reg-',
+        );
+        addTearDown(() => tempHome.deleteSync(recursive: true));
+        File(p.join(tempHome.path, 'config.json')).writeAsStringSync(
+          jsonEncode(<String, Object?>{
+            'active_connection': 'gem',
+            'connections': <String, Object?>{
+              'current': <String, Object?>{
+                'name': 'OpenAI',
+                'config': <String, Object?>{},
+              },
+              'gem': <String, Object?>{
+                'name': 'Google Gemini',
+                'config': <String, Object?>{
+                  'provider': 'openai-chat',
+                  'model': 'models/gemini-4-neon',
+                  'api_base':
+                      'https://generativelanguage.googleapis.com/v1beta/openai',
+                  'api_key_env': 'GEMINI_API_KEY',
+                },
+              },
+              'or': <String, Object?>{
+                'name': 'OpenRouter',
+                'config': <String, Object?>{
+                  'provider': 'openai-chat',
+                  'model': 'openai/gpt-6.3-astra',
+                  'api_base': 'https://openrouter.ai/api/v1',
+                  'api_key_env': 'OPENROUTER_API_KEY',
+                },
+              },
+            },
+          }),
+        );
+        File(p.join(tempHome.path, 'auth.json')).writeAsStringSync(
+          jsonEncode(<String, Object?>{
+            'api_keys': <String, Object?>{'OPENROUTER_API_KEY': 'saved-key'},
+          }),
+        );
+
+        final ProviderRegistry registry = ProviderRegistry(
+          configOverrides: <String, Object?>{
+            'providers': <String, Object?>{
+              'freehand': <String, Object?>{
+                'name': 'Freehand',
+                'command': <String>[Platform.resolvedExecutable, 'acp'],
+              },
+            },
+          },
+          modelsProbe: noModels,
+          catalogProbe: noModels,
+          environment: <String, String>{
+            'FREEHAND_HOME': tempHome.path,
+            'GEMINI_API_KEY': 'env-key',
+          },
+        );
+
+        final ProviderInfo freehand = (await registry.list()).firstWhere(
+          (ProviderInfo info) => info.id == 'freehand',
+        );
+        expect(freehand.available, isTrue);
+        expect(
+          freehand.models,
+          const <String>[
+            'Google Gemini/models/gemini-4-neon',
+            'OpenRouter/openai/gpt-6.3-astra',
+          ],
+        );
+      },
+    );
   });
 }
